@@ -6,11 +6,8 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-try:
-    from PySide6.QtWidgets import QApplication
-    from ce_connection.ui.window import MainWindow
-except ImportError as exc:
-    raise unittest.SkipTest(f"UI dependencies unavailable: {exc}")
+from PySide6.QtWidgets import QApplication
+from ce_connection.ui.window import MainWindow
 
 
 @dataclass
@@ -109,6 +106,14 @@ class UiTests(unittest.TestCase):
         release.set()
         self.wait(lambda: not self.window.isVisible())
 
+    def test_module_entry_launches_ui(self):
+        import runpy
+        from unittest.mock import patch
+        with patch("ce_connection.ui.run_app", return_value=17) as run:
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_module("ce_connection", run_name="__main__")
+            self.assertEqual(result.exception.code, 17)
+            run.assert_called_once_with()
     def test_log_is_bounded(self):
         for number in range(1100):
             self.window.logs.appendPlainText(str(number))

@@ -17,3 +17,52 @@
 Qt API 核对依据：
 - https://doc.qt.io/qtforpython-6/PySide6/QtCore/QTimer.html
 - https://doc.qt.io/qtforpython-6/PySide6/QtWidgets/QPlainTextEdit.html
+
+## 2026-12-08 环境修复与启动交付
+
+新增项目专用 `.venv`（Python 3.12.10），使用正常 site-packages 布局，停止将 `.runtime` 加入 PYTHONPATH。requirements.txt 固定 PySide6-Essentials 6.12.1（包含当前 UI 所需 QtCore/QtGui/QtWidgets，自动依赖匹配版本 shiboken6），无需 Addons/WebEngine。旧 `.runtime` 不删除、不引用。依赖及虚拟环境均在项目目录，不修改全局 Python。
+
+首次准备（在项目根目录）：
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip --isolated install --no-cache-dir -r requirements.txt
+```
+
+启动（脚本自动设置源码路径、排除旧 .runtime、恢复原环境变量；无自动安装/无全局变更）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\CE-Connection\start.ps1
+```
+
+或直接使用模块入口：
+
+```powershell
+$env:PYTHONPATH = 'D:\CE-Connection\src'
+D:\CE-Connection\.venv\Scripts\python.exe -m ce_connection
+```
+
+UI 开发自测（mock 核心，不调用手机/ADB/scrcpy）：
+
+```powershell
+$env:PYTHONPATH = 'D:\CE-Connection\src'
+$env:QT_QPA_PLATFORM = 'offscreen'
+D:\CE-Connection\.venv\Scripts\python.exe -m unittest discover -s D:\CE-Connection\tests -p 'test_ui*.py' -v
+```
+
+测试导入缺少依赖现直接失败，不能以 skip 算作通过。以上更新替代上一轮“无 Python”的历史环境状态。开发自测结果另记于下方，须由独立 QA 复测与总管验收。
+
+### 待接口协调
+
+本轮不操作手机、不重启 scrcpy，不修改核心。键盘输入模式、中文输入途径及拖动性能方案仍待核心工程师排查和总管确认；UI 继续仅传接口 v1 的四项 MirrorOptions，使用核心其余默认值。将来需根据已确认接口增加键盘模式配置、对应输入法/授权引导，以及按设备实测结果建议的视频性能配置；当前不宣称中文输入或拖动卡顿已解决。
+
+### 本轮开发自测结果（2026-12-08）
+
+- Python 3.12.10，PySide6-Essentials / shiboken6 6.12.1，均从 `.venv/Lib/site-packages` 成功导入；不再出现 libshiboken 路径缺失。
+- `unittest discover -s tests -p 'test_ui*.py' -v`：5 项通过，0 skipped，运行 2.511 秒。覆盖日志上限、缺工具可恢复、模块入口、异步刷新关闭等待、USB 筛选及默认值和停止清理。
+- `python -m pip check`：No broken requirements found。
+- PowerShell Parser 检查 start.ps1：无语法错误。
+- mock 后端下实际调用 `run_app()`：Qt offscreen 事件循环启动、定时关闭与返回码 0 通过，没有调用真实核心发现或会话。
+- 未对物理桌面窗口做视觉验收，未执行真实手机测试；启动脚本未启动连接真实核心的窗口，以遵守本轮手机操作独占约束。独立 QA 需复测依赖与启动入口及后续实机流程，以上仅开发自测。
+
+执行环境备注：本轮默认沙箱的命令/Node helper 初始化反复报 `setup refresh had errors`；项目内安装与测试使用批准后的命令执行，未安装全局包或修改系统驱动。
