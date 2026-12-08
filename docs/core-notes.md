@@ -1,5 +1,15 @@
 # T01 核心交付说明
 
+## 最终范围收尾（2026-12-08，优先于历史说明）
+
+用户决定中文输入/剪贴板候选及越界拖动偏移本期延期，原因未最终证实，均未修复验收通过。专项已停止，不再请求用户操作。5个候选产品/测试文件完整备份并核对SHA256至忽略目录tools/downloads/deferred-input-20261208/；恢复说明见RESTORE.txt。
+
+core/__init__.py和tests/test_core.py已精确恢复HEAD 5b47fea437e600d68b6a295470a899874be4c811，git diff为空；新增input_probe.py、text_input.py、test_core_text_input.py已从产品/测试路径移入备份，默认剪贴板策略不再受专项修改。历史18/22项mock结果仅适用于当时候选，不代表恢复基线的QA结论。QA仅核对基线恢复；未修改UI/其他人文件，未提交推送。
+
+## 2026-12-08 输入修复增量
+
+以下更新优先于早期未运行说明：Python3.12.10 已可用，核心18项mock测试通过。MirrorOptions追加keyboard_mode和clipboard_autosync，默认SDK及禁自动同步，保留用户主动Alt+v中文粘贴。精确接口见input-contract-proposal.md，证据和人工步骤见input-investigation.md，缺陷见issue-tracker.md。中文粘贴、UHID拼音、退格及拖动均未功能验收，未修改UI或默认IME。
+
 ## 文件与接口
 
 - `src/ce_connection/core/__init__.py`：完整导出 contracts.md v1 接口，标准库实现，无 Qt 依赖。

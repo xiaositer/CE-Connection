@@ -1,0 +1,70 @@
+--- a/app/src/input_manager.c
++++ b/app/src/input_manager.c
+@@ -1166,6 +1166,31 @@
+ void
+ sc_input_manager_handle_event(struct sc_input_manager *im,
+                               const SDL_Event *event) {
++    // CE trace r1: opt-in metadata only; never log keys, text or clipboard.
++    if (getenv("CE_INPUT_TRACE")) {
++        unsigned state = im->mouse_buttons_state;
++        unsigned physical = SDL_GetGlobalMouseState(NULL, NULL);
++        unsigned flags = SDL_GetWindowFlags(im->screen->window);
++        if (event->type == SDL_EVENT_MOUSE_MOTION) {
++            LOGI("CE_TRACE r1 t=%llu motion x=%.1f y=%.1f sdl=%u internal=%u global=%u flags=%u",
++                 (unsigned long long) SDL_GetTicks(), event->motion.x,
++                 event->motion.y, (unsigned) event->motion.state, state,
++                 physical, flags);
++        } else if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN
++                   || event->type == SDL_EVENT_MOUSE_BUTTON_UP) {
++            LOGI("CE_TRACE r1 t=%llu button type=%u button=%u x=%.1f y=%.1f internal=%u global=%u flags=%u",
++                 (unsigned long long) SDL_GetTicks(), (unsigned) event->type,
++                 (unsigned) event->button.button, event->button.x,
++                 event->button.y, state, physical, flags);
++        } else if (event->type == SDL_EVENT_WINDOW_MOUSE_ENTER
++                   || event->type == SDL_EVENT_WINDOW_MOUSE_LEAVE
++                   || event->type == SDL_EVENT_WINDOW_FOCUS_GAINED
++                   || event->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
++            LOGI("CE_TRACE r1 t=%llu window type=%u internal=%u global=%u flags=%u",
++                 (unsigned long long) SDL_GetTicks(), (unsigned) event->type,
++                 state, physical, flags);
++        }
++    }
+     switch (event->type) {
+         case SDL_EVENT_TEXT_INPUT:
+             sc_input_manager_process_text_input(im, &event->text);
+--- a/app/src/mouse_sdk.c
++++ b/app/src/mouse_sdk.c
+@@ -2,6 +2,7 @@
+ 
+ #include <assert.h>
+ #include <stdint.h>
++#include <stdlib.h>
+ 
+ #include "android/input.h"
+ #include "control_msg.h"
+@@ -77,6 +78,12 @@
+         },
+     };
+ 
++    if (getenv("CE_INPUT_TRACE")) {
++        LOGI("CE_TRACE r1 android-motion action=%u x=%d y=%d buttons=%u",
++             (unsigned) msg.inject_touch_event.action,
++             event->position.point.x, event->position.point.y,
++             (unsigned) msg.inject_touch_event.buttons);
++    }
+     if (!sc_controller_push_msg(m->controller, &msg)) {
+         LOGW("Could not request 'inject mouse motion event'");
+     }
+@@ -99,6 +106,12 @@
+         },
+     };
+ 
++    if (getenv("CE_INPUT_TRACE")) {
++        LOGI("CE_TRACE r1 android-click action=%u x=%d y=%d buttons=%u",
++             (unsigned) msg.inject_touch_event.action,
++             event->position.point.x, event->position.point.y,
++             (unsigned) msg.inject_touch_event.buttons);
++    }
+     if (!sc_controller_push_msg(m->controller, &msg)) {
+         LOGW("Could not request 'inject mouse click event'");
+     }
