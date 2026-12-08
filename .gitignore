@@ -1,0 +1,37 @@
+# Python generated files
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environments and build outputs
+.venv/
+venv/
+env/
+build/
+dist/
+
+# Credentials and machine-specific settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.codex/
+.agents/
+.idea/
+.vscode/
+
+# Runtime data and downloaded scrcpy packages
+*.log
+logs/
+tools/scrcpy/
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
