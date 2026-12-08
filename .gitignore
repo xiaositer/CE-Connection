@@ -10,6 +10,7 @@ htmlcov/
 
 # Local environments and build outputs
 .venv/
+.runtime/
 venv/
 env/
 build/
@@ -30,6 +31,7 @@ dist/
 *.log
 logs/
 tools/scrcpy/
+tools/downloads/
 
 # OS files
 Thumbs.db

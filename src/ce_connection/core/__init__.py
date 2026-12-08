@@ -1,7 +1,7 @@
 """Standard-library USB discovery and owned scrcpy process lifecycle (interface v1)."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import os
 import re
@@ -102,7 +102,22 @@ def list_devices(tools: ToolPaths, timeout: float = 10.0) -> list[Device]:
         raise CoreError(f"无法运行 ADB：{exc}") from exc
     if result.returncode:
         raise CoreError(f"ADB 查询失败 ({result.returncode})：{result.stderr.strip()}")
-    return _parse_devices(result.stdout)
+    devices = _parse_devices(result.stdout)
+    if any(not device.is_usb for device in devices):
+        # Windows ADB may omit usb: even for an authorized physical device.
+        # -d explicitly selects USB; with multiple USB devices it fails safely.
+        try:
+            usb = subprocess.run([str(tools.adb), "-d", "get-serialno"], shell=False,
+                                 capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace", timeout=timeout,
+                                 creationflags=_creation_flags())
+            serial = usb.stdout.strip()
+            if usb.returncode == 0 and serial and serial != "unknown":
+                devices = [replace(device, is_usb=True) if device.serial == serial
+                           else device for device in devices]
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # Keep unconfirmed transports disabled.
+    return devices
 
 
 def build_mirror_command(tools: ToolPaths, serial: str,

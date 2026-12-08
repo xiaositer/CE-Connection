@@ -16,6 +16,24 @@ USB = Device("abc", "device", "OnePlus", True)
 
 
 class DiscoveryTests(unittest.TestCase):
+    @patch("ce_connection.core.subprocess.run")
+    def test_windows_usb_without_transport_field(self, run):
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, "abc device model:OnePlus transport_id:1\nremote:5555 device\n", ""),
+            subprocess.CompletedProcess([], 0, "abc\n", ""),
+        ]
+        devices = list_devices(TOOLS)
+        self.assertEqual(devices[0], USB)
+        self.assertFalse(devices[1].is_usb)
+        self.assertEqual(run.call_args.args[0], [str(TOOLS.adb), "-d", "get-serialno"])
+
+    @patch("ce_connection.core.subprocess.run")
+    def test_ambiguous_usb_does_not_enable_unknown_devices(self, run):
+        for fallback in (subprocess.CompletedProcess([], 1, "", "more than one device"),
+                         subprocess.TimeoutExpired("adb", 1)):
+            run.side_effect = [subprocess.CompletedProcess([], 0, "abc device\n", ""), fallback]
+            self.assertFalse(list_devices(TOOLS)[0].is_usb)
+
     def test_usb_requires_explicit_nonempty_transport_field(self):
         output = ("List of devices attached\n* daemon started successfully\n"
                   "abc device usb:1-2 product:x model:OnePlus transport_id:1\n"
