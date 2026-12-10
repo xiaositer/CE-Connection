@@ -112,3 +112,45 @@ network全套38项通过、0跳过、80.063秒、exit0。证据`logs/qa-v2-netwo
 - test_ui_network.py：5FCEE25CD165869EFF4A1474878ED1838B041F404A03F7229B907FD6C1FC14A3
 
 两项均为诊断候选离线QA通过，不是断流修复或实机验收通过。本轮未载入/重启产品、未安装APK、未操作手机、未修改产品/提交，等待经理核对Android诊断包后统一安排。
+
+## code4诊断APK独立验包与安装（14:18–14:19）
+
+### Android验包与证据审查
+
+经理明确授权保留数据升级及受控Windows载入。独立Get-FileHash匹配APK SHA256 EF6687B3E9332A4AD8B0FB9A181343009CF0D57B76775E5A992194A44389F41C；aapt2实际包内com.ceconnection.capture、0.3.1-M1/code4、min33/target34；apksigner verify退出0/Verifies/v2=true，1个RSA2048调试签名，证书SHA256 0d5b4a97d4a8613bd99e81f00de1b6bdfa517146b460de3b858b036f19deeb0d，与此前安装code3已验签名及经理指定一致。
+
+android/diagnostic-0.3.1-source-sha256.txt逐文件独立核对0差异。只读审阅M1Client/CaptureService新增日志：固定CECapture tag，N_*/S_*调用点固定码，peer ERROR仅白名单映射，阶段内部赋值、队列/计数及相对时间，不输出token/pin、payload、图像、异常正文或任意用户文字。未发现通过诊断放宽原条件。
+
+核查开发实际日志：diagnostic-031-build.log为assemble/lint BUILD SUCCESSFUL，44任务；lint结果0 errors/6 warnings；heartbeat-numbers-final.log为生产parse/receive10个合法PING/PONG和5非法数字检查PASS；timeout-baseline.log badpin/normal PASS。此为证据审查，不冒称QA独立重新构建/执行JVM或实机验证这些机制。
+
+仅serial6723adef执行adb install -r固定APK，输出Success，无卸载、无-g、无系统许可操作。安装后只读包信息versionCode=4/versionName=0.3.1-M1，lastUpdateTime=2026-12-10 14:18:55。没有启动共享或配对。
+
+### Windows受控重载失败：正常关闭未退出
+
+载入前重新核对session.py/network_view.py/decoder.py均匹配已独立回归冻结值。核对旧PID11768实际-m ce_connection后正常CloseMainWindow=True，但WaitForExit(10000)未退出，命令按预设失败即停止，后续Start-Process和手机am start均未执行。未强杀、未启动第二实例、未自动配对。
+
+14:19:45只读复核：PID11768仍在，Responding=true，标题CE-Connection，启动时间仍14:00:45；launcher18260仍在。27184连接列表已为空，说明原监听已释放，但进程未退出，不能把释放监听当作关闭成功或新版本加载成功。USB接口49仍192.168.131.247/24。HEAD只读核对为48e67ab；不因已提交磁盘源码而声称旧进程热加载。
+
+新增QA缺陷：正常关闭断流后的实际产品未在10秒退出，尚未定位具体后台资源/窗口原因，交开发处理。当前Windows最终诊断候选尚未载入，Android已code4，此时不请求用户扫码，避免不一致版本采证。手机未执行前台启动，安装后的实际前台状态未读取，不声称已前台就绪。
+
+证据忽略目录`logs/qa-v2-code4-load-20261210-141836/`：验签、badging、installed-before/after、install.txt、APK哈希、close-failure-process/connections及USB元数据。git check-ignore确认。未修改产品、未提交推送。此次仅Android诊断包安装准备通过，Windows重载阻塞，实机断流/延迟/画质仍未修复验收。依经理“若失败停在证据并交开发”要求停止，等待协调关闭失败处理后再安排用户一次受控复现。
+
+## 用户吞吐假设与USB只读基线（14:21）
+
+用户提出延迟/断流可能共同来自实际吞吐不足，导致包或心跳超时，作为待证伪假设保留，不凭配置4Mbps推定链路足够，不直接调参或放宽超时。
+
+只读接口49：以太网3/Remote NDIS based Internet Sharing Device #2/Up，标称LinkSpeed=426.0Mbps，Receive/TransmitLinkSpeed均425984000bps。累计ReceivedBytes=8351408、SentBytes=417092，ReceivedUnicastPackets=8220、SentUnicastPackets=5462，ReceivedPacketErrors/OutboundPacketErrors/ReceivedDiscardedPackets/OutboundDiscardedPackets均0。这是单时点累计基线，不是本次v2会话流量隔离值、实测吞吐、丢包率或TCP重传统计；零接口错误不能排除应用写阻塞/慢传、TLS背压或心跳受阻。未测速、未扫描、未改路由/防火墙/USB，未以ADB传输速度代替v2网络速度。
+
+证据`logs/qa-v2-link-baseline-20261210-142105/`，含capture时间、adapter.json/statistics.json与旧进程元数据。PID11768仍为14:00:45启动、Responding=true，Windows载入阻塞没有消失。code4此前已安装，不重复安装，不擅自强杀关闭。
+
+待关闭问题处理、最终Windows候选载入后，由经理统一请求下一次受控复现。最小分流依据：read_deadline结合pending/buffered与last_complete_age看慢传半包；inbound_idle结合双方心跳计数看完全缺少入站或心跳被阻；idr_deadline结合CONFIG/accepted计数看背压后重新等待IDR；peer_eof/remote_error及Android首个N_*判对端先停。手机writer阶段/write_ms/queue/tx_frame与PC事件顺序共同验证吞吐假设，标称速率不能替代这些证据。目前尚无实测结果支持或排除此假设。
+
+## 经理追加定向终止授权后最终载入完成（14:22）
+
+经理明确授权仅结束核实过的本项目旧会话。重新保存PID11768实际exe/commandline/Parent18260/14:00:45启动时间及launcher18260项目venv路径、commandline/启动时间，均精确匹配；27184无任何连接。仅Stop-Process -Id 11768,18260，随后确认两PID退出、端口释放。未按进程名全杀、未触碰ADB或其他程序；这是恢复操作，不是正常退出缺陷修复。
+
+载入前再次核对session.py/network_view.py/decoder.py与最终独立QA冻结哈希完全一致（loaded-sha256.json）。使用真实项目venv pythonw -m ce_connection启动，launcher40488、实际38848，14:22:07启动；Responding=true，标题CE-Connection，stderr为空。27184数量0，未预先生成二维码/配对。手机固定serial的本App am start命令成功，当前PID27351；code4已在14:18:55核验安装，不重复安装。USB接口49仍192.168.131.247/24。完整身份与新进程证据在code4-load忽略目录。
+
+诊断安装准备现已完成，断流/延迟/画质仍未修复验收。下一步由经理统一安排用户选择APK / USB 网络只投屏标签，填写192.168.131.247后点扫码连接；手机扫码确认，电脑请求共享授权，手机手动确认共享。QA不自动授予许可或反复配对。
+
+用户进一步要求固定分辨率放开速度限制试验，由开发核实是否存在真正网络限速项；4Mbps编码参数不能直接称网络cap。当前停在就绪，不新增吞吐实验/扫码，等待开发给出明确单变量控制项；不取消安全超时、队列或协议限制来称放开速度。USB只读基线保留。
