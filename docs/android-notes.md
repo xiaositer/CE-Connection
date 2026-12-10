@@ -1,5 +1,59 @@
 # Android开发交付记录
 
+## 2026-12-10 scrcpy固定版本采集编码对照（仅研究，不改code4）
+
+### 收束：交QA审阅的最小可证伪实验（未执行）
+
+不再扩张源码搜索。以下由经理协调核心/独立QA，均是方案而非已完成测试，失败判据用于否定假设，不据一次通过宣布修复。
+
+| 顺序 | 唯一变化与固定条件 | 支持该路径的判据 | 否定/不足判据 |
+|---|---|---|---|
+| E0/P0 | 不重新配对，先取本次已存在PC首个timeout.failure_point/origin/phase、configs/完整帧与心跳计数，对齐手机14:28:07.469 | 确认是哪一条门限先触发，并确定是否在重复CONFIG/等待IDR或半包中 | 只有通用timeout、无分支和时刻，仍不能选根因；继续分析已有日志而非让用户盲试 |
+| E1/P0 | 核心真实TLS对照：同一固定分辨率、同一合法假视频AU/IDR突发序列与相同协议超时；仅比较不额外限速和低于实际输入字节率的受控限速。用实测序列字节率而非配置4M作参照 | 限速侧可重复出现队列/包体积压→恢复或心跳推迟→与实机一致首错；无额外限速侧持续至少30秒且无同类首错 | 两侧相同时间同分支失败，或限速只变慢但不出现相同状态链，不能把实机归因吞吐；主机不复现也不能排除Android provider/实际RNDIS瓶颈 |
+| E2/P1条件式 | 仅在编码回调时耗/主线程积压获证后，提专用codec执行线程对照；分辨率、实际codec、profile、帧率/码率、GOP、安全及队列策略均固定。停止与释放仍串行归属，不只随意换一个Handler | 回调/持有buffer延迟及相关断流同步改善，且PC门限链也消失，可支持执行线程假设，交独立QA确认 | 只改善界面流畅而同分支超时不变，不能声称断流修复；无时耗证据则暂不实现此对照 |
+| E3/P2 | 断流收敛后按批准范围逐个比较最大输入帧率、低延迟key或关键帧间隔，不动分辨率，不捆绑profile/码率变化 | 对应AU率/IDR突发/阶段耗时有可重复变化，且诊断解释相符 | 只有主观清晰度变化或单次未断，不证明吞吐/timeout因果 |
+
+记录时间必须来自同一时基；Android PTS与Windows时钟未经校准不能直接相减当端到端延迟。20Hz理想刷新间隔约50ms，单独不能解释秒级延迟/timeout；若事件处理/解码队列积压则另须时耗证据。相同手机/数据线的v1成功只证明其ADB/scrcpy链可工作，不证明RNDIS+TLS链同吞吐/无瓶颈。所有实验保留2/5/6秒安全期限、完整pin及协议/队列边界；不以延长门限、降低分辨率或改包参数取得“通过”。
+
+**观察与范围：** 保留用户明确顺序“先明显延迟/卡住，随后断流”，吞吐/处理积压可能同源，不能因writer没有人为cap便排除。用户报告相同机位v1曾可1k/30甚至60fps/8Mbps；本轮只读核查到v1/start.ps1实际配置为max-size1920/max-fps30/8M/无音频，二者分开记录，不补造60fps实测。数据线与v1恢复已确认，不再重开接线/ADB传输调查。
+
+**版本锚点：** 本轮仅运行tools/scrcpy/scrcpy.exe及v1/scrcpy/scrcpy.exe的`--version`，均5.0.1；两exe SHA256均`64bcee493d9243dab1e84093928014348738e31f3225e67558210e6b6cfb9cd6`。未运行start.ps1、ADB或手机投屏。官方`git ls-remote`解析v5.0.1 annotated tag对象a0c27ff382c411af1301dcc1cd8205c9aeb81996，peeled commit **a60891aea193d92e7e5c3942700eca63f9d19a5f**；以下只引该commit，不用master。版本/hash不是本轮手机性能复测。
+
+### 编码与发送的实质差异
+
+上游编码锚点：[SurfaceEncoder encode](https://github.com/Genymobile/scrcpy/blob/a60891aea193d92e7e5c3942700eca63f9d19a5f/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java#L229)、[format](https://github.com/Genymobile/scrcpy/blob/a60891aea193d92e7e5c3942700eca63f9d19a5f/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java#L282)、[video线程](https://github.com/Genymobile/scrcpy/blob/a60891aea193d92e7e5c3942700eca63f9d19a5f/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java#L320)。这些是源码事实，非性能因果证明。
+
+| 项目 | scrcpy5.0.1 | 当前APK code4 | 诊断含义/可移植性 |
+|---|---|---|---|
+| 执行线程 | 独立video线程同步dequeue | callback明确投递main Looper；复制AU、Annex-B扫描、排队后释放 | 主线程停顿会推迟排空codec。独立编码HandlerThread/及时释放是普通APK可用方案，但须先有时耗或S_*证据，不盲重构 |
+| output buffer生命周期 | 同步writePacket后finally releaseOutputBuffer | 正常回调finally释放；不在callback等网络写；异常则结束/释放codec | 上游也会受写阻塞反压，并非“异步天然优越”。不能让codec-owned ByteBuffer在release后被异步writer使用 |
+| 帧率 | format frame-rate60作提示；另设max-fps-to-encoder落实maxFps | 仅KEY_FRAME_RATE=请求fps，无MAX_FPS_TO_ENCODER | “配置30”不证明输入真的30。可移植公开key；需实际AU率验证，不先改包 |
+| 延迟相关key | priority0、latency1；100ms静止重复帧 | 未显式设置上述key | key是提示/依赖codec支持，不是必胜修复；重复画面不是M1心跳，不能用其掩盖空闲判定问题 |
+| 压缩约束 | 此format不显式指定profile或MAX_B_FRAMES；可用户传codec-options | 明确Baseline/SPS66、MAX_B_FRAMES0 | 同码率不等于同质量/压缩效率；不能擅放宽M1无B帧约束 |
+| 关键帧间隔 | 默认10秒 | 配置1秒，加恢复时请求IDR | 频繁IDR可能改变突发/质量分配；先统计恢复，不把模糊直接归因某一key |
+| 码率模式 | 此format不显式选BITRATE_MODE | 同样未显式选择 | 不能仅以4M/8M或默认值推定CBR及每AU峰值；应核对实际codec/output format |
+| 编码器选择 | 默认createEncoderByType，可指定名字 | 枚举首个硬件AVC Surface编码器 | 候选差异，不证明实际用的不同；须用既有脱敏codec名对齐 |
+
+上游写出：[Streamer.writePacket](https://github.com/Genymobile/scrcpy/blob/a60891aea193d92e7e5c3942700eca63f9d19a5f/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java#L61)同步写元数据与codec ByteBuffer，[IO.writeFully](https://github.com/Genymobile/scrcpy/blob/a60891aea193d92e7e5c3942700eca63f9d19a5f/server/src/main/java/com/genymobile/scrcpy/util/IO.java#L20)循环Os.write，不经我们的TLS/JSON/ByteArray队列。我们正常路径多次复制/扫描后排入3AU/8MiB队列，writer再写头/体/flush；这是不同的处理与缓冲链，不能据相同手机/线缆便认定吞吐相同，也不能据“同步写”认定上游无延迟。
+
+上游[DesktopConnection](https://github.com/Genymobile/scrcpy/blob/a60891aea193d92e7e5c3942700eca63f9d19a5f/server/src/main/java/com/genymobile/scrcpy/device/DesktopConnection.java#L20)分离视频/控制socket；[开发说明](https://github.com/Genymobile/scrcpy/blob/a60891aea193d92e7e5c3942700eca63f9d19a5f/doc/develop.md#L10)描述各socket专用线程。我们M1在一条TLS流复用视频与心跳，控制优先只能越过未发送视频，不能插进半AU；慢大包可能推迟PONG。分通道属于未来协议提案，非本轮直接移植或取消TLS的理由。
+
+### 溢出恢复、权限及本轮优先级
+
+上游该视频发送路径没有我们的“3AU满→丢队列→重发CONFIG→等IDR”应用队列循环。当前Android溢出会重发当前CONFIG并请求IDR，PC收到CONFIG会清队列重等IDR；若恢复期间再溢出，存在循环的代码条件，但是否本次发生须用configs/实际丢弃与IDR证据，不能仅凭201帧推定。上游尺寸重置/失败重试与当前按协议代际处理不是等价动作；本轮不借上游自动降分辨率回避用户固定分辨率要求。
+
+[ScreenCapture](https://github.com/Genymobile/scrcpy/blob/a60891aea193d92e7e5c3942700eca63f9d19a5f/server/src/main/java/com/genymobile/scrcpy/video/ScreenCapture.java#L98)用DisplayManager包装/SurfaceControl等采集；[shell权限说明](https://github.com/Genymobile/scrcpy/blob/a60891aea193d92e7e5c3942700eca63f9d19a5f/doc/develop.md#L50)明确server由shell执行。这部分不能直接赋予普通APK。我们的MediaProjection用户授权、mediaProjection前台服务、持续通知和撤销释放必须保留；线程安排、缓冲生命周期、公开MediaFormat key可研究移植，shell输入/隐藏采集/静默授权不能借用。公开API依据：[MediaCodec callback handler](https://developer.android.com/reference/android/media/MediaCodec#setCallback(android.media.MediaCodec.Callback,%20android.os.Handler))、[MediaProjection](https://developer.android.com/media/grow/media-projection)。
+
+**最新真实证据由经理转交（未冒称已读未落盘QA全文）：** code4在14:28:07.469先N_REMOTE_TIMEOUT，随后S_STOP及释放；当刻writer=idle、queue=0、tx_frame=201，双方心跳计数曾增长。说明本轮首先观察到PC发出的timeout，而非手机N_WRITE_TIMEOUT先触发；不能由瞬时idle/空队列排除此前阻塞/TLS-TCP积压，tx_frame只代表本端完成write/flush，不证明PC已接受或解码201帧。保留先卡顿后断流的相关性，码4首错并未证明低吞吐根因。
+
+优先级方案（仅提案，冻结包不动）：
+
+1. **P0：先取已有PC failure_point/origin/phase及configs/心跳/包体进度，与code4同一会话对齐。** idr_deadline则查恢复循环；read_deadline则查半帧/半头与期限起点；inbound_idle则查最近完整PING/PONG时刻。已接受首IDR会清初始IDR期限，不能把后续所有timeout说成最初无关键帧。核心负责真实TLS限速对照，本Android对话不重复，不要求用户盲配。
+2. **P1：按首错分支选择唯一变量。** 若PC背压重配置反复，先审恢复状态与关键帧能否到达；若AU产出/排空停顿而网络心跳正常，核主线程callback/codec缓冲持有时长，再提专用线程最小试验；若写阶段时间积压，核TLS/getter/写体/flush与控制排队。当前没有证据允许选其中一个为根因。
+3. **P2：断流原因收敛后再做固定分辨率的真实帧率、编码器名、低延迟key和IDR间隔单变量对照。** 保留M1安全边界及超时，不同时改码率/帧率/profile，不把“更清楚”当作修好了timeout。code4只有首帧及失败快照，无周期吞吐/峰值IDR/溢出次数；如P0仍不足，应先提最小数值观测，不未经批准再出包。
+
+本节仅更新android-notes；核心docs/v2-scrcpy-comparison.md在本轮检查时尚未落盘，未代写/修改。未改冻结源码、参数、APK、协议或超时，未构建/测试手机/ADB；v1保留。APK只读复核仍ef6687b3e9332a4ad8b0fb9a181343009cf0d57b76775e5a992194a44389f41c。研究与代码差异不等于独立QA或根因证明。
+
 ## 2026-12-10最小Android诊断候选0.3.1（非断连修复结论）
 
 经理批准离线无法定实机根因时交专诊断包，不再扩张主机模拟。现冻结`0.3.1-M1/code4`：APK `D:\CE-Connection\android\app\build\outputs\apk\debug\app-debug.apk`，3,169,987字节，SHA256 **ef6687b3e9332a4ad8b0fb9a181343009cf0d57b76775e5a992194a44389f41c**。正式assembleDebug/lintDebug成功，日志`.tools/diagnostic-031-build.log`：BUILD SUCCESSFUL in3m30s、44任务（19执行/25最新）；lint0错误6警告。apksigner Verifies/v2通过，原调试证书SHA256 `0d5b4a97d4a8613bd99e81f00de1b6bdfa517146b460de3b858b036f19deeb0d`。源文件/测试清单在`android/diagnostic-0.3.1-source-sha256.txt`。旧已安装0.3/code3与新0.3.1诊断包明确区分，开发未安装新包，交总管/QA决定一次升级采证。

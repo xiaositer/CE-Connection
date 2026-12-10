@@ -150,3 +150,69 @@ backend固定code保留于主状态和独立窗口文字，后续停止/状态�
 已读取 docs/v2-timeout-investigation.md 最新“UI/Android诊断白名单契约”及session.py实际_diagnostics。新增包进度pending_bytes/buffered_bytes（精确int，0..4194304），rx_ping/rx_pong/tx_ping/tx_pong/last_complete_age_ms（精确int，0..2^64-1），以及stopped.reason五项固定枚举user/projection_revoked/locked/network/error。全部仅从error/stopped事件取白名单，不扩展peer STATUS字段，不修改wire。包进度表示当前解析阶段的目标与缓存字节，不等于socket总排队量；last_complete_age_ms是PC相对计时，不当作跨设备延迟；frames_accepted不等于decoded。origin缺失原样缺失，不推断手机先停。
 
 最终开发自测20项通过、0跳过，6.632秒；新增包进度/心跳/age字段边界回归，真实终止事件模拟包含全部新值并在stopped/status后保留。bool/float/负值/过大/任意字符串或正文均映射unknown或忽略，不调用str/repr(payload)。旧H264、二维码失效及安全诊断测试仍通过，diff --check通过。未启动真实产品/监听、未操作手机、未修改超时/码率/队列，未改network/Android或提交Git。候选交独立QA后再统一载入；本轮是诊断完整性修复，不称真实断流根因已修复，也不要求用户盲目重配。
+
+## 2026-12-10 PC解码/显示与scrcpy 5.0.1对照研究（只读）
+
+### 观察与证据边界
+
+保留用户明确时序“画面先明显延迟/卡住，随后断流”，不因缺网络cap排除速度、吞吐或处理瓶颈，也不因Python就断言慢。经理已执行--version确认v1=5.0.1，启动参数1920/30/8M无音频；用户另报告同机位1k/30甚至60fps/8Mbps投屏反控可用，后者是用户观察，不冒称此次重新测量。v1数据线已恢复，不重开无关排查。
+
+QA报告最新事实：code4在14:28:07.469先N_REMOTE_TIMEOUT，随后S_STOP_NETWORK和释放；该刻writer=idle、write_ms=0、video/control队列0，tx_config=1、tx_frame=201，ping_rx5/pong_rx6/ping_tx6/pong_tx5。已证本轮手机接收PC ERROR(timeout)后停，不是日志先出现手机N_WRITE_TIMEOUT。201是手机写完成数，非PC接收/解码数；瞬时idle不能排除此前阻塞，曾有心跳不能排除后来半包或重入IDR等待。tx_config=1降低“手机反复重发CONFIG”的支持度，但不排除PC接收队列背压单独置等待。优先取电脑failure_point及configs/accepted/pending/buffered/心跳，用户不需再盲配。
+
+### 固定官方来源与适用版本
+
+全部scrcpy引用固定 **v5.0.1 tag**，不使用master替代已验证版本；以下链接行号以本轮读取的tag源码为准。GitHub tree API因匿名限流未取得解析后的commit SHA，故明确固定tag而不编造commit。
+
+- [demuxer.c](https://github.com/Genymobile/scrcpy/blob/v5.0.1/app/src/demuxer.c#L129)：按header长度收完整媒体packet，附PTS和key/config标记，不靠每次socket read当帧。
+- [packet_merger.c](https://github.com/Genymobile/scrcpy/blob/v5.0.1/app/src/packet_merger.c#L18)：配置保留并拼至后续媒体包；可类比本地csd+首IDR，但不是相同wire。
+- [decoder.c](https://github.com/Genymobile/scrcpy/blob/v5.0.1/app/src/decoder.c#L178)：send_packet/receive_frame，后台线程消费压缩packet队列；创建ctx设置LOW_DELAY，允许硬解配置/软件回退，此文件未显式设置thread_count，不能声称其固定某个并行数。
+- [frame_buffer.c](https://github.com/Genymobile/scrcpy/blob/v5.0.1/app/src/frame_buffer.c#L43)：AVFrame引用替换pending，消费时移动引用，避免保存一串待显示旧帧。
+- [screen.c](https://github.com/Genymobile/scrcpy/blob/v5.0.1/app/src/screen.c#L441)：覆盖待显示帧时复用已有NEW_FRAME事件，否则唤醒主线程；显示/缩放走SDL纹理。
+- [interop_software.c](https://github.com/Genymobile/scrcpy/blob/v5.0.1/app/src/interop/interop_software.c#L121)：软件解码也可直接上传Y/U/V平面，区别于本地每帧先生成RGB888再拷贝/缩放。不是声称零拷贝或一定使用GPU解码。
+- [app/meson.build](https://github.com/Genymobile/scrcpy/blob/v5.0.1/app/meson.build#L21)列frame_buffer/video_regulator，未列video_buffer.c；本轮未将其他旧tag的video_buffer.c混充5.0.1实现。[scrcpy.c](https://github.com/Genymobile/scrcpy/blob/v5.0.1/app/src/scrcpy.c#L841)仅配置video_buffer非零时接入[video_regulator.c](https://github.com/Genymobile/scrcpy/blob/v5.0.1/app/src/video_regulator.c#L157)的可选PTS延迟/背压路径。不能把该可选缓冲当默认低延迟路径，也不能拿其阈值直接套到本项目。
+- [PyAV 19.0.2 codec文档](https://pyav.basswood.io/docs/stable/api/codec.html#av.codec.context.CodecContext.parse)：parse会缓存未完整解析包，decode接受Packet；FRAME线程可能增加逐线程帧延迟。[官方线程说明](https://pyav.basswood.io/docs/stable/cookbook/basics.html#threading)说明默认SLICE、AUTO可更高吞吐但引入更多输出延迟。不能照搬示例中的机器倍数为本机结果。
+
+### 与冻结本地代码逐项比较
+
+| 项 | 本地静态事实 | 诊断含义与最小验证 |
+|---|---|---|
+| 是否GUI线程解码 | Decoder._run在独立Python线程调用FFmpeg/PyAV并做RGB转换；GUI仅取结果/建QPixmap/平滑缩放 | 不是“UI线程直接decode”。但压缩AU到解码器的搬运由GUI tick执行，GUI卡顿仍会间接阻断供给；测GUI tick间隔和队列等待，不凭语言推断GIL瓶颈 |
+| AU/parse | 生产路径直接codec.decode(av.Packet(csd+video.data))，没有parse；只有离线decode_probe对任意字节分片使用parse/末尾flush | “完整AU被parse拖到下一包”是可验证机制，但不是当前生产路径事实；不建议加parse来修复。对同一合成无B帧首IDR做仅一次decode、无后续包/flush的对照，既有小样本已有即时输出，仍需相同编码特征样本 |
+| 解码后帧 | self.image只保留最新一张QImage，GUI take后清空，epoch挡迟到旧代际 | 与上游最新帧目标相近，不是无界排队显示历史帧。显示可落后于源头，因为更前面的压缩队列或转换尚未赶上，单槽不等于全链路低延迟 |
+| 参考P帧 | network._videos和Decoder.queue各3AU/8MiB。network溢出清GOP尾，等IDR；decoder溢出报queue_limit并停会话，不继续随意丢P帧 | 必须区分丢已解码图像与丢压缩参考帧。scrcpy的pending覆盖发生在已解码帧层，本地不能照搬为任意P包覆盖。测各层溢出/等待次数，当前没有queue_limit证据不能硬归因 |
+| IDR/CONFIG反馈 | Android队列溢出重发同代CONFIG并request sync，周期I帧请求间隔1秒；PC CONFIG清视频队列并进入等IDR，背压也可置等待，期限2秒、请求最多每秒一次 | 这是高优先假设：GUI突停/传输突发→小队列满→CONFIG/IDR恢复→再次突发/超时。1秒I帧目标不保证拥塞时2秒内送达。最新tx_config1不能证实手机循环；先看failure_point/configs/accepted，不能先调大缓冲/期限 |
+| FFmpeg线程 | 本地thread_count=1，未显式thread_type/LOW_DELAY，不启硬解；没有FRAME多线程预取的直接依据 | 单线程可能限制吞吐但降低某些帧等待；不是必然根因。预案仅同码流单变量比较单线程与2/auto-SLICE、LOW_DELAY，记录吞吐与首帧/输出间隔；不直接AUTO/FRAME追吞吐反而增加延迟 |
+| GUI节拍 | QTimer 50ms；一次最多取3AU；同tick最多显示1张图像 | 理论AU搬运上限60/s，20次/s显示（实际可更低），30fps平均每tick约1.5AU，60fps约3AU几乎无余量；30fps下3AU约100ms、60fps下约50ms的帧数容量，不等于任何流的固定时间缓冲。约一次长GUI停顿即可触碰帧数阈值，必须测分位间隔/突发而不是只看平均码率 |
+| 转换/缩放 | 每个解码帧reformat RGB→bytes拷贝→QImage.copy→content_rect.copy；即使随后被最新帧覆盖也已付转换代价。GUI QPixmap.fromImage+SmoothTransformation按窗口尺寸每次缩放 | 572×1280单份RGB约2.20MB，30fps一份写入量约66MB/s，尚未计多次拷贝/缩放。这是数量估算非带宽测量；不能凭此断言机器扛不住。上游YUV纹理路径提供保留Python管理器而替换像素热路径的可行对照 |
+
+注意：UI60AU/s理论限值不是网络强制60fps，不保证MediaCodec按请求帧率输出；本次tx_frame201也不能在没有PTS/接收数时用来断言真实fps或瓶颈。网络心跳由独立network线程维护，GUI慢不会直接让网络停止解析；但可通过网络视频队列背压、CPU竞争及恢复链间接相关，须拿最终失败点验证。
+
+### 最小对照提案（本轮均未运行）
+
+1. **先消费已采证据**：电脑error/stopped的failure_point和新增进度/心跳字段是最高优先。read_deadline看半包进度，idr_deadline看CONFIG/IDR/accepted，inbound_idle看合法入站/心跳最后时刻。N_REMOTE_TIMEOUT把PC超时分支放在优先位置，但不据此排除之前吞吐下降。
+2. **同一受控动态合成H264源、固定AU/PTS列表，分三段本机离线对照**：A=逐AU PyAV decode只计帧；B=A+RGB/QImage转换但不显示；C=完整现有50ms GUI。固定同样无B帧、SPS/PPS、尺寸及30/60fps节奏，另加受控短突发；记录每段p50/p95/p99、GUI tick最大间隔、接收/解码/显示帧数、各队列高水位及IDR重入。只在合成样本或用户另行同意的受控画面上取数据，不保存真实用户画面/secret。这能隔离native decode、转换和显示，避免用另一台手机/另一编码器混淆。
+3. **分层后再单变量**：若C显著恶化而A/B平稳，先比较独立搬运AU线程和事件合并的最新已解码帧展示；若B显著恶化，再比较延后/减少RGB转换或YUV纹理；若A就跟不上，再比较低延迟线程/硬解或native sink。每轮保持码率/超时/安全校验不变；要改冻结实现先派单，不在本研究中改。
+4. **恢复链单独用本机合成流验证**：同代重复CONFIG、可控队列拥塞、IDR延迟分别隔离；确保不任意丢参考P帧、不被重复CONFIG无休止重置可见画面，记录首次背压与期限起点。不能因为1秒I帧设置就直接放宽2秒等待。
+
+### 保留Python管理器、借用scrcpy显示路径的边界
+
+优先保留配对/TLS/身份/状态/Qt配置，不推倒业务管理器。可以设计仅接收已认证完整AU/配置的native FFmpeg+SDL sink子进程或小型扩展，借鉴固定tag的decoder/frame_buffer/texture，安全本地IPC限长/限队列/显式代际与关闭，不新建对外无认证端口；需单独实现/验证IPC、退出、尺寸和许可分发，不宣称现成模块可直接import。
+
+原版scrcpy.exe不是通用stdin H264播放器：其[连接文档](https://github.com/Genymobile/scrcpy/blob/v5.0.1/doc/connection.md)仍围绕ADB，demuxer期望它自己的codec/session/12字节包协议而非CEV2 TLS。--no-control不代替无ADB采集；不能把v2 token或明文媒体直接交未改的scrcpy程序宣称复用完成。若复用其客户端需受控adapter/定制入口或独立sink，保留现有安全边界。更小对照可先在同一合成码流上比较PyAV与独立native FFmpeg SDL展示，不碰手机；若差异不明显，不能为“C更快”而重构。v1既有成功经验说明当前设备/电脑具有更高参数可用路径，但ADB服务与APK网络共享路径不同，不单独证明v2唯一瓶颈在PC或线缆。
+
+本轮只研究并追加本节；未改任何冻结代码/依赖、未跑程序或测试、未碰设备/网络设置、未提交。官方video_buffer.c同tag路径未读到，以固定tag构建清单/实际video_regulator实现说明，不用其他版本补造。等待经理结合现有PC错误行决定最小对照，不要求用户重配。
+
+### 研究收束：优先级与可证伪判据（供独立QA审阅，尚未运行）
+
+不再扩张上游搜索；保留v5.0.1已有来源。事实与推断严格区分：用户确实先见延迟/卡住后断流；QA记录手机先收到PC timeout，累计201个写完成帧且曾有双向心跳。尚未得到PC最终失败点，不知道哪一级首先积压。同线v1高参数可用只说明另一条ADB/scrcpy链路可用，**不能证明RNDIS＋TLS无瓶颈**；20Hz显示造成的节拍限制通常只是几十毫秒量级的一个环节，**单独不足以解释秒级延迟或timeout**，须证明持续积压、长阻塞或恢复循环，不能把推断写成根因。
+
+| 优先级/最小实验 | 支持假设的判据 | 反对假设/转向判据 |
+|---|---|---|
+| P0：先读取这次PC已有backend行，与手机N_REMOTE_TIMEOUT对齐，不重配 | failure_point=read_deadline且pending/buffered显示未完成包，支持先查传输/读取处理；inbound_idle结合last_complete_age及rx/tx心跳，支持查完整合法入站为何停止；idr_deadline结合configs/accepted，支持查恢复链 | 没有backend行则不能细化timeout来源，结论保持未知，先核候选及现有证据；不能用猜测代替。peer错误、读包和IDR分支互为分流，不一概归“带宽不足” |
+| P1：同一动态合成AU序列、固定分辨率/无B帧，先仅decode，再加RGB/QImage，最后加完整GUI；同速率与同一短突发分别比较 | 同机同输入重复出现：A解码能持续跟上输入，B/C出现持续增长的本地等待年龄和队列高水位，且差异定位到转换或GUI，支持对应处理瓶颈；若A已跟不上，优先查解码配置/源流而非窗口渲染 | A/B/C均能持续消费完整AU、没有增长积压且无恢复/timeout，则当前“PC像素路径导致该故障”缺支持，应转网络/手机/线程竞争；离线样本通过不能覆盖实际编码器复杂度 |
+| P2：仅在P1有证据时比较事件驱动AU搬运/最新已解码帧通知，与50ms轮询；其他条件不变 | 网络消费停顿/高水位和本地入队至显示年龄明显降低，且不丢压缩参考P帧，支持原GUI节拍间接造成积压；展示可丢已解码旧帧，因此不要求display帧数等于输入 | 只提高显示fps而秒级等待/timeout不变，或本来GUI间隔稳定无积压，则不能称解决用户问题；不为20Hz这个数字单独重构 |
+| P3：独立控制队列拥塞/同代CONFIG重发/IDR迟到，各自只改变一个因素，期限不变 | 首次溢出→重新CONFIG或等待IDR→截止的因果时序可重复，并在解除拥塞的对照中消失，支持恢复反馈问题 | accepted IDR后无新等待且_idr_deadline清除仍timeout，则反对“初始IDR期限”解释；若是read/idle分支，应转其证据，不以I帧每秒一次推定必能恢复 |
+
+所有对照使用单机monotonic记录AU入队、decode完成、转换完成、GUI取帧/呈现调用的相对年龄，报告持续输入/消费计数、丢弃层级、阶段耗时p50/p95/p99、队列高水位与是否随时间增长。远端PTS只看媒体顺序/间距，不直接减PC墙钟；呈现调用时间也不是屏幕实际出光时间。A/B/C“成功”仅表示在该测试源与输入节奏下持续消费、无无界年龄增长/无违规丢P帧，不代表实机端到端或视觉验收。失败必须标出第一个落后阶段，而不是只有总CPU或平均fps。30/60fps等负载按同源节奏分别固定，先不改变码率/期限；码流难度、分辨率、硬解和线程数须记录，避免混杂因素。
+
+只有阶段证据支持时才推荐下一实现：优先保留Python管理器，先缩小已定位的热路径（事件搬运或YUV显示），native/scrcpy派生显示sink是后备对照，不预先判定必需。原版scrcpy.exe不能直接承接CEV2 TLS/认证流；引入adapter或native IPC需另立实现/QA任务，不在本轮执行。此增量只将既有提案收束为可判定门槛，产品与候选保持冻结，待独立QA审阅后由经理归档提交。

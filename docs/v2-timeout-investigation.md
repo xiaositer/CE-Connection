@@ -1,5 +1,39 @@
 # v2首帧后timeout跨端调查提案（2026-12-10）
 
+## 本轮收束：生产无网络限速，有限TLS结果不是实机根因
+
+2026-12-10只读核实：Windows `network/session.py:200` 的 `bit_rate=4_000_000` 仅作为START字段发送；Android `CaptureService.kt:109` 将它传给 `MediaFormat.KEY_BIT_RATE`，这是编码目标码率。生产 `M1Client.kt` 的writer取出控制或视频消息后直接write头、write体、flush，再取下一包；没有发送sleep、token桶、每秒字节配额或等待逐包ACK。Windows `_send`也直接sendall。空队列等待、控制优先、3AU/8MiB有界队列和2/5/6秒保护是调度/资源/超时边界，不是可解除的带宽cap。**当前网络发送已经不限速；保持1280/30/4M不会再有一个可“放开”的网络速度开关。** 编码4M也不能证明实际链路吞吐足够。
+
+已开始的离线实验现已收束；没有继续增加对照、改变产品或触碰设备。生产NetworkSession、真实loopback TLS、固定合成Annex-B结构AU（不能作为可解码屏幕）结果如下：
+
+| 对照 | 实测交付/接收 | 结果 |
+|---|---|---|
+| 256KiB首IDR突发，再90个16KiB AU约4Mbps节奏 | 首IDR同一毫秒写入TLS；总3344ms；接受91帧，tx_ping=1/rx_pong=1 | streaming，无error，末次pending/buffered=0 |
+| 初始256KiB IDR，32KiB/s分段交付 | 2063ms时发送端遇关闭；首错时body期望262153、收到66536字节，接受0帧 | 约2000ms准确`timeout/idr_deadline`，并非5秒读取期限 |
+| 已接受小IDR后，256KiB P帧，128KiB/s | 首段125ms，完整写入2140ms，包交付2015ms；接受2帧、tx_ping=1/rx_pong=1 | streaming，无error |
+| 同一首帧后256KiB P帧，32KiB/s | 首段125ms；未完整交付；首错last_complete_age=5015ms，pending=262153、buffered=164840，接受1帧、tx_ping=2/rx_pong=0 | 准确`timeout/read_deadline`，发送端随后SSLEOFError |
+| 独立TLS慢接收，SO_SNDBUF/SO_RCVBUF请求4096，生产`_send`固定约8KiB测试JSON | 前3次约24072字节由缓冲吸收；第4次调用耗时2015ms | `TimeoutError`，验证生产写入2秒边界；不是Android生产writer或认证会话测试 |
+
+32KiB/s慢P帧组的控制响应与视频共用同一有序写流，PONG须等当前包体完成，不能插进AU中间；PC已发2个PING，但截至关闭未收到完整PONG。这证明慢包体交付可同时拖延心跳，不证明实机确有相同积压。128KiB/s组完整包后能恢复心跳。pending/buffered仅是解析阶段包长/已收字节，不代表socket/TLS总积压。
+
+这里“完整写入”是客户端sendall返回时间，不是对端完整包落地时刻；采样与最终接受计数验证到达进度，不将毫秒级发送计时当作链路带宽。256KiB/5秒约0.42Mbps、256KiB/2秒约1.05Mbps只是零额外开销的单包最低平均到达速率；真实编码/排队/调度还占期限，不能把它们当通用安全带宽指标。
+
+复核材料在已忽略的 `.runtime/throughput-20261210/run.py` 与 `results.json`；固定无敏感测试数据，无画面/secret日志。脚本退出0，临时TLS端点/线程/证书已由finally收尾。TLS/TCP缓冲确实掩盖了最初约24KiB写阻塞；慢AU组是应用分段sleep控制交付，不是USB物理链路限速实验。慢接收组使用独立TLS对调用生产`_send`，没有认证/状态机覆盖，修正下方原设计“客户端认证后”的表述范围。
+
+因此可证结论为：**首帧后5秒read_deadline能够由低包体到达速度重现；本次实机根因仍未确认。** 不增加超时、不解除长度或有界队列、不再开发所谓解除限速候选。最小实机下一步由经理/QA协调：保持1280/30/4M及发送不限速现状，统一加载诊断版本，只观察一次failure_point/包进度/两端固定码；若读期限则核实际半包，若inbound_idle则核心跳，不能用本地合成实验替代实机证据。本轮文档交独立QA只读复核，不称断流修复或验收通过。
+
+## 吞吐不足假设：有限本机TLS试验设计（先设计，后记录结果）
+
+用户提出延迟/断流可能同源于吞吐不足。本试验不改产品、参数门限或wire，不接手机、不读用户画面，只在loopback使用生产NetworkSession与固定结构性AU（不是可解码画面）。脚本/结果仅保留忽略目录.runtime/throughput-<时刻>，不是通用性能框架。
+
+1. **足够交付速率组**：固定16KiB AU（Annex-B NAL头+固定字节）及256KiB IDR突发，16KiB每约32.8ms对应约4Mbps的应用码流；生产TLS接收端正常消费。记录完整包时间、心跳计数、状态及是否timeout。实际能写进TLS不等于手机或物理网络达到4Mbps。
+2. **受控慢交付组**：同样256KiB IDR，分1KiB段按约32KiB/s送进真实TLS（完整AU约8秒），再做约128KiB/s（约2秒）对照。保持配置/大小/内容/后端阈值一致，记录第一段/最后段写入时间及生产pending/buffered、首个error/stopped字段。它验证的是完整包进度不足能否触发5秒读取总期限或等待IDR2秒，不是物理网络限速。另设先正常IDR后慢P帧以剥离初始IDR2秒因素，防止把2秒解释成5秒。
+3. **慢接收/写入门限组**：同一loopback TLS客户端认证后不读，缩小双方socket缓冲，以生产_send发送有界固定测试JSON直至socket缓冲填满；每次测send耗时。若2秒socket写超时，记录异常与耗时；若缓冲吸收了有限预算仍无超时，明确本组未复现，不无限灌流。此组单独验证写阻塞门限，不把服务端PING小包直接等同Android视频写2秒；产品worker的心跳/读写调度另以slow AU接收组观察。
+
+预先判据：正常速率无timeout而慢组出现可复现read_deadline/idr_deadline且数值进度支持，证明现有门限可以被低交付速率/突发触发；不能证明手机当次实际吞吐不足。心跳与视频同一顺序流，若视频包体未收全，后续PING/PONG即使已发送也不能被解析为独立包；观察tx/rx与last_complete_age_ms。有效吞吐粗阈值为payload字节/期限：256KiB在5秒内需>52.4KB/s（约0.42Mbps），若启动后2秒内等到该完整IDR则需>131KB/s（约1.05Mbps），还未计编码/排队/TLS/调度时间。4Mbps是目标平均值，不能排除大IDR突发/瞬时停顿或编码线程阻塞。
+
+缓冲限制：loopback、内核TCP缓冲、TLS记录缓冲可能吸收数据，发送器sleep只控制应用交付节奏；报告必须列实测首段/完整包及recv进度，不能声称测了USB物理吞吐/手机网络质量。实验失败/未复现也如实记，保持次数与预算有界。
+
 ## 最新本机真实TLS证据与交付
 
 收束更新：Android工程师已用生产解析/receive的10组合法心跳编号验证Long路径，经理确认该假设已证伪。Windows不再修改数值wire或扩张相关模拟。当前仍缺实机首先触发的failure_point及两端固定码时序；下一步由QA统一加载Android code4诊断APK（以Android工程师实际交付为准）、Windows网络与UI诊断候选，做一次对齐观测，不让用户盲配多次。本轮只诊断交付，不称断流修复。

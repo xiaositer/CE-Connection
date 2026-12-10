@@ -154,3 +154,69 @@ android/diagnostic-0.3.1-source-sha256.txt逐文件独立核对0差异。只读�
 诊断安装准备现已完成，断流/延迟/画质仍未修复验收。下一步由经理统一安排用户选择APK / USB 网络只投屏标签，填写192.168.131.247后点扫码连接；手机扫码确认，电脑请求共享授权，手机手动确认共享。QA不自动授予许可或反复配对。
 
 用户进一步要求固定分辨率放开速度限制试验，由开发核实是否存在真正网络限速项；4Mbps编码参数不能直接称网络cap。当前停在就绪，不新增吞吐实验/扫码，等待开发给出明确单变量控制项；不取消安全超时、队列或协议限制来称放开速度。USB只读基线保留。
+
+## 有限TLS吞吐对照结果只读复核（14:25）
+
+按经理要求仅阅读已存在`.runtime/throughput-20261210/run.py`与results.json，未运行/修改脚本、未操作设备或改已加载候选。读取时调查文档首节仍为设计，结果以既有JSON为准，本节不冒称QA独立重跑通过。
+
+现有5组结果：目标约4Mbps节奏加256KiB IDR组，3.344秒、91帧received/accepted、streaming、无error；首个256KiB IDR人为32KiB/s组，2秒idr_deadline，pending262153/buffered66536，accepted0；先正常IDR再256KiB P帧人为128KiB/s组，P帧约2015ms完整写入、accepted2且streaming无error；相同P帧人为32KiB/s组，约5秒read_deadline，pending262153/buffered164840、accepted1、tx_ping2/rx_pong0；独立TLS慢读组缩小socket缓冲至4096，生产_send第4次调用约2015ms出现TimeoutError。
+
+脚本实际通过sleep控制应用每1KiB写入节奏；慢帧期间同一发送锁防止PONG插进未完成帧，所以rx_pong0不能单独解释为物理网络无入站。这里是有界loopback/固定结构性NAL，未做真实手机编码、PC实际解码、USB吞吐、用户画面或网络质量测量。4Mbps组仅约3.3秒，不是稳定性验收。慢读组直接调用孤立生产_send，没有认证/完整状态机，不冒称Android写入看门狗已复现。当前JSON实际没有单独“初始IDR128KiB/s”组，128KiB/s对照是先成功IDR后的P帧，不混写组别。
+
+结论：结果可支持大包应用交付过慢/停顿会触发既有IDR或半包总期限的机制，也支持不能仅凭平均4Mbps或标称426Mbps排除瞬时阻塞；不能证明实机当次吞吐不足，更不能将人为256KiB慢发送当实际手机帧大小或真实USB测量。保持已就绪code4+最终Windows诊断，等待经理转交用户一次复现后采限定日志；没有新增设备/压力测试或请求用户操作。
+
+## code4最新实机：用户先延迟/卡住再断流，已取得首失败码（14:31采证）
+
+### 用户观察与边界
+
+经理转交用户最新明确顺序：**画面先明显延迟/卡住，随后才断流**。用户对照同机位v1可1k/30甚至60fps/8Mbps投屏反控，而v2低参数仍停顿timeout。这里完整保留为用户观察，未本轮重启v1或独立测量帧率/延迟；不能因没有网络cap就排除吞吐、编码、传输、解码或UI处理瓶颈。也不能据用户对照直接认定某一层根因。v1数据线恢复已确认，不重开无关线缆排查。
+
+### 最新机器证据与首失败码
+
+14:31:44核实指定手机本App PID27351未变，Windows PID38848仍14:22:07启动/Responding=true。只执行该PID限定logcat -d -t200，不截图、清日志、重启、安装或重新配对。ADB默认多buffer实际返回338行（与期望总200不一致）；发现后立即只保留所有CECapture固定行及其余最近行共200行，没有重复采集。原范围约14:27:50至14:28:08，少于5分钟。后续采证应显式限定main buffer并限制总行数，避免该参数语义差异。
+
+最新保存证据`logs/qa-v2-code4-drop-20261210-143144/app-pid-27351-logcat.txt`（200行，已脱敏）：
+
+- 14:28:02.337 S_CONFIG_QUEUED；同毫秒N_CONFIG_SENT，tx_config=1/tx_frame=0。
+- 14:28:02.338 S_FIRST_AU_QUEUED；02.339 N_FIRST_FRAME_SENT，writer=flush/write_ms=0/control_q=0/video_q=0，ping_rx=2/pong_rx=3/ping_tx=3/pong_tx=2。
+- **14:28:07.469 首个产品失败码N_REMOTE_TIMEOUT**，phase=dispatch_14，writer=idle/write_ms=0/control_q=0/video_q=0，ping_rx=5/pong_rx=6/ping_tx=6/pong_tx=5，tx_config=1/tx_frame=201。
+- 14:28:07.477 S_STOP_NETWORK，stage=au_queue/output_count=201；07.498 codec stop完成；07.500 release完成。
+
+只读源码核对N_REMOTE_TIMEOUT仅由收到PC ERROR(type14)的白名单timeout映射产生。故已证实本轮手机先接到电脑timeout，然后停止采集/释放；本限定日志没有更早的N_WRITE_TIMEOUT、N_READ_TIMEOUT、N_HEARTBEAT_TIMEOUT、S_FORMAT_REJECTED或S_AU_REJECTED。发送201帧是手机write完成计数，不是PC收到201帧或解码201帧；约5.13秒只是首发送至remote timeout时间差，不能当显示延迟。超时时队列0/write_ms0仅为该瞬时快照，不排除之前传输/处理停顿。心跳计数增长证明期间有双向合法心跳，不能据此排除最后半包、重入IDR等待或后来短时阻塞。
+
+### 与用户观察是否一致、PC缺口
+
+机器证据与“先有流，后由电脑timeout导致手机停止”一致；手机日志不记录电脑显示PTS/队列/UI停顿，不能独立证实或量化先前画面明显延迟/卡住的精确起点。延迟→断流相关性假设仍保留，尚未证明因果机制。
+
+新启动windows.stdout.txt/windows.stderr.txt均0字节，现有logs根没有本次产品持久诊断记录。官方CUA先前初始化失败，未绕过注入或内存读取，本轮不要求用户重扫。故PC最终failure_point/pending/buffered/last_complete_age/心跳/config计数仍缺，不能将N_REMOTE_TIMEOUT直接细化为read_deadline/idr_deadline/inbound_idle。采证时27184连接数0，当前主窗仍响应；用户可能已停止，不能补造退出原因。
+
+下一步应优先保留/取得用户当前主UI已有backend行（不重新配对），由经理协调；在具体PC分支出现前不放宽timeout、不推倒重构、不调码率称修复。此次没有产品修改、v1启动或新增设备实验。取得首固定码后设备采证停止。
+
+## v2与scrcpy v5.0.1对照文档独立审阅（仅研究审阅）
+
+只读审阅已落盘docs/v2-scrcpy-comparison.md、android-notes采集编码研究段、ui-notes PC研究段，并核对本地session.py/decoder.py/network_view.py/CaptureService/M1Client。没有测试、设备操作、v1启动或候选变更。另直接读取固定v5.0.1官方frame_buffer.c、DesktopConnection.java与develop.md复核关键外部事实；其余较细上游实现说明属于开发提供的固定源码研究，未将本轮局部复核冒称整套上游审计。
+
+### 已证实差异
+
+- 官方DesktopConnection独立video/audio/control socket及develop专用线程说明支持分通道对照。v2单TLS复用不同消息，控制优先不能穿插进未完成AU；分通道不会增加物理带宽，也不能单凭单连接断言TLS双向死锁。
+- 官方frame_buffer_push接收AVFrame并替换pending引用，确为已解码帧层。不能移植成随意覆盖压缩P帧；本地解码器也有最新QImage单槽，但更前面AU队列/转换仍可能积压。
+- 本地Decoder在独立线程decode(Packet)，thread_count=1，并执行RGB/QImage转换；GUI搬运压缩AU、取最新图像并平滑缩放。QTimer50ms、每tick最多3AU、至多一次显示：名义约20Hz显示与60AU/s搬运上界，不保证实际达到，也不是网络限速。该结构可降低流畅度，无法单独解释全部秒级延迟或timeout，需tick间隔、队列及阶段耗时。
+- Android callback绑定main Looper、1秒I帧目标及有界AU队列；本地PC背压可重新等待IDR。三方对这些本地差异描述相符；不据参数推定实际帧率/CBR/编码器性能。
+
+官方复核链接：[frame_buffer.c](https://github.com/Genymobile/scrcpy/blob/v5.0.1/app/src/frame_buffer.c#L43)、[DesktopConnection.java](https://github.com/Genymobile/scrcpy/blob/v5.0.1/server/src/main/java/com/genymobile/scrcpy/device/DesktopConnection.java#L51)、[develop.md](https://github.com/Genymobile/scrcpy/blob/v5.0.1/doc/develop.md)。
+
+### 候选机制与当前实机证据
+
+三方均正确保留“先延迟/卡住再断流”、N_REMOTE_TIMEOUT在手机释放之前、tx_frame201只是手机写完成、当刻idle/队列0不能排除此前停顿等边界。tx_config=1不足以支持“手机实际反复CONFIG恢复环”；PC自身视频队列溢出也可能置IDR等待，仍须failure_point/configs/accepted/包进度证明。约5.13秒时间差不能直接判read_deadline。没有把256KiB人为慢流当真实USB测量或把标称426Mbps当实测容量。
+
+GUI50ms、主线程编码回调、转换拷贝、单TLS控制耦合、请求IDR恢复反馈均可列候选；目前不能选定任何一个为根因。当前缺用户主UI backend文本，不能细化PC timeout；不要求用户为该缺口重扫。
+
+### 方案与shell权限边界
+
+同源合成流分离decode/转换/完整GUI测量，及按已命中分支验证恢复，是合理待派单方案，不是已跑结果。独立搬运、减少转换/native sink、编码HandlerThread、请求合并或双TLS通道都尚未实现/批准；涉及wire/第二通道认证须先提合同，不能无认证旁路、任意丢参考帧或取消超时过关。
+
+官方develop明确server由shell执行。普通MediaProjection APK不能直接获得scrcpy隐藏采集、静默授权或输入注入权限；可研究线程/缓冲/公开编码提示与客户端显示思路，必须保留用户授权、前台服务/撤销、TLS pin和协议边界。原scrcpy程序不能未经adapter当作CEV2 stdin播放器。
+
+### 审阅结论与未验收项
+
+三份研究的关键结论与本地代码/最新现场无实质冲突，可作为后续最小诊断方案的依据；不等于选定架构或验证修复。用户60fps成功属于用户基线，独立QA此前30fps固定入口证据不扩成60fps验收。仍未验收：PC实际首错分支、秒级延迟发生层、真实USB有效吞吐/瞬时停顿、采集/编码/解码/显示阶段耗时、恢复环是否发生、持续稳定性与正常退出失败修复。保持当前候选，无产品改动或修复成功声明。
