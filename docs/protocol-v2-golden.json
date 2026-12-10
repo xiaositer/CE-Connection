@@ -1,0 +1,158 @@
+{
+  "baseline": "v2.0-M1",
+  "endianness": "big",
+  "header_bytes": 24,
+  "vectors": [
+    {
+      "name": "client_hello",
+      "type": 1,
+      "generation": 0,
+      "sequence": 0,
+      "payload": {
+        "versions": [
+          "2.0"
+        ],
+        "app_version": "golden-1",
+        "app_instance_id": "00000000-0000-4000-8000-000000000001",
+        "codecs": [
+          "h264_annexb"
+        ],
+        "control_capabilities": [],
+        "audio": false
+      },
+      "packet_hex": "4345563202010000000000000000000000000000000000a77b2276657273696f6e73223a5b22322e30225d2c226170705f76657273696f6e223a22676f6c64656e2d31222c226170705f696e7374616e63655f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303031222c22636f64656373223a5b22683236345f616e6e657862225d2c22636f6e74726f6c5f6361706162696c6974696573223a5b5d2c22617564696f223a66616c73657d"
+    },
+    {
+      "name": "header_minimal_json",
+      "payload": {
+        "a": 1
+      },
+      "packet_hex": "4345563202010000000000000000000000000000000000077b2261223a317d",
+      "note": "envelope-only; hello schema rejects this body"
+    },
+    {
+      "name": "auth",
+      "type": 3,
+      "generation": 0,
+      "sequence": 1,
+      "payload": {
+        "token": "AAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "app_instance_id": "00000000-0000-4000-8000-000000000001"
+      },
+      "packet_hex": "43455632020300000000000000000000000000010000005f7b22746f6b656e223a224141414141414141414141414141414141414141414141414141222c226170705f696e7374616e63655f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303031227d"
+    },
+    {
+      "name": "auth_ok",
+      "type": 4,
+      "generation": 0,
+      "sequence": 1,
+      "payload": {
+        "session_id": "00000000-0000-4000-8000-000000000002",
+        "mode": "view_only",
+        "control_capabilities": []
+      },
+      "packet_hex": "4345563202040000000000000000000000000001000000627b2273657373696f6e5f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303032222c226d6f6465223a22766965775f6f6e6c79222c22636f6e74726f6c5f6361706162696c6974696573223a5b5d7d"
+    },
+    {
+      "name": "start",
+      "type": 6,
+      "generation": 0,
+      "sequence": 2,
+      "payload": {
+        "session_id": "00000000-0000-4000-8000-000000000002",
+        "codec": "h264_annexb",
+        "max_size": 1280,
+        "max_fps": 30,
+        "bit_rate": 4000000,
+        "audio": false,
+        "capture_mode": "full_display",
+        "requested_controls": []
+      },
+      "packet_hex": "4345563202060000000000000000000000000002000000bf7b2273657373696f6e5f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303032222c22636f646563223a22683236345f616e6e657862222c226d61785f73697a65223a313238302c226d61785f667073223a33302c226269745f72617465223a343030303030302c22617564696f223a66616c73652c22636170747572655f6d6f6465223a2266756c6c5f646973706c6179222c227265717565737465645f636f6e74726f6c73223a5b5d7d"
+    },
+    {
+      "name": "status",
+      "type": 5,
+      "generation": 0,
+      "sequence": 2,
+      "payload": {
+        "session_id": "00000000-0000-4000-8000-000000000002",
+        "state": "starting",
+        "projection_granted": true,
+        "accessibility_enabled": false,
+        "user_control_enabled": false,
+        "control_capabilities": [],
+        "reason": "none"
+      },
+      "packet_hex": "4345563202050000000000000000000000000002000000c77b2273657373696f6e5f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303032222c227374617465223a227374617274696e67222c2270726f6a656374696f6e5f6772616e746564223a747275652c226163636573736962696c6974795f656e61626c6564223a66616c73652c22757365725f636f6e74726f6c5f656e61626c6564223a66616c73652c22636f6e74726f6c5f6361706162696c6974696573223a5b5d2c22726561736f6e223a226e6f6e65227d"
+    },
+    {
+      "name": "video_config",
+      "type": 7,
+      "generation": 1,
+      "sequence": 3,
+      "payload": {
+        "session_id": "00000000-0000-4000-8000-000000000002",
+        "codec": "h264_annexb",
+        "width": 1280,
+        "height": 720,
+        "display_width": 1280,
+        "display_height": 720,
+        "rotation": 0,
+        "content_rect": {
+          "x": 0,
+          "y": 0,
+          "width": 1280,
+          "height": 720
+        },
+        "csd_base64": "AAAAAWcBAAAAAWgB",
+        "timebase": "microseconds"
+      },
+      "packet_hex": "43455632020700000000000100000000000000030000010d7b2273657373696f6e5f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303032222c22636f646563223a22683236345f616e6e657862222c227769647468223a313238302c22686569676874223a3732302c22646973706c61795f7769647468223a313238302c22646973706c61795f686569676874223a3732302c22726f746174696f6e223a302c22636f6e74656e745f72656374223a7b2278223a302c2279223a302c227769647468223a313238302c22686569676874223a3732307d2c226373645f626173653634223a2241414141415763424141414141576742222c2274696d6562617365223a226d6963726f7365636f6e6473227d"
+    },
+    {
+      "name": "stop",
+      "type": 12,
+      "generation": 0,
+      "sequence": 4,
+      "payload": {
+        "session_id": "00000000-0000-4000-8000-000000000002",
+        "reason": "user"
+      },
+      "packet_hex": "43455632020c0000000000000000000000000004000000457b2273657373696f6e5f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303032222c22726561736f6e223a2275736572227d"
+    },
+    {
+      "name": "stopped",
+      "type": 13,
+      "generation": 0,
+      "sequence": 4,
+      "payload": {
+        "session_id": "00000000-0000-4000-8000-000000000002",
+        "reason": "user",
+        "resources_released": true
+      },
+      "packet_hex": "43455632020d00000000000000000000000000040000005f7b2273657373696f6e5f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303032222c22726561736f6e223a2275736572222c227265736f75726365735f72656c6561736564223a747275657d"
+    },
+    {
+      "name": "structural_idr",
+      "type": 8,
+      "sequence": 4,
+      "generation": 1,
+      "payload_hex": "00000000000f424001000000016501",
+      "packet_hex": "43455632020800000000000100000000000000040000000f00000000000f424001000000016501",
+      "note": "Structural fixture, not a decodable picture; vectors are independent, not one session transcript"
+    }
+  ],
+  "negative_cases": [
+    "duplicate JSON key",
+    "NaN",
+    "BOM",
+    "sequence replay",
+    "flags!=0",
+    "video length>4194304",
+    "media before AUTH",
+    "M1 CONTROL",
+    "pin mismatch before token",
+    "expired or consumed token"
+  ]
+}

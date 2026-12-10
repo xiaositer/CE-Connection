@@ -72,3 +72,29 @@ D:\CE-Connection\.venv\Scripts\python.exe -m unittest discover -s D:\CE-Connecti
 新增 `docs/network-ui-plan.md`，定义人工USB网卡地址确认、配对与授权状态、独立网络画面、尺寸旋转及下一阶段反控边界；协议/Python API未冻结，不实现接入，不复用ADB is_usb身份。旧GUI保持原状。
 
 新增独立离线模块 `ui/decode_probe.py`，仅运行时导入实验依赖av，无网络/手机调用，生成动态测试源并验证H.264→RGB→QImage；它未被启动入口引用。本地 `.venv` av19.0.2实验通过：12帧均不同，源流及PNG/JSON在系统临时目录；详细输入/输出哈希、依赖版本和局限见方案。本轮旧UI自测5项通过0跳过；requirements保持冻结，拟增av须总管汇总后统一更新。尚无真实手机投屏成功证据，等待协议协调与独立QA。
+
+## 2026-12-09 v2.0-M1 GUI/解码实现交付
+
+按总管今日批准的D1实现基线开发（协议文档旧标题尚写草案，以总管最新授权为准）。新增 ui/network_view.py、ui/decoder.py、ui/routes.py，入口仍为原 run_app，但增加两个路线标签。旧MainWindow及接口v1保留；路线活动/操作中禁止切换，退出协调两个后台清理。未调用手机或旧scrcpy窗口。
+
+网络页：显示本机网卡名称和IP，必须人工填写属于本机的具体IPv4，不把IP或ADB is_usb当网络身份。用户选择核心生成的PEM证书/私钥，私钥路径密码样式显示；UI不生成另一套身份。开始后展示完整SHA256指纹、一次性token及有效秒数；配对成功、过期、停止均清除token。支持请求手机共享授权、停止接收、无有效会话时重新配对；只显示固定安全失败提示，不输出后端异常repr以免泄漏秘密。不改共享/路由/防火墙、不实现控制。
+
+NetworkView(backend=...)可注入mock，真实模式仅调用network.ListenOptions/NetworkSession；不自建socket或第二种协议。本轮结束前已核对核心落地的VideoConfig：csd为已解码bytes、content_rect为(x,y,w,h) tuple，EncodedVideo附config；直接按此契约消费。事件metadata接受只含state的本地状态事件，不将缺少projection_granted误判为授权撤销。证书路径需先通过核心ensure_identity工具准备，具体cryptography固定版本待总管统一汇总，不擅自新增猜测版本。
+
+解码工作线程：压缩队列最多3个AU/8MiB，超载清队列并明确停止会话，不任意丢P帧继续；等待IDR并检查NAL类型，代际变化重建codec，csd+AU送PyAV。解码尺寸与config核对，RGB按line_size深拷贝QImage，content_rect去padding；rotation只作元数据，按D1不重复旋转。GUI只取最新解码图像、按比例显示，无鼠标反控。停止/断流/权限撤销清画面、清压缩队列并递增本地epoch，迟到解码结果不能重新显示。解码线程close最多join 0.5秒；若未结束，保留窗口及错误供重试，不宣称线程已退出；Python无法强杀阻塞原生解码调用，畸形流隔离仍是QA风险点。
+
+## 本轮开发自测
+
+项目.venv Python3.12.10，PySide6/shiboken6 6.12.1，av19.0.2；requirements新增固定av==19.0.2。`pip check`通过。`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/Scripts/python.exe -m unittest discover -s tests -p 'test_ui*.py' -v`：9项通过，0跳过，2.516秒。tests/test_ui_network.py覆盖mock配对与token清除/停止、非法监听地址、3轮有界解码线程关闭、真实H264 AU解码、reset清结果、新代际非IDR等待及新IDR恢复；既有5项UI测试均通过。
+
+H264回归输入为测试中使用libx264实时编码得到的128×72 YUV420P帧（Y=80，UV=128，ultrafast/zerolatency），不是把静态PNG当视频；实际传入压缩H264 AU，PyAV解码并生成QImage，验证尺寸和代际。不依赖手机或外部媒体，未写入私密图像。原动态12帧decode_probe仍可单独运行，原证据与边界仍适用。
+
+尚未执行手机端到端、TLS真实配对、可见窗口视觉/旋转验收、1280/30性能或畸形流原生阻塞测试；需要独立QA，开发自测不是验收。正常启动仍用start.ps1；用户需先准备核心身份文件，网络页选择地址与PEM后开始接收。本轮未提交/推送Git，未改network目录或其他工程师文件。
+
+### 真实核心 API 对齐补充（2026-12-09）
+
+已阅读 docs/network-implementation.md 并对照实际公开API。requirements统一固定 PySide6-Essentials==6.12.1、av==19.0.2、cryptography==51.0.1；后者由核心工程师安装在项目.venv，已用pip show确认路径和版本，未全局安装。此记录替代上文cryptography待定说明。
+
+网络GUI运行时直接使用真正的 ListenOptions/NetworkSession；不保留自造wire。新增回归使用核心真实 PairingInfo、NetworkEvent、VideoConfig、EncodedVideo，并以mock仅替换会话I/O；VideoConfig.csd bytes与content_rect tuple均按实际API传递。真实libx264编码样本通过mock take_video进入NetworkView→Decoder→QImage→QPixmap，已验证显示非空及projection_granted=false后清帧；测试在Qt offscreen运行，无网络监听或手机访问。
+
+最终命令同上，9项全部通过、0跳过，2.879秒；pip check通过，改动文件diff --check通过。代际2回归使用replace生成generation=2的真实不可变VideoConfig，非IDR不显示、新IDR恢复；3轮空闲Decoder关闭均在0.7秒断言内完成。未运行核心QA职责的真实TLS测试或旧ADB，不将核心20项开发自测冒记为UI执行结果。端到端网络/手机和可见窗口验收仍待独立QA。

@@ -1,0 +1,242 @@
+package com.ceconnection.capture
+
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONArray
+import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.util.ArrayDeque
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocket
+
+internal data class CaptureOptions(val maxSize: Int, val fps: Int, val bitRate: Int)
+
+/** One pairing, one capture; no reconnect, cached credentials or control support. */
+internal class M1Client(private val instanceId: String, private val event: (String) -> Unit,
+    private val dispatch: ((() -> Unit) -> Unit) = { Handler(Looper.getMainLooper()).post(it) }) {
+    private fun post(action: () -> Unit) = dispatch(action)
+    private val lock = Object()
+    private val controls = ArrayDeque<WireMessage>()
+    private val video = ArrayDeque<WireMessage>()
+    private val timer = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var socket: SSLSocket? = null
+    @Volatile private var closed = false
+    @Volatile private var authenticated = false
+    @Volatile private var lastRead = System.nanoTime()
+    @Volatile private var writeStarted = 0L
+    @Volatile var sessionId = ""; private set
+    @Volatile var options: CaptureOptions? = null; private set
+    @Volatile private var stopping = false
+    @Volatile private var state = "paired"
+    private var inSequence = 0L
+    private var outSequence = 0L
+    private var queuedBytes = 0
+    private var waitingIdr = true
+    private var config: WireMessage? = null
+    private var pingId = 0L
+    @Volatile private var releaseSent = false
+    val canAuthorize: Boolean get() = !closed && !stopping && state == "awaiting_projection"
+    var onStop: ((String) -> Unit)? = null
+    var onKeyframe: (() -> Unit)? = null
+    private fun notify(text: String) { post { event(text) } }
+
+    fun connect(ip: String, port: Int, pin: String, token: String) {
+        require(token.matches(Regex("[A-Z2-7]{26}")))
+        val startedAt = System.nanoTime()
+        timer.scheduleWithFixedDelay({
+            if (!closed) {
+                val now = System.nanoTime()
+                if ((!authenticated && now - startedAt > 15_000_000_000L) ||
+                    (writeStarted != 0L && now - writeStarted > 2_000_000_000L)) fail()
+            }
+        }, 100, 100, TimeUnit.MILLISECONDS)
+        Thread({
+            try {
+                val tls = PinnedTls.connect(ip, port, pin)
+                if (closed) { tls.close(); return@Thread }
+                socket = tls
+                writeDirect(1, JSONObject().put("versions", JSONArray().put("2.0"))
+                    .put("app_version", "0.2.0-M1").put("app_instance_id", instanceId)
+                    .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", JSONArray()).put("audio", false))
+                val hello = readMessage(2)
+                require(hello.getString("version") == "2.0" && hello.getString("auth_method") == "one_time_token")
+                M1Wire.uuid(hello, "server_id")
+                require(M1Wire.integer(hello, "max_json_bytes", 16384, 16384) == 16384)
+                M1Wire.integer(hello, "max_video_bytes", 4194304, 4194304)
+                M1Wire.integer(hello, "heartbeat_ms", 2000, 2000)
+                writeDirect(3, JSONObject().put("token", token).put("app_instance_id", instanceId))
+                val auth = readMessage(4)
+                sessionId = M1Wire.uuid(auth, "session_id")
+                require(auth.getString("mode") == "view_only")
+                M1Wire.emptyArray(auth, "control_capabilities")
+                authenticated = true
+                Thread({ writer() }, "ce-m1-writer").start()
+                status("paired", false, "none")
+                notify("已配对，等待电脑开始请求")
+                timer.scheduleWithFixedDelay({
+                    if (!closed) {
+                        val now = System.nanoTime()
+                        if (now - lastRead > 6_000_000_000L || (writeStarted != 0L && now - writeStarted > 2_000_000_000L)) fail()
+                        else if (authenticated && !stopping) sendJson(10, session().put("ping_id", pingId++ and 0xffffffffL))
+                    }
+                }, 1, 2, TimeUnit.SECONDS)
+                while (!closed) receive()
+            } catch (_: Exception) { fail() }
+        }, "ce-m1-reader").start()
+    }
+
+    private fun session() = JSONObject().put("session_id", sessionId)
+    fun status(next: String, granted: Boolean, reason: String) {
+        state = next
+        sendJson(5, session().put("state", next).put("projection_granted", granted)
+            .put("accessibility_enabled", false).put("user_control_enabled", false)
+            .put("control_capabilities", JSONArray()).put("reason", reason))
+    }
+    private fun sendJson(type: Int, value: JSONObject) {
+        synchronized(lock) {
+            if (closed) return
+            if (controls.size >= 32) { fail(); return }
+            controls.add(WireMessage(type, 0, value.toString().toByteArray(Charsets.UTF_8)))
+            lock.notifyAll()
+        }
+    }
+    fun configure(json: JSONObject) {
+        synchronized(lock) {
+            check(!stopping)
+            config = WireMessage(7, 1, json.put("session_id", sessionId).toString().toByteArray(Charsets.UTF_8))
+            video.clear(); queuedBytes = 0; waitingIdr = true
+            video.add(config!!)
+            lock.notifyAll()
+        }
+    }
+    fun frame(pts: Long, idr: Boolean, data: ByteArray) {
+        if (closed || stopping) return
+        require(pts >= 0 && data.isNotEmpty() && data.size <= 4194304 - 9)
+        synchronized(lock) {
+            if (config == null) return
+            if (video.count { it.type == 8 } >= 3 || queuedBytes + data.size + 9 > 8 * 1024 * 1024) {
+                video.clear(); queuedBytes = 0; waitingIdr = true
+                video.add(config!!)
+                post { onKeyframe?.invoke() }
+            }
+            if (waitingIdr && !idr) return
+            waitingIdr = false
+            val payload = ByteBuffer.allocate(data.size + 9).putLong(pts).put(if (idr) 1.toByte() else 0.toByte()).put(data).array()
+            video.add(WireMessage(8, 1, payload)); queuedBytes += payload.size; lock.notifyAll()
+        }
+    }
+    private fun writer() {
+        try {
+            while (!closed) {
+                val message = synchronized(lock) {
+                    while (!closed && controls.isEmpty() && video.isEmpty()) lock.wait()
+                    if (closed) return
+                    if (controls.isNotEmpty()) controls.removeFirst() else video.removeFirst().also {
+                        if (it.type == 8) queuedBytes -= it.payload.size
+                    }
+                }
+                writeStarted = System.nanoTime()
+                val stream = socket!!.outputStream
+                check(outSequence < Long.MAX_VALUE)
+                stream.write(M1Wire.header(message.type, message.generation, outSequence++, message.payload.size))
+                stream.write(message.payload); stream.flush()
+                writeStarted = 0L
+            }
+        } catch (_: Exception) { fail() }
+    }
+    private fun writeDirect(type: Int, json: JSONObject) {
+        val bytes = json.toString().toByteArray(Charsets.UTF_8)
+        writeStarted = System.nanoTime()
+        socket!!.outputStream.apply { write(M1Wire.header(type, 0, outSequence++, bytes.size)); write(bytes); flush() }
+        writeStarted = 0
+    }
+    private fun exact(size: Int): ByteArray {
+        val data = ByteArray(size)
+        val deadline = System.nanoTime() + 5_000_000_000L
+        var offset = 0
+        while (offset < size) {
+            val remaining = deadline - System.nanoTime()
+            require(remaining > 0)
+            socket!!.soTimeout = (remaining / 1_000_000).coerceAtLeast(1).toInt()
+            val count = socket!!.inputStream.read(data, offset, size - offset)
+            check(count > 0); offset += count
+        }
+        return data
+    }
+    private var lastType = 0
+    private fun readMessage(expected: Int? = null): JSONObject {
+        val header = ByteBuffer.wrap(exact(24))
+        require(header.int == 0x43455632 && header.get().toInt() == 2)
+        val type = header.get().toInt() and 255
+        require(type in setOf(2, 4, 5, 6, 9, 10, 11, 12, 13, 14))
+        require(header.short.toInt() == 0)
+        val generation = header.int
+        require(generation == if (type == 9) 1 else 0)
+        require(header.long == inSequence++ && inSequence > 0)
+        val size = header.int
+        require(size in 2..16384 && (expected == null || type == expected))
+        val json = M1Wire.parseJson(exact(size))
+        lastType = type; lastRead = System.nanoTime()
+        if (authenticated && type != 14) require(json.getString("session_id") == sessionId)
+        return json
+    }
+    private fun receive() {
+        val json = readMessage()
+        when (lastType) {
+            6 -> {
+                check(options == null && !stopping)
+                require(json.getString("codec") == "h264_annexb" && json.getString("capture_mode") == "full_display")
+                M1Wire.falseValue(json, "audio"); M1Wire.emptyArray(json, "requested_controls")
+                options = CaptureOptions(M1Wire.integer(json, "max_size", 256, 1920), M1Wire.integer(json, "max_fps", 1, 60), M1Wire.integer(json, "bit_rate", 100000, 20000000))
+                status("awaiting_projection", false, "none")
+                notify("电脑已请求投屏，请点击屏幕授权")
+            }
+            9 -> { check(state == "streaming"); require(json.getString("reason") in setOf("startup", "backpressure", "decode_error")); post { onKeyframe?.invoke() } }
+            10 -> { val id = json.get("ping_id"); require(id is Long && id in 0..0xffffffffL); sendJson(11, session().put("ping_id", id)) }
+            11 -> { val id = json.get("ping_id"); require(id is Long && id in 0..0xffffffffL) }
+            12 -> { require(json.getString("reason") in setOf("user", "projection_revoked", "locked", "network", "error")); stopping = true; clearVideo(); post { onStop?.invoke("user") ?: released("user", true) } }
+            13 -> {
+                check(stopping)
+                require(json.get("resources_released") == true)
+                require(json.getString("reason") in setOf("user", "projection_revoked", "locked", "network", "error"))
+                close()
+            }
+            14 -> fail()
+            // PC cannot authoritatively report phone permission/status.
+            else -> error("Unexpected message")
+        }
+    }
+    private fun clearVideo() { synchronized(lock) { video.clear(); queuedBytes = 0 } }
+    fun stop(reason: String) {
+        if (closed || stopping) return
+        if (!authenticated) { close(); return }
+        stopping = true; clearVideo()
+        synchronized(lock) {
+            controls.clear()
+            sendJson(12, session().put("reason", reason))
+        }
+    }
+    fun released(reason: String, remote: Boolean = false) {
+        if (closed || releaseSent) return
+        if (!authenticated) { close(); return }
+        releaseSent = true
+        clearVideo()
+        if (!remote) stop(reason)
+        sendJson(13, session().put("reason", reason).put("resources_released", true))
+        runCatching { timer.schedule({ close() }, 2500, TimeUnit.MILLISECONDS) }
+    }
+    private fun fail() {
+        if (closed) return
+        close(); post { onStop?.invoke("network") }; notify("连接结束或协议验证失败，请重新配对")
+    }
+    fun close() {
+        if (closed) return
+        closed = true
+        runCatching { socket?.close() }
+        timer.shutdownNow()
+        synchronized(lock) { controls.clear(); video.clear(); lock.notifyAll() }
+    }
+}
+
+internal object ActiveConnection { var client: M1Client? = null }

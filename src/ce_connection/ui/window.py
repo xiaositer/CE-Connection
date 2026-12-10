@@ -211,6 +211,7 @@ class MainWindow(QMainWindow):
 
 def run_app() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
-    window = MainWindow()
+    from .routes import ConnectionWindow
+    window = ConnectionWindow()
     window.show()
     return app.exec()

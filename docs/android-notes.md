@@ -1,5 +1,61 @@
 # Android开发交付记录
 
+## 2026-12-10专属测试身份入口增量
+
+仅修改android/tools/simulate_m1.py、check-jvm.ps1及Android文档。新增可选IdentityDirectory/CE_ANDROID_JVM_IDENTITY_DIRECTORY，默认每次选新UUID专属路径；路径限制为.tools/jvm-identity-*直接子目录，核心ACL及证书pin保持严格。未删除旧身份、未改已有ACL、未自动迁移私钥或失败回退。核心创建新目录的权限操作保持原实现。
+
+Python语法/隔离路径选择检查与PowerShell解析通过；未导入/启动后端、未监听27189、未运行JVM模拟/构建、未生成身份或改App。脚本SHA256与QA命令见android-development.md首节。APK只读复核仍为f0a3a854b1adfd08e3cdc1f61c2dc0f38b8ab630f418cf998f082b86fcc8e3c7。交总管安排QA在网络/UI任务不占模拟端口时独立执行，未宣称本增量互通通过；未提交推送。
+
+## 2026-12-10恢复主线：Android待命状态
+
+总管恢复v2主线，Android仅核对交付并待命处理具体缺陷。本轮只读核验APK SHA256仍为`f0a3a854b1adfd08e3cdc1f61c2dc0f38b8ab630f418cf998f082b86fcc8e3c7`；Gradle源码版本仍0.2.0-M1/code2，六个Kotlin源码修改时间均早于最终APK，未发现构建后新增的Android源码修改。未重编译、改包、重跑模拟或安装。
+
+当前protocol-v2.md及黄金报文仍为原M1基线；W01–W03核心修复未改变本机模拟使用的ListenOptions/ensure_identity/NetworkSession公开方法，未发现新增Android wire/API适配项（本轮只读对照，不代表新互通验证）。旧`.tools/simulation-identity`目录可能被新的严格ACL检查拒绝；保持拒绝行为，不绕过pin/ACL、不自动复制或迁移旧私钥。Windows W01–W03独立QA及JVM模拟独立QA依总管安排推进。
+
+Android剩余范围仍为实机采集/USB TLS/真实画面、授权撤销锁屏及稳定性验证；旋转停止后需重新配对授权，仍有此前5项lint警告。总管已确认独立包QA另行交付，本对话不冒称重测。未恢复反控/音频/中文或拖动，未操作手机/ADB、未提交推送。本轮仅更新本文恢复记录。
+
+## 2026-12-09最终交付（本节优先于历史状态）
+
+正式命令`& .\android\build-local.ps1`的assembleDebug及lintDebug均成功，日志`android/.tools/build-final.log`：BUILD SUCCESSFUL in2m4s，44任务（13执行/31最新）。Lint报告`android/app/build/reports/lint-results-debug.html`及.txt/.xml为0 errors、5 warnings。已修复两处固定频率定时器补跑风险，改为固定延迟；剩余为CustomX509TrustManager（协议要求显式pin）、DataExtractionRules、MissingApplicationIcon及两处SetTextI18n，未屏蔽检查。
+
+最终APK：`D:\CE-Connection\android\app\build\outputs\apk\debug\app-debug.apk`，2,495,454字节，com.ceconnection.capture，0.2.0-M1/code2，min33、target/compile34。**SHA256 `f0a3a854b1adfd08e3cdc1f61c2dc0f38b8ab630f418cf998f082b86fcc8e3c7`**；此前57697d...为修复前旧构建，不再交付。apksigner验证通过（v2），RSA2048调试证书CN=Android Debug,O=Android,C=US，证书SHA256 `0d5b4a97d4a8613bd99e81f00de1b6bdfa517146b460de3b858b036f19deeb0d`。密钥仅.user-home/debug.keystore，密钥/SDK/缓存/APK忽略规则均实查通过。
+
+最终`& .\android\tools\check-jvm.ps1`复测通过，日志`.tools/simulation-final.log`：badpin PASS、normal PASS。正常场景跨3秒心跳后STOP，同一生产代码完成真实loopback TLS、配对/START、固定结构性AU和停止；黄金头、JSON负例、AVCC和SPS Baseline正反例亦通过。不是真实画面/USB测试。部分独立checksum文件404未导致绕过校验，后续Gradle完成原官方源下载；官方HEAD的X-Checksum-SHA1也已查到。
+
+尚未手机安装/运行、USB网卡TLS、实际MediaProjection/硬编码/PC解码及30分钟稳定性QA；旋转/尺寸变化停止并要求重新配对授权，无连续代际恢复。无音频、无障碍反控、中文输入或旧拖动。开发未ADB/操作手机/安装APK/提交推送，由总管协调独立QA安装验收。
+
+## 2026-12-09 SDK许可授权后继续开发（当前状态）
+
+总管在聊天中明确授权开发工具接受仅本项目必要的Android SDK标准许可。开发工具于2026-12-09实际接受`android-sdk-license`，SDK安装提示中许可版本为January16,2019，名称Android Software Development Kit License Agreement，官方入口https://developer.android.com/studio/terms 。不是用户手动执行；没有接受账号、付费、商店发布或额外服务合同。安装日志`android/.tools/sdk-install.log`保留实际全文及Accept提示，sdkmanager退出0。
+
+Google官方命令行包`https://dl.google.com/android/repository/commandlinetools-win-15859902_latest.zip`已实际下载，SHA256 `90ae805d20434428bffcb699c290860f19bb5f66a67e6b330067e3de801fb04a`与官方https://developer.android.com/studio/公布值一致；解压到.tools/android-sdk/cmdline-tools/latest。SDK34与BuildTools34.0.0仅用官方sdkmanager安装在.tools/android-sdk，由工具处理组件归档校验，未另行独立重下载核验组件归档。未全局安装、未改驱动/路由/防火墙。
+
+已读取冻结v2.0-M1及黄金报文，新增M1Wire/M1Client/AnnexB，接入Activity真实配对输入与CaptureService编码输出。版本0.2.0-M1/versionCode2。独立读写线程、严格UTF8/重复key/深度/数组/整数校验、完整DER证书pin/有效期、TLS后一次token、START后用户授权、3AU/8MiB队列、溢出CONFIG+IDR恢复、2秒写入看门狗、心跳、STOP/STOPPED、锁屏/撤销释放；不缓存token、不自动重连。API34默认全屏授权。实际SPS检查Baseline，输出部分帧/PTS倒退不猜测修复而停止。旋转/尺寸变化停止当前连接并需重新配对授权，无会话内连续代际恢复。无音频或反控。
+
+恢复后正式Kotlin2.0.21编译及打包已实际完成，已生成 `D:\CE-Connection\android\app\build\outputs\apk\debug\app-debug.apk`（2,418,101字节），版本0.2.0-M1/code2，min33/target34。SHA256 `57697d2b798299a590e99485a676cd5a310fbde12c52782c1d2131111ef2e487`。apksigner verify --verbose --print-certs返回Verifies，APK v2签名通过，RSA2048调试签名，DN `CN=Android Debug, O=Android, C=US`，签名证书SHA256 `0d5b4a97d4a8613bd99e81f00de1b6bdfa517146b460de3b858b036f19deeb0d`。密钥仅android/.user-home/debug.keystore，git check-ignore确认排除提交。此时整组Gradle构建尚未完成，lint依赖仍解析中，最终结果后续补记，不能把APK出现当lint已通过。
+
+构建期间Gradle自动在同一项目SDK目录安装Platform-Tools37.0.3；没有运行其ADB或任何设备操作。部分Gradle官方依赖下载停滞时，停止本项目daemon后用PowerShell从同一Google Maven/Maven Central取得同版本构件并对照官方SHA1后填入项目缓存；未更换源/版本/关闭lint。Google lint构件校验通过；Kotlin-reflect1.9.20的官方校验URL返回404，手工下载文件未放入缓存，交Gradle从原官方源处理。日志.tools/build-resume.log、build-complete.log及此前分段日志保留真实中断与恢复过程。
+
+主机测试入口android/tools/check-jvm.ps1，使用生产网络代码与已冻结Python后端真实loopback TLS：错误pin拒绝、正确配对/START/结构性AU传递/STOP通过；同时逐个黄金报文头比对，拒绝重复key/NaN/非法数字/多文档、bool冒充int，AVCC转换和不完整AU拒绝检查。模拟只发送固定结构性NAL，不是可解码屏幕画面；不算USB或实机验证。测试依赖org.json jar只在.tools，未加入产品依赖。
+
+独立QA仍需验证实际APK安装、Android13硬件编码、授权拒绝/撤销/锁屏/停止、USB网卡TLS、真实解码与延迟、背压和持续稳定性。开发未操作手机/ADB/安装APK，手机由QA独占；未提交推送。以下为之前阶段的历史记录，许可阻塞已解除。
+
+## 2026-12-09恢复：工具链与M1前置工作
+
+经理授权仅项目内官方工具下载，未授权代接受SDK许可。已通过Adoptium官方API取得Temurin17 Windows x64 ZIP：版本17.0.21.1+2，SHA256 `eafba0944f777abdc74d5aad16049c9b5a1275b6ce99e2939ba9f7f3e6f08c87`；实际ZIP校验一致并解压至android/.tools/jdk-17。来源 `https://api.adoptium.net/v3/assets/latest/17/hotspot?architecture=x64&image_type=jdk&os=windows&vendor=eclipse`，实际发行包由adoptium/temurin17-binaries官方GitHub发布。Gradle8.9从services.gradle.org下载中；另启curl有界下载作为PowerShell下载诊断，不将未校验文件视作可用工具。
+
+**SDK许可阻塞（未代接受）：** 官方下载页 https://developer.android.com/studio 的命令行工具下载要求事先同意Android Software Development Kit License Agreement；完整条款 https://developer.android.com/studio/terms 。第2.1/2.2条说明使用前须同意、点击接受或使用即视作同意；代表组织接受涉及2.4条授权。本对话未下载/使用SDK，未执行sdkmanager --licenses、未写licenses接受哈希、未自动回答y。需要总管取得用户对该官方许可的明确接受，再授权继续下载SDK command-line tools、platforms;android-34、build-tools;34.0.0；不需用户挑选工具或配置环境。
+
+经理在聊天中批准D1 wire为M1实现基线，但仓库文档目前仍标未冻结，待核心负责人更新冻结文档/黄金报文。已开始独立PinnedTls基础实现：只接受用户事先输入的完整64位DER SHA256，检查证书有效期，每次新SSLContext，TLS1.2/1.3，握手成功且pin相符才返回socket；不信任首次网络指纹、不记录token。此工具尚未编译/测试、尚未接Activity，不代表网络协议完成。现有APK源码仍是本地采集原型；不宣称可投屏。
+
+JDK实跑java -version成功，输出Temurin-17.0.21.1+2。构建前置检查再次退出1，现准确停于缺少android/.tools/android-sdk/platforms/android-34/android.jar；未进入Kotlin编译/lint。日志android/.tools/build-check-2026-12-09.log（忽略提交）。APK未生成，无实际APK路径、哈希或签名证书。Gradle官方SHA256文件已取得，值d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab；包下载未完成时不得运行或声称校验通过。
+
+随后PowerShell下载Gradle包完成，实际SHA256与上述官方值一致，解压到android/.tools/gradle-8.9，gradle --version实跑成功（8.9，JVM17.0.21.1）。备用curl JDK下载180秒超时，未使用其不完整ZIP；全部下载残留在.tools忽略目录。现构建所缺的主要本地工具为尚待许可的Android SDK。
+
+独立基础代码验证：用已校验Gradle自带Kotlin1.9.23编译器对PinnedTls.kt执行JVM17编译，退出0，类文件只输出android/.tools/tls-compile。此检查只证明该独立文件可编译，不代表项目Kotlin2.0.21/Android编译、TLS负例测试或模拟端互通通过。备用curl Gradle下载亦180秒超时，未使用不完整文件；下载进程均结束。未操作手机、ADB或安装APK，未提交推送。
+
+D1 Android侧重点：API34应以createConfigForDefaultDisplay请求全屏，不能允许单应用共享后假装全屏；MediaCodec回调需要处理CODEC_CONFIG/PARTIAL_FRAME、AVCC转AnnexB及SPS/PPS/IDR NAL校验；禁B帧并校验能力，不可只依赖关键帧标志。背压需要独立有界发送队列和可关闭socket的写入看门狗，不能在主线程/编码回调阻塞写入。上述是实现要求，未发现必须更改wire的字段阻断。完整连接配对UI、帧解析/状态机、心跳、背压、STOP、模拟端互通尚未交付。
+
 2026-12-08，本开发对话仅新增android/与本文、android-development.md；未修改其他开发对话文件，未提交或推送。
 
 ## 本地工具只读检查

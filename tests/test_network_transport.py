@@ -1,0 +1,193 @@
+import base64
+import json
+from pathlib import Path
+import socket
+import ssl
+import struct
+import tempfile
+import time
+import unittest
+import uuid
+
+from ce_connection.network import ListenOptions, NetworkSession, ensure_identity
+from ce_connection.network.security import verify_certificate_pin
+from ce_connection.network.wire import HEADER, NetworkError, decode_json, encode, validate_header
+
+
+class WireTests(unittest.TestCase):
+    def test_published_golden_vectors(self):
+        vectors=json.loads(Path('docs/protocol-v2-golden.json').read_text())['vectors']
+        for vector in vectors:
+            payload=bytes.fromhex(vector['payload_hex']) if 'payload_hex' in vector else vector['payload']
+            packet=encode(vector.get('type',1),vector.get('sequence',0),payload,vector.get('generation',0))
+            self.assertEqual(packet.hex(),vector['packet_hex'],vector['name'])
+
+    def test_header_golden_and_limits(self):
+        packet = encode(1, 0, {'a':1})
+        self.assertEqual(packet.hex(), '4345563202010000000000000000000000000000000000077b2261223a317d')
+        for head in [HEADER.pack(b'CEV2',2,8,0,1,0,4194305),
+                     HEADER.pack(b'CEV2',2,1,0,0,1,10),
+                     HEADER.pack(b'CEV2',2,1,1,0,0,10)]:
+            with self.assertRaises(NetworkError):
+                validate_header(head,0)
+
+    def test_strict_json(self):
+        for payload in [b'{"x":1,"x":2}', b'{"x":NaN}', b'[]', b'\xef\xbb\xbf{}', b'{"x":"'+b'a'*257+b'"}']:
+            with self.assertRaises(NetworkError):
+                decode_json(payload)
+
+
+class TransportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        base = Path('.runtime')
+        base.mkdir(exist_ok=True)
+        cls.temp = tempfile.TemporaryDirectory(dir=base)
+        cls.cert, cls.key, cls.identity = ensure_identity(Path(cls.temp.name)/'identity')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def setUp(self):
+        self.server = NetworkSession(ListenOptions('127.0.0.1',self.cert,self.key,0))
+        self.info = self.server.start_listening()
+        self.seq = 0
+        self.instance = str(uuid.uuid4())
+
+    def tearDown(self):
+        if hasattr(self,'client'):
+            self.client.close()
+        self.server.close()
+
+    def connect(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        # Simulator deliberately uses explicit pin instead of CA trust.
+        context.check_hostname=False
+        context.verify_mode=ssl.CERT_NONE
+        self.client=context.wrap_socket(socket.create_connection((self.info.address,self.info.port)),server_hostname='localhost')
+        self.client.settimeout(3)
+        self.assertTrue(verify_certificate_pin(self.client.getpeercert(binary_form=True),self.info.certificate_sha256))
+
+    def send(self,kind,obj,generation=0):
+        packet=encode(kind,self.seq,obj,generation)
+        # Deliberately fragment envelope at non-field boundaries.
+        self.client.sendall(packet[:3])
+        self.client.sendall(packet[3:])
+        self.seq+=1
+
+    def receive(self):
+        def exact(n):
+            data=b''
+            while len(data)<n:
+                chunk=self.client.recv(n-len(data))
+                if not chunk:
+                    raise EOFError()
+                data+=chunk
+            return data
+        header=HEADER.unpack(exact(24))
+        body=exact(header[-1])
+        return header[2],decode_json(body)
+
+    def auth(self,token=None):
+        self.connect()
+        self.send(1,dict(versions=['2.0'],app_version='test',app_instance_id=self.instance,
+                         codecs=['h264_annexb'],control_capabilities=[],audio=False))
+        self.assertEqual(self.receive()[0],2)
+        self.send(3,dict(token=token or self.info.token,app_instance_id=self.instance))
+        kind,obj=self.receive()
+        return kind,obj
+
+    def wait_state(self,state):
+        deadline=time.monotonic()+2
+        while self.server.state!=state and time.monotonic()<deadline:
+            time.sleep(.01)
+        self.assertEqual(self.server.state,state)
+
+    def test_auth_wrong_token_and_unauthenticated_media(self):
+        self.assertEqual(self.auth('A'*26)[0],14)
+        self.assertIsNone(self.server.take_video())
+
+    def test_peer_cannot_enable_control(self):
+        kind,obj=self.auth()
+        self.assertEqual(kind,4)
+        self.assertEqual(obj['control_capabilities'],[])
+        self.send(15,{'session_id':obj['session_id']},1)
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline:
+            events=self.server.drain_events()
+            if any(e.kind=='stopped' for e in events):
+                break
+            time.sleep(.01)
+        self.assertIsNone(self.server.take_video())
+
+    def test_media_before_authentication_is_rejected(self):
+        self.connect()
+        self.send(8,struct.pack('!QB',0,1)+b'\0\0\0\1\x65\x01',1)
+        self.assertEqual(self.receive(),(14,{'code':'bad_state','fatal':True}))
+        self.assertIsNone(self.server.take_video())
+
+    def test_wrong_pin_comparison_rejects_before_token(self):
+        self.connect()
+        self.assertFalse(verify_certificate_pin(self.client.getpeercert(binary_form=True),'0'*64))
+        self.assertEqual(self.seq,0)
+
+    def test_authenticated_video_and_stop(self):
+        _,obj=self.auth()
+        sid=obj['session_id']
+        self.wait_state('paired')
+        self.server.request_start()
+        self.assertEqual(self.receive()[0],6)
+        self.send(5,dict(session_id=sid,state='starting',projection_granted=True,
+                         accessibility_enabled=False,user_control_enabled=False,control_capabilities=[],reason='none'))
+        self.send(7,dict(session_id=sid,codec='h264_annexb',width=1280,height=720,
+                         display_width=1280,display_height=720,rotation=0,
+                         content_rect=dict(x=0,y=0,width=1280,height=720),
+                         csd_base64=base64.b64encode(b'\0\0\0\1\x67\x01\0\0\0\1\x68\x01').decode(),timebase='microseconds'),1)
+        self.assertEqual(self.receive()[0],9)
+        self.send(8,struct.pack('!QB',0,1)+b'\0\0\0\1\x65\x01',1)
+        self.wait_state('streaming')
+        frame=self.server.take_video()
+        self.assertTrue(frame.is_idr)
+        self.assertEqual(frame.config.content_rect,(0,0,1280,720))
+        self.server.request_stop()
+        self.assertEqual(self.receive()[0],12)
+        self.send(13,dict(session_id=sid,reason='user',resources_released=True))
+        self.wait_state('listening')
+        self.assertIsNone(self.server.take_video())
+
+    def test_identity_persists_and_pairing_repr_hides_token(self):
+        self.assertEqual(ensure_identity(self.cert.parent),(self.cert,self.key,self.identity))
+        self.assertNotIn(self.info.token,repr(self.info))
+
+    def test_events_bounded_with_final_state(self):
+        for _ in range(1000):
+            self.server._event('error',code='synthetic')
+        self.server.close()
+        events=self.server.drain_events()
+        self.assertLessEqual(len(events),128)
+        self.assertTrue(any(e.kind=='stopped' for e in events))
+        for _ in range(500):
+            self.server._event('error',code='synthetic')
+        self.server._event('stopped',reason='user')
+        for _ in range(500):
+            self.server._event('error',code='synthetic')
+        self.assertTrue(any(e.kind=='stopped' for e in self.server.drain_events()))
+
+    def test_backpressure_drops_dependent_frames_until_idr(self):
+        from ce_connection.network import VideoConfig, NetworkPeer
+        self.server._peer=NetworkPeer(self.instance,str(uuid.uuid4()),'test','127.0.0.1')
+        self.server._config=VideoConfig(1,1280,720,1280,720,0,(0,0,1280,720),b'fixture')
+        self.server._generation=1
+        self.server._granted=True
+        self.server._pts=-1
+        self.server._waiting_idr=False
+        self.server._send=lambda *args: None
+        for pts in range(4):
+            self.server._video_frame(struct.pack('!QB',pts,0)+b'\0\0\0\1\x41\x01',1)
+        self.assertIsNone(self.server.take_video())
+        self.assertTrue(self.server._waiting_idr)
+        self.server._video_frame(struct.pack('!QB',4,0)+b'\0\0\0\1\x41\x01',1)
+        self.assertIsNone(self.server.take_video())
+        self.server._video_frame(struct.pack('!QB',5,1)+b'\0\0\0\1\x65\x01',1)
+        self.assertTrue(self.server.take_video().is_idr)

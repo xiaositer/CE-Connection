@@ -11,8 +11,10 @@ import android.media.projection.*
 import android.os.*
 import android.view.Surface
 import android.view.WindowManager
+import org.json.JSONObject
+import android.util.Base64
 
-/** Local lifecycle spike. No sockets, recording, audio, or accessibility. */
+/** M1 view-only capture. Never records files or requests audio/accessibility. */
 class CaptureService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var projection: MediaProjection? = null
@@ -22,8 +24,12 @@ class CaptureService : Service() {
     private var ending = false
     private var receiverRegistered = false
     private var initialRotation = 0
+    private var connection: M1Client? = null
+    private var stopReason = "user"
+    private var remoteStop = false
+    private var lastPts = -1L
     private val projectionCallback = object : MediaProjection.Callback() {
-        override fun onStop() = end()
+        override fun onStop() { stopReason = "projection_revoked"; end() }
         override fun onCapturedContentResize(width: Int, height: Int) {
             // A fresh grant is required for changed geometry; never silently stretch.
             if (width != sourceWidth || height != sourceHeight) end()
@@ -33,7 +39,7 @@ class CaptureService : Service() {
     private var sourceHeight = 0
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) end()
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) { stopReason = "locked"; end() }
         }
     }
 
@@ -46,8 +52,8 @@ class CaptureService : Service() {
         val stop = PendingIntent.getService(this, 0, Intent(this, CaptureService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
         val notification = Notification.Builder(this, "capture")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("本地采集运行中；未连接 Windows")
-            .setContentText("H.264 输出立即丢弃；锁屏或停止即结束")
+            .setContentTitle("CE 屏幕共享运行中")
+            .setContentText("向已核对证书的电脑发送画面；锁屏或停止即结束")
             .setOngoing(true).addAction(Notification.Action.Builder(null, "停止", stop).build()).build()
         try {
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
@@ -57,18 +63,25 @@ class CaptureService : Service() {
             check(!keyguard.isKeyguardLocked && getSystemService(PowerManager::class.java).isInteractive)
             registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
             receiverRegistered = true
+            check(!keyguard.isKeyguardLocked && getSystemService(PowerManager::class.java).isInteractive)
             val manager = getSystemService(MediaProjectionManager::class.java)
-            projection = manager.getMediaProjection(Activity.RESULT_OK, data!!)
+            projection = manager.getMediaProjection(Activity.RESULT_OK, data)
             projection!!.registerCallback(projectionCallback, handler)
+            connection = ActiveConnection.client ?: error("No paired connection")
+            check(connection!!.canAuthorize)
+            connection!!.onStop = { reason -> stopReason = reason; remoteStop = true; end() }
+            connection!!.onKeyframe = { requestKeyframe() }
+            connection!!.status("starting", true, "none")
             startEncoder()
         } catch (error: Exception) {
             android.widget.Toast.makeText(this, "采集失败：${error.javaClass.simpleName}", android.widget.Toast.LENGTH_LONG).show()
-            end()
+            stopReason = "error"; end()
         }
         return START_NOT_STICKY
     }
 
     private fun startEncoder() {
+        val options = connection!!.options!!
         val wm = getSystemService(WindowManager::class.java)
         val bounds = wm.maximumWindowMetrics.bounds
         sourceWidth = bounds.width(); sourceHeight = bounds.height()
@@ -78,23 +91,59 @@ class CaptureService : Service() {
                 it.getCapabilitiesForType("video/avc").colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
         } ?: error("No hardware AVC surface encoder")
         val caps = info.getCapabilitiesForType("video/avc").videoCapabilities
-        val scale = minOf(1.0, 1280.0 / maxOf(sourceWidth, sourceHeight))
+        val scale = minOf(1.0, options.maxSize.toDouble() / maxOf(sourceWidth, sourceHeight))
         val width = ((sourceWidth * scale).toInt() / caps.widthAlignment * caps.widthAlignment).coerceAtLeast(caps.widthAlignment)
         val height = ((sourceHeight * scale).toInt() / caps.heightAlignment * caps.heightAlignment).coerceAtLeast(caps.heightAlignment)
-        check(caps.areSizeAndRateSupported(width, height, 30.0))
+        check(caps.areSizeAndRateSupported(width, height, options.fps.toDouble()))
         val format = MediaFormat.createVideoFormat("video/avc", width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+            setInteger(MediaFormat.KEY_BIT_RATE, options.bitRate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, options.fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
         }
         codec = MediaCodec.createByCodecName(info.name).also { encoder ->
             encoder.setCallback(object : MediaCodec.Callback() {
                 override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
-                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
-                override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) = end()
+                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                    if (ending) return
+                    try {
+                        require(format.getInteger(MediaFormat.KEY_WIDTH) == width && format.getInteger(MediaFormat.KEY_HEIGHT) == height)
+                        fun csd(key: String): ByteArray {
+                            val buffer = format.getByteBuffer(key) ?: return byteArrayOf()
+                            return ByteArray(buffer.remaining()).also { buffer.duplicate().get(it) }
+                        }
+                        val config = AnnexB.convert(csd("csd-0")) + (csd("csd-1").takeIf { it.isNotEmpty() }?.let { AnnexB.convert(it) } ?: byteArrayOf())
+                        require(config.size <= 6144 && AnnexB.types(config).containsAll(listOf(7, 8)))
+                        AnnexB.requireBaselineConfig(config)
+                        connection!!.status("streaming", true, "none")
+                        connection!!.configure(JSONObject().put("codec", "h264_annexb")
+                            .put("width", width).put("height", height).put("display_width", sourceWidth).put("display_height", sourceHeight)
+                            .put("rotation", initialRotation * 90)
+                            .put("content_rect", JSONObject().put("x", 0).put("y", 0).put("width", width).put("height", height))
+                            .put("csd_base64", Base64.encodeToString(config, Base64.NO_WRAP)).put("timebase", "microseconds"))
+                    } catch (_: Exception) { stopReason = "error"; end() }
+                }
+                override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) { stopReason = "error"; end() }
                 override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                    if (!ending) try { codec.releaseOutputBuffer(index, false) } catch (_: IllegalStateException) { end() }
+                    if (ending) return
+                    try {
+                        require(info.flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME == 0)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { end(); return }
+                        if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                            require(info.size <= 4194304 - 9 && info.presentationTimeUs >= lastPts)
+                            val buffer = codec.getOutputBuffer(index) ?: error("No output")
+                            buffer.position(info.offset); buffer.limit(info.offset + info.size)
+                            val bytes = ByteArray(info.size); buffer.get(bytes)
+                            val au = AnnexB.convert(bytes)
+                            val types = AnnexB.types(au)
+                            require(types.any { it == 1 || it == 5 })
+                            lastPts = info.presentationTimeUs
+                            connection!!.frame(lastPts, types.contains(5), au)
+                        }
+                    } catch (_: Exception) { stopReason = "error"; end() }
+                    finally { if (!ending) runCatching { codec.releaseOutputBuffer(index, false) } }
                 }
             }, handler)
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -110,9 +159,13 @@ class CaptureService : Service() {
         if (getSystemService(WindowManager::class.java).defaultDisplay.rotation != initialRotation) end()
     }
     override fun onTaskRemoved(rootIntent: Intent?) = end()
+    private fun requestKeyframe() {
+        if (!ending) runCatching { codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
+    }
     private fun end() {
         if (ending) return
         ending = true
+        if (!remoteStop) connection?.stop(stopReason)
         if (receiverRegistered) { unregisterReceiver(screenReceiver); receiverRegistered = false }
         runCatching { display?.release() }; display = null
         runCatching { codec?.stop() }; runCatching { codec?.release() }; codec = null
@@ -120,6 +173,9 @@ class CaptureService : Service() {
         val old = projection; projection = null
         runCatching { old?.unregisterCallback(projectionCallback) }
         runCatching { old?.stop() }
+        connection?.onKeyframe = null
+        connection?.onStop = null
+        runCatching { connection?.released(stopReason, remoteStop) }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

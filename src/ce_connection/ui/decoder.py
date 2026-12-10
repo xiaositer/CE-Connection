@@ -1,0 +1,105 @@
+"""Bounded offline H.264 worker, independent of the network wire protocol."""
+import re
+from collections import deque
+import threading
+
+
+class Decoder:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.queue = deque()
+        self.byte_count = 0
+        self.epoch = 0
+        self.image = None
+        self.error = None
+        self.closed = False
+        self.thread = threading.Thread(target=self._run, daemon=True, name="ce-h264")
+        self.thread.start()
+
+    def reset(self):
+        with self.lock:
+            self.epoch += 1
+            self.queue.clear()
+            self.byte_count = 0
+            self.image = None
+            self.error = None
+
+    def push(self, video):
+        with self.lock:
+            if self.closed:
+                return
+            if len(self.queue) >= 3 or self.byte_count + len(video.data) > 8 * 1024 * 1024:
+                self.queue.clear()
+                self.byte_count = 0
+                self.image = None
+                self.epoch += 1
+                self.error = "解码队列超限，请停止并重新配对"
+                return
+            self.queue.append((self.epoch, video))
+            self.byte_count += len(video.data)
+        self.wake.set()
+
+    def take(self):
+        with self.lock:
+            image, error = self.image, self.error
+            self.image, self.error = None, None
+            return image, error
+
+    def close(self, timeout=.5):
+        self.reset()
+        with self.lock:
+            self.closed = True
+        self.wake.set()
+        self.thread.join(timeout)
+        return not self.thread.is_alive()
+
+    def _run(self):
+        codec = None
+        current = None
+        try:
+            import av
+            from PySide6.QtGui import QImage
+            while True:
+                self.wake.wait(.1)
+                self.wake.clear()
+                with self.lock:
+                    if self.closed:
+                        return
+                    item = self.queue.popleft() if self.queue else None
+                    if item:
+                        self.byte_count -= len(item[1].data)
+                    if self.queue:
+                        self.wake.set()
+                if item is None:
+                    continue
+                epoch, video = item
+                key = (epoch, video.generation)
+                if key != current:
+                    if not video.is_idr:
+                        continue
+                    if not any(nal and (nal[0] & 31) == 5 for nal in re.split(b"\\x00\\x00\\x00?\\x01", video.data)[1:]):
+                        raise ValueError("IDR flag without IDR NAL")
+                    codec = av.CodecContext.create("h264", "r")
+                    codec.thread_count = 1
+                    current = key
+                    config = video.config
+                    csd = config.csd
+                else:
+                    csd = b""
+                frames = codec.decode(av.Packet(csd + video.data))
+                for frame in frames:
+                    if (frame.width, frame.height) != (video.config.width, video.config.height):
+                        raise ValueError("Decoded dimensions differ from config")
+                    rgb = frame.reformat(format="rgb24")
+                    image = QImage(bytes(rgb.planes[0]), rgb.width, rgb.height,
+                                   rgb.planes[0].line_size, QImage.Format.Format_RGB888).copy()
+                    rect = video.config.content_rect
+                    image = image.copy(*rect)
+                    with self.lock:
+                        if epoch == self.epoch and not self.closed:
+                            self.image = (video.generation, image)
+        except Exception:
+            with self.lock:
+                self.image = None
+                self.error = "H.264 解码失败，请停止并检查码流配置"

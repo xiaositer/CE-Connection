@@ -1,6 +1,6 @@
-# 无ADB会话协议 v2 — 评审草案 D1
+# 无ADB会话协议 v2.0-M1 — 实现基线
 
-2026-12-08；**尚未冻结，跨端不得据此直接实现或宣称兼容。** 总管评审后发布冻结版本及黄金报文，Android/Windows/UI再按相同版本接入。本草案与旧ADB接口v1并存，不修改core/UI；中文与旧scrcpy越界拖动仍延期。
+2026-12-09 总管批准D1的M1只投屏wire字段、24字节头、限长、TLS pin+一次性token、代际及超时作为 **v2.0-M1实现基线**，现可按此接入，不再等待草案冻结。M2仍排除。黄金报文见protocol-v2-golden.json，尚须Android互通与独立QA，不以基线批准代替验证。后续wire变更先提案，不擅改。本基线与旧ADB接口v1并存，不修改core/UI；中文与旧scrcpy越界拖动仍延期。
 
 ## 连接及身份边界
 
@@ -105,7 +105,11 @@ CONTROL_RESULT {session_id:uuid, command_id:uint32,
 
 每连接command_id严格递增，禁止重放/自动重试；PC控制队列最多1条待发，手机最多1条正在执行，超额busy。仅streaming且当前代际已CONFIG+IDR、手机仍有采集授权+无障碍+本次用户控制开关时才接受。tap/swipe坐标针对content_rect表示的完整显示，手机映射floor(x*display_width)，剔除PC窗口黑边；无尺寸一致性不能执行。navigate也需当前代际避免旧命令在新场景执行。控制5秒无结果即取消本地待处理状态，不重发；断开/撤销时取消并禁新命令，未完成不得补发。dispatchGesture完成/取消回调才上报结果；“发送成功”不等于执行完成。敏感界面和功能受系统限制，服务不自授予权限。
 
-## Python公开API草案（评审后才实现）
+## Python公开API（2026-12-09实现补充）
+
+NetworkError(Exception)为协议/状态错误；ListenOptions、PairingInfo、NetworkPeer、VideoConfig、EncodedVideo、NetworkEvent均frozen。VideoConfig字段：generation,width,height,display_width,display_height,rotation:int；content_rect:tuple[int,int,int,int]；csd:bytes；codec='h264_annexb'；timebase='microseconds'。EncodedVideo字段：generation,presentation_time_us:int；is_idr:bool；data:bytes；config:VideoConfig。NetworkEvent.metadata为只读Mapping，只有video_config事件含不可变config，不含视频帧或secret。126个普通事件＋最新status和stopped两个保留槽，共最多128条；后两种事件合并保留最新，不能被日志挤掉。帧仅经take_video()非阻塞获取。
+
+证书使用ensure_identity(directory:Path)返回(certificate,private_key,server_id_file)三个Path；持久目录应置于项目忽略目录（推荐.runtime/network-identity）。Windows生成前收紧目录继承ACL，只授权当前用户SID和SYSTEM；已有目录显式ACL及实际私钥权限仍需独立QA核查。ListenOptions证书同目录必须存在server-id文件。测试允许port=0/127.0.0.1；生产需明确USB网卡地址与1024–65535端口。没有实际USB接口验证前不能标生产绑定已通过。
 
 模块 `ce_connection.network`，标准库传输与协议层；证书生成、H264解码依赖另审。旧Device/MirrorSession保持原义。API不得从导入时启动线程/监听。
 
@@ -147,8 +151,8 @@ class NetworkSession:
     def state(self) -> str: ...
 ```
 
-上述仅表达字段合同，尚非实际实现。EncodedVideo需含generation、presentation_time_us、is_idr、data:bytes及不可变当前VideoConfig；具体事件容量（建议128）/错误异常类型、解码器交接和UI线程边界为评审项。当前只可实现与此合同无关的独立安全工具，不先冻结本草案。
+上述NetworkSession已在network/session.py实现；事件kind没有frame，只有paired/status/video_config/error/stopped。生产UI需在后台调用监听/close，主线程用drain_events/take_video；库本身无Qt依赖。解码器接入与证书展示由UI工程师持有。
 
 ## 评审及互通门槛
 
-总管需确认：证书生成/保护方案、pin输入展示、token格式、24字节头、完整消息字段、解码后端、事件API及队列行为。Android工程师同步核实API可落地，QA准备拆包/超长/无效UTF8/重放/代际切换/超时/取消等黄金报文与负例。未经过评审，不合并跨端实现。SSL库可用不代表安全互通通过；M1只投屏，控制能力为空。
+M1基线已批准实现；Android工程师同步核实API可落地，QA独立验证拆包/超长/无效UTF8/重放/代际切换/超时/取消、证书权限与pin行为。SSL库可用不代表安全互通通过；M1只投屏，控制能力为空。
