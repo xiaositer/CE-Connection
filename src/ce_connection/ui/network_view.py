@@ -1,4 +1,5 @@
 """Network UI consumes only the reviewed NetworkSession API, never raw sockets."""
+from collections.abc import Mapping
 import ipaddress
 from pathlib import Path
 import queue
@@ -13,6 +14,41 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QFormLayout, QLineEdit,
 from .decoder import Decoder
 from .pairing_qr import qr_image
 from ce_connection.network.pairing_qr import build_pairing_payload
+
+
+DIAGNOSTIC_ENUMS = {
+    "origin": frozenset(("peer", "local_validation")),
+    "reason": frozenset(("user", "projection_revoked", "locked", "network", "error")),
+    "phase": frozenset(("tls_handshake", "hello", "auth", "paired", "awaiting_projection",
+                        "remote_stop", "video_config", "video_frame", "waiting_idr", "streaming")),
+    "failure_point": frozenset(("none", "auth_deadline", "read_deadline", "idr_deadline",
+                                "inbound_idle", "peer_eof", "remote_error", "config_state",
+                                "config_same_generation_changed", "video_state", "frame_flags",
+                                "idr_flag_mismatch", "pts_regression")),
+}
+
+
+def safe_event_diagnostics(metadata):
+    """Format only fixed backend diagnostics; never serialize an event or payload."""
+    if not isinstance(metadata, Mapping):
+        return ""
+    parts = []
+    for key, allowed in DIAGNOSTIC_ENUMS.items():
+        if key in metadata:
+            value = metadata[key]
+            safe = value if type(value) is str and len(value) <= 64 and value in allowed else "unknown"
+            parts.append(f"{key}={safe}")
+    for key, maximum in (("last_message_type", 16), ("configs", 2**64-1),
+                         ("frames_received", 2**64-1), ("frames_accepted", 2**64-1),
+                         ("pending_bytes", 4194304), ("buffered_bytes", 4194304),
+                         ("rx_ping", 2**64-1), ("rx_pong", 2**64-1),
+                         ("tx_ping", 2**64-1), ("tx_pong", 2**64-1),
+                         ("last_complete_age_ms", 2**64-1)):
+        if key in metadata:
+            value = metadata[key]
+            safe = value if type(value) is int and 0 <= value <= maximum else "unknown"
+            parts.append(f"{key}={safe}")
+    return " ".join(parts)
 
 
 class VideoDisplay(QLabel):
@@ -36,6 +72,9 @@ class NetworkView(QWidget):
         self.generation = None
         self.deadline = 0
         self.stop_pending = False
+        self.last_failure = None
+        self.received_frames = 0
+        self.decoded_frames = 0
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("仅投屏 · USB 网卡上的 IP 接收；请手动启用手机 USB 网络共享"))
         self.advanced_toggle = QCheckBox("高级配置 / 手动配对兜底")
@@ -103,6 +142,12 @@ class NetworkView(QWidget):
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.status)
+        self.logs = QPlainTextEdit()
+        self.logs.setReadOnly(True)
+        self.logs.setMaximumBlockCount(200)
+        self.logs.setMaximumHeight(100)
+        self.logs.setPlaceholderText("会话诊断：仅固定状态/错误码，不含配对材料或画面")
+        layout.addWidget(self.logs)
         self.display = VideoDisplay("等待真实视频帧 · 仅投屏")
         self.display.dismissed.connect(self.stop_receiving)
         self.display.setWindowTitle("CE-Connection · 网络只读画面")
@@ -112,6 +157,21 @@ class NetworkView(QWidget):
         self.timer.timeout.connect(self.tick)
         self.timer.start(50)
         self.update_controls()
+
+    def diagnostic(self, code, *, failure=False):
+        # Accept only local fixed codes: never render peer strings or exceptions.
+        allowed = {"paired", "video_config", "permission_revoked", "stopping", "stopped",
+                   "version", "auth", "expired", "busy", "bad_frame", "bad_state", "limit",
+                   "unsupported", "codec", "timeout", "internal", "connection_closed",
+                   "unknown_error", "queue_limit", "projection_not_granted", "permission_denied", "locked", "projection_revoked", "generation_change", "clear", "decoder_init", "decode_error",
+                   "idr_missing", "dimension_mismatch", "ui_adapter", "operation_failed"}
+        safe = code if isinstance(code, str) and code in allowed else "unknown_error"
+        self.logs.appendPlainText(safe)
+        if failure:
+            self.last_failure = safe
+            self.status.setText(f"投屏中断 [{safe}]；请保留诊断记录并重新配对（证书问题请检查 ACL，勿降低权限）")
+            self.display.clear()
+            self.display.setText(f"无有效画面 [{safe}]")
 
     def choose_file(self, target):
         path, _ = QFileDialog.getOpenFileName(self, "选择本机 PEM 文件")
@@ -145,6 +205,7 @@ class NetworkView(QWidget):
         if self.session is not None or self.worker is not None:
             return
         self.stop_pending = False
+        self.last_failure = None
         self.clear_pairing()
         try:
             address = str(ipaddress.IPv4Address(self.address.text().strip()))
@@ -177,6 +238,7 @@ class NetworkView(QWidget):
     def renew_pairing(self):
         if self.worker is not None or self.closing or self.session is None or self.session.state not in ("listening", "stopped"):
             return
+        self.last_failure = None
         self.clear_picture()
         self.clear_pairing()
         self.job("pairing", self.session.renew_pairing)
@@ -184,11 +246,12 @@ class NetworkView(QWidget):
     def request_capture(self):
         self.job("capture", lambda: self.session.request_start(max_size=1280, max_fps=30, bit_rate=4_000_000))
 
-    def clear_picture(self):
+    def clear_picture(self, reason="clear"):
+        self.diagnostic(reason)
         self.accepting_video = False
         self.generation = None
         self.display.clear()
-        self.display.setText("无有效画面")
+        self.display.setText(f"无有效画面 [{self.last_failure}]" if self.last_failure else "无有效画面")
         if self.decoder:
             self.decoder.reset()
 
@@ -207,6 +270,7 @@ class NetworkView(QWidget):
             self.worker = None
             kind, result, failed = self.results.get_nowait()
             if failed:
+                self.diagnostic("operation_failed", failure=True)
                 self.status.setText("网络操作失败；请检查证书及私钥目录安全权限，勿降低 ACL；停止后重试或选择新的专属身份目录。")
                 if kind == "close":
                     self.closing = False
@@ -238,7 +302,8 @@ class NetworkView(QWidget):
                         return
                     self.decoder = None
                 self.session = None
-                self.status.setText("已停止接收")
+                if not self.last_failure:
+                    self.status.setText("已停止接收")
             self.update_controls()
         if self.deadline and time.monotonic() >= self.deadline:
             self.clear_pairing()
@@ -249,23 +314,43 @@ class NetworkView(QWidget):
             try:
                 for event in self.session.drain_events():
                     if event.kind == "paired":
+                        self.diagnostic("paired")
                         self.clear_pairing()
                         self.status.setText("已配对；请请求手机共享授权")
                     elif event.kind == "video_config":
-                        self.clear_picture()
+                        self.clear_picture("video_config")
                         self.accepting_video = True
                         self.status.setText("配置已更新，等待本代际关键帧")
                     elif event.kind in ("stopped", "error"):
+                        details = safe_event_diagnostics(event.metadata)
+                        if details:
+                            self.logs.appendPlainText("backend " + details)
+                        if event.kind == "error":
+                            self.diagnostic(event.metadata.get("code"), failure=True)
+                        else:
+                            self.diagnostic("stopped")
+                            if event.metadata.get("reason") == "network" and not self.last_failure:
+                                self.diagnostic("connection_closed", failure=True)
                         self.clear_picture()
                         self.clear_pairing()
-                        self.status.setText("会话已停止或断开；请停止接收后重新配对")
+                        if not self.last_failure:
+                            self.status.setText("会话已停止；请重新配对")
                     elif event.kind == "status":
                         data = event.metadata
+                        state = data.get("state")
+                        reason = data.get("reason")
+                        state = state if state in ("paired", "awaiting_projection", "starting", "streaming", "stopping", "stopped", "listening") else "unknown"
+                        reason = reason if reason in ("none", "user", "permission_denied", "projection_revoked", "locked", "network", "codec_error", "unsupported", "accessibility_disabled") else "unknown"
                         if data.get("state") == "listening" and not self.qr.pixmap().isNull():
                             self.status.setText("等待手机扫码，扫码后请在手机确认连接；尚未投屏")
                         else:
-                            self.status.setText("手机状态：" + str(data.get("state", "unknown")) + " / " + str(data.get("reason", "none")))
-                        if data.get("projection_granted") is False or data.get("state") in ("stopping", "stopped"):
+                            self.status.setText("手机状态：" + state + " / " + reason)
+                        if data.get("projection_granted") is False:
+                            if reason in ("permission_denied", "projection_revoked", "locked"):
+                                self.diagnostic(reason, failure=True)
+                            self.clear_picture("projection_not_granted")
+                        elif data.get("state") in ("stopping", "stopped"):
+                            self.diagnostic(data["state"])
                             self.clear_picture()
                 for _ in range(3):
                     video = self.session.take_video()
@@ -276,22 +361,34 @@ class NetworkView(QWidget):
                     if self.generation is not None and video.generation < self.generation:
                         continue
                     if self.generation != video.generation:
-                        self.clear_picture()
+                        self.clear_picture("generation_change")
                         self.accepting_video = True
                         self.generation = video.generation
+                    self.received_frames += 1
+                    if self.received_frames == 1 or self.received_frames % 30 == 0:
+                        values = (video.generation, video.presentation_time_us, len(video.data))
+                        if all(type(value) is int and 0 <= value <= 2**64-1 for value in values):
+                            with self.decoder.lock:
+                                queued, buffered = len(self.decoder.queue), self.decoder.byte_count
+                            self.logs.appendPlainText(f"frame count={self.received_frames} g={values[0]} pts_us={values[1]} au_bytes={values[2]} queue={queued} buffered_bytes={buffered}")
                     self.decoder.push(video)
                 picture, error = self.decoder.take()
                 if error:
-                    self.status.setText(error)
+                    self.diagnostic(error, failure=True)
                     self.stop_receiving()
                 elif picture and picture[0] == self.generation:
+                    self.decoded_frames += 1
+                    if self.decoded_frames == 1 or self.decoded_frames % 30 == 0:
+                        self.logs.appendPlainText(f"decoded count={self.decoded_frames} size={picture[1].width()}x{picture[1].height()}")
                     self.display.setPixmap(QPixmap.fromImage(picture[1]).scaled(self.display.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
                     self.display.show()
                     self.status.setText(f"已解码画面 {picture[1].width()}×{picture[1].height()} · 仅投屏")
             except Exception:
-                self.status.setText("网络事件或解码接口异常，请停止重试")
+                self.diagnostic("ui_adapter", failure=True)
                 self.stop_receiving()
             self.update_controls()
+        if self.last_failure:
+            self.status.setText(f"投屏中断 [{self.last_failure}]；请保留诊断记录并重新配对（证书问题请检查 ACL，勿降低权限）")
         if self.closing and self.worker is None:
             if self.session:
                 self.stop_receiving()

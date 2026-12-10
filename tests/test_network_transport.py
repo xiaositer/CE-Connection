@@ -108,6 +108,122 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.auth('A'*26)[0],14)
         self.assertIsNone(self.server.take_video())
 
+    def test_peer_codec_error_survives_final_stopped_event(self):
+        self.auth()
+        self.send(14,{'code':'codec','fatal':True})
+        self.wait_state('listening')
+        events=self.server.drain_events()
+        error=next(e for e in events if e.kind=='error' and e.metadata.get('origin')=='peer')
+        self.assertEqual(error.metadata['code'],'codec')
+        self.assertEqual(error.metadata['failure_point'],'remote_error')
+        self.assertEqual(error.metadata['configs'],0)
+        self.assertEqual(error.metadata['frames_received'],0)
+        stopped=next(e for e in events if e.kind=='stopped')
+        self.assertEqual(stopped.metadata['reason'],'error')
+        safe=repr([dict(e.metadata) for e in events])
+        self.assertNotIn(self.info.token,safe)
+        self.assertNotIn(self.info.certificate_sha256,safe)
+
+    def test_peer_stop_reason_is_not_replaced_by_network(self):
+        _,obj=self.auth()
+        self.send(12,dict(session_id=obj['session_id'],reason='locked'))
+        self.assertEqual(self.receive()[0],13)
+        self.wait_state('listening')
+        events=self.server.drain_events()
+        stopped=next(e for e in events if e.kind=='stopped')
+        self.assertEqual(stopped.metadata['reason'],'locked')
+        self.assertEqual(stopped.metadata['phase'],'remote_stop')
+
+    def test_idr_timeout_reports_specific_deadline_with_same_two_seconds(self):
+        _,obj=self.auth()
+        sid=obj['session_id']
+        self.wait_state('paired')
+        self.server.request_start()
+        self.assertEqual(self.receive()[0],6)
+        self.send(5,dict(session_id=sid,state='starting',projection_granted=True,
+                         accessibility_enabled=False,user_control_enabled=False,control_capabilities=[],reason='none'))
+        self.send(7,dict(session_id=sid,codec='h264_annexb',width=1280,height=720,
+                         display_width=1280,display_height=720,rotation=0,
+                         content_rect=dict(x=0,y=0,width=1280,height=720),
+                         csd_base64=base64.b64encode(b'\0\0\0\1\x67\x01\0\0\0\1\x68\x01').decode(),timebase='microseconds'),1)
+        self.assertEqual(self.receive()[0],9)
+        deadline=time.monotonic()+3.5
+        collected=[]
+        while time.monotonic()<deadline:
+            collected.extend(self.server.drain_events())
+            if any(e.kind=='stopped' for e in collected):
+                break
+            time.sleep(.01)
+        error=next(e for e in collected if e.kind=='error')
+        self.assertEqual(error.metadata['code'],'timeout')
+        self.assertEqual(error.metadata['failure_point'],'idr_deadline')
+        self.assertEqual(error.metadata['configs'],1)
+        self.assertEqual(error.metadata['frames_received'],0)
+
+    def test_one_frame_then_static_with_tls_heartbeats_stays_streaming(self):
+        sid=self.begin_static_stream()
+        pongs=0
+        deadline=time.monotonic()+7
+        while time.monotonic()<deadline:
+            kind,message=self.receive()
+            self.assertEqual(kind,10)
+            self.assertIs(type(message['ping_id']),int)
+            self.assertLessEqual(message['ping_id'],0xffffffff)
+            self.send(11,dict(session_id=sid,ping_id=message['ping_id']))
+            pongs+=1
+        self.assertGreaterEqual(pongs,3)
+        self.assertEqual(self.server.state,'streaming')
+        self.assertGreaterEqual(self.server._diagnostics()['rx_pong'],3)
+        self.assertGreaterEqual(self.server._diagnostics()['tx_ping'],3)
+        self.assertIsNone(self.server._idr_deadline)
+        self.assertFalse(any(e.kind=='error' for e in self.server.drain_events()))
+        self.send(12,dict(session_id=sid,reason='user'))
+        self.assertEqual(self.receive()[0],13)
+
+    def begin_static_stream(self):
+        _,obj=self.auth()
+        sid=obj['session_id']
+        self.wait_state('paired')
+        self.server.request_start()
+        self.assertEqual(self.receive()[0],6)
+        self.send(5,dict(session_id=sid,state='starting',projection_granted=True,
+                         accessibility_enabled=False,user_control_enabled=False,control_capabilities=[],reason='none'))
+        self.send(7,dict(session_id=sid,codec='h264_annexb',width=1280,height=720,
+                         display_width=1280,display_height=720,rotation=0,
+                         content_rect=dict(x=0,y=0,width=1280,height=720),
+                         csd_base64=base64.b64encode(b'\0\0\0\1\x67\x01\0\0\0\1\x68\x01').decode(),timebase='microseconds'),1)
+        self.assertEqual(self.receive()[0],9)
+        self.send(8,struct.pack('!QB',16474064798,1)+b'\0\0\0\1\x65\x01',1)
+        self.wait_state('streaming')
+        self.assertIsNotNone(self.server.take_video())
+        return sid
+
+    def test_ping_zero_one_are_echoed_without_coercion_on_real_tls(self):
+        _,obj=self.auth()
+        for ping in (0,1):
+            self.send(10,dict(session_id=obj['session_id'],ping_id=ping))
+            kind,message=self.receive()
+            self.assertEqual(kind,11)
+            self.assertIs(type(message['ping_id']),int)
+            self.assertEqual(message['ping_id'],ping)
+
+    def test_one_frame_without_peer_heartbeats_is_inbound_idle_not_idr(self):
+        self.begin_static_stream()
+        events=[]
+        deadline=time.monotonic()+7
+        while time.monotonic()<deadline:
+            events.extend(self.server.drain_events())
+            if any(e.kind=='stopped' for e in events):
+                break
+            time.sleep(.01)
+        error=next(e for e in events if e.kind=='error')
+        self.assertEqual(error.metadata['code'],'timeout')
+        self.assertEqual(error.metadata['failure_point'],'inbound_idle')
+        self.assertEqual(error.metadata['frames_accepted'],1)
+        self.assertEqual(error.metadata['rx_pong'],0)
+        self.assertGreaterEqual(error.metadata['tx_ping'],2)
+        self.assertIsNone(self.server._idr_deadline)
+
     def test_peer_cannot_enable_control(self):
         kind,obj=self.auth()
         self.assertEqual(kind,4)
@@ -191,3 +307,15 @@ class TransportTests(unittest.TestCase):
         self.assertIsNone(self.server.take_video())
         self.server._video_frame(struct.pack('!QB',5,1)+b'\0\0\0\1\x65\x01',1)
         self.assertTrue(self.server.take_video().is_idr)
+
+    def test_pts_regression_has_fixed_failure_code_without_frame_content(self):
+        from ce_connection.network import VideoConfig
+        self.server._config=VideoConfig(1,1280,720,1280,720,0,(0,0,1280,720),b'fixture')
+        self.server._generation=1
+        self.server._granted=True
+        self.server._pts=100
+        self.server._waiting_idr=False
+        with self.assertRaisesRegex(NetworkError,'bad_frame'):
+            self.server._video_frame(struct.pack('!QB',99,1)+b'\0\0\0\1\x65\x01',1)
+        self.assertEqual(self.server._diagnostics()['failure_point'],'pts_regression')
+        self.assertNotIn('data',self.server._diagnostics())

@@ -10,7 +10,7 @@ import av
 from PySide6.QtWidgets import QApplication
 from ce_connection.network import ListenOptions, PairingInfo, NetworkEvent, VideoConfig, EncodedVideo
 from ce_connection.ui.decoder import Decoder
-from ce_connection.ui.network_view import NetworkView
+from ce_connection.ui.network_view import NetworkView, safe_event_diagnostics
 
 
 class MockSession:
@@ -68,6 +68,119 @@ class NetworkUiTests(unittest.TestCase):
         self.assertIsNone(view.session)
         view.shutdown()
         self.wait(lambda:view.close_ready)
+    def test_error_code_survives_stopped_and_status_without_secret(self):
+        view=NetworkView(NS(ListenOptions=ListenOptions,NetworkSession=MockSession,ensure_identity=lambda p:(p/'server.pem',p/'private.key',p/'server-id')))
+        view.address.setText('127.0.0.1')
+        view.start_listening()
+        self.wait(lambda:view.worker is None)
+        view.session.events=[NetworkEvent('error',None,{'code':'bad_frame','token':'fake-private-value'}),
+                             NetworkEvent('stopped',None,{'reason':'network'}),
+                             NetworkEvent('status',None,{'state':'listening'})]
+        view.tick()
+        self.assertEqual(view.last_failure,'bad_frame')
+        self.assertIn('bad_frame',view.status.text())
+        self.assertIn('bad_frame',view.display.text())
+        self.assertNotIn('fake-private-value',view.logs.toPlainText())
+        view.session.events=[NetworkEvent('error',None,{'code':'fake-raw-secret'})]
+        view.tick()
+        self.assertNotIn('fake-raw-secret',view.logs.toPlainText())
+        self.assertEqual(view.last_failure,'unknown_error')
+        view.shutdown()
+        self.wait(lambda:view.close_ready)
+        self.assertIn('unknown_error',view.status.text())
+
+    def test_false_projection_is_not_mislabeled_as_revocation(self):
+        view=NetworkView(NS(ListenOptions=ListenOptions,NetworkSession=MockSession,ensure_identity=lambda p:(p/'server.pem',p/'private.key',p/'server-id')))
+        view.address.setText('127.0.0.1')
+        view.start_listening()
+        self.wait(lambda:view.worker is None)
+        view.session.events=[NetworkEvent('status',None,{'state':'awaiting_projection','projection_granted':False,'reason':'none'})]
+        view.tick()
+        self.assertIsNone(view.last_failure)
+        self.assertIn('projection_not_granted',view.logs.toPlainText())
+        view.session.events=[NetworkEvent('status',None,{'state':'stopped','projection_granted':False,'reason':'projection_revoked'})]
+        view.tick()
+        self.assertEqual(view.last_failure,'projection_revoked')
+        view.shutdown()
+        self.wait(lambda:view.close_ready)
+
+    def test_backend_timeout_metadata_survives_terminal_events(self):
+        from types import MappingProxyType
+        view=NetworkView(NS(ListenOptions=ListenOptions,NetworkSession=MockSession,ensure_identity=lambda p:(p/'server.pem',p/'private.key',p/'server-id')))
+        view.address.setText('127.0.0.1')
+        view.start_listening()
+        self.wait(lambda:view.worker is None)
+        details=MappingProxyType(dict(code='timeout',origin='peer',phase='streaming',
+            failure_point='remote_error',last_message_type=14,configs=1,frames_received=1,
+            frames_accepted=1,pending_bytes=24,buffered_bytes=0,rx_ping=1,rx_pong=0,
+            tx_ping=2,tx_pong=1,last_complete_age_ms=6001,
+            token='fixed-secret-not-for-output',payload=b'private-bytes'))
+        view.session.events=[NetworkEvent('error',None,details),
+            NetworkEvent('stopped',None,dict(phase='streaming',failure_point='remote_error',
+                last_message_type=14,configs=1,frames_received=1,frames_accepted=1,reason='error')),
+            NetworkEvent('status',None,{'state':'listening'})]
+        view.tick()
+        log=view.logs.toPlainText()
+        for field in ('origin=peer','phase=streaming','failure_point=remote_error',
+                      'last_message_type=14','configs=1','frames_received=1','frames_accepted=1',
+                      'pending_bytes=24','buffered_bytes=0','rx_ping=1','rx_pong=0',
+                      'tx_ping=2','tx_pong=1','last_complete_age_ms=6001','reason=error'):
+            self.assertIn(field,log)
+        self.assertNotIn('fixed-secret-not-for-output',log)
+        self.assertNotIn('private-bytes',log)
+        self.assertIn('timeout',view.status.text())
+        view.shutdown()
+        self.wait(lambda:view.close_ready)
+
+    def test_backend_diagnostics_reject_non_schema_values(self):
+        class NeverStringify:
+            def __str__(self): raise AssertionError('Must not stringify arbitrary object')
+            def __repr__(self): raise AssertionError('Must not repr arbitrary object')
+        metadata=dict(origin=NeverStringify(),phase='fake-secret-'+('x'*100),
+            failure_point='not-allowed',last_message_type=True,configs=-1,
+            frames_received=1.5,frames_accepted=2**64,token=NeverStringify(),
+            payload=NeverStringify())
+        output=safe_event_diagnostics(metadata)
+        self.assertEqual(output,'origin=unknown phase=unknown failure_point=unknown last_message_type=unknown configs=unknown frames_received=unknown frames_accepted=unknown')
+        self.assertEqual(safe_event_diagnostics(NeverStringify()),'')
+        self.assertEqual(safe_event_diagnostics({'configs':0,'frames_received':2**64-1}),
+                         'configs=0 frames_received=18446744073709551615')
+        for point in ('auth_deadline','read_deadline','idr_deadline','inbound_idle','pts_regression'):
+            self.assertEqual(safe_event_diagnostics({'failure_point':point}),f'failure_point={point}')
+        self.assertEqual(safe_event_diagnostics({'origin':'local_validation','last_message_type':8}),
+                         'origin=local_validation last_message_type=8')
+
+    def test_packet_heartbeat_diagnostic_boundaries(self):
+        counters=('rx_ping','rx_pong','tx_ping','tx_pong','last_complete_age_ms')
+        for key in counters:
+            self.assertEqual(safe_event_diagnostics({key:0}),f'{key}=0')
+            self.assertEqual(safe_event_diagnostics({key:2**64-1}),f'{key}=18446744073709551615')
+            for value in (True,False,1.5,-1,2**64,'fake-secret'):
+                self.assertEqual(safe_event_diagnostics({key:value}),f'{key}=unknown')
+        for key in ('pending_bytes','buffered_bytes'):
+            for value in (0,24,16384,4194304):
+                self.assertEqual(safe_event_diagnostics({key:value}),f'{key}={value}')
+            for value in (-1,True,4194305,'secret',b'private-frame-bytes'):
+                self.assertEqual(safe_event_diagnostics({key:value}),f'{key}=unknown')
+        for reason in ('user','projection_revoked','locked','network','error'):
+            self.assertEqual(safe_event_diagnostics({'reason':reason}),f'reason={reason}')
+        self.assertEqual(safe_event_diagnostics({'reason':'fake-secret'}),'reason=unknown')
+        self.assertEqual(safe_event_diagnostics({'pending_bytes':24}),'pending_bytes=24')
+        self.assertNotIn('origin=',safe_event_diagnostics({'pending_bytes':24}))
+
+    def test_invalid_idr_has_specific_decoder_error(self):
+        decoder=Decoder()
+        config=VideoConfig(1,128,72,128,72,0,(0,0,128,72),b'')
+        decoder.push(EncodedVideo(1,0,True,b'not an Annex B IDR',config))
+        errors=[]
+        def ready():
+            image,error=decoder.take()
+            if error: errors.append(error)
+            return bool(errors)
+        self.wait(ready)
+        self.assertEqual(errors,['idr_missing'])
+        self.assertTrue(decoder.close())
+
     def test_repeated_bounded_decoder_stop(self):
         for _ in range(3):
             decoder = Decoder()

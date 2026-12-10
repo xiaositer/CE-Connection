@@ -1,5 +1,19 @@
 # v2.0-M1 Windows网络后端交付（最新：2026-12-10）
 
+最新timeout协作见v2-timeout-investigation.md：真实TLS单帧后正常心跳超过6秒保持streaming；不回应则准确inbound_idle（非初始IDR）；PING0/1原值回显。transport18项通过，阈值和wire不变。新增诊断含固定心跳收发计数、半包字节数、距完整消息毫秒，均无secret/帧正文。最新session/test冻结hash以该调查文档顶部为准，下方35项/旧hash仅为前批历史。实际手机根因仍未确认，不能拿模拟重现代替实机归因。
+
+## 2026-12-10 首帧后断连诊断候选（待QA，不是根因修复）
+
+用户已确认真实扫码连接后一度看到实际画面，随后断连，且高延迟/模糊；不能继续定性为“从未有首帧”，也不能用旧v1线缆问题解释v2。接管时docs/qa-v2-no-frame-2026-12-10.md尚未落盘（最后核对仍不存在），因此没有实际运行错误日志支持归因。开发未操作ADB、手机或现存窗口，未改UI/Android。
+
+确认的代码诊断缺口：session收到手机ERROR(type14)原先直接return，finally统一reason=network，丢失对端固定code；STOP原因同样被统一覆盖。本候选保留合法peer ERROR code/fatal/origin及STOP原因，区分本地校验和socket异常，并在error/stopped事件加固定元数据：phase、last_message_type、configs、frames_received、frames_accepted、failure_point。无secret、pin、帧正文或异常堆栈。frames_accepted仅表示进入有界编码帧队列，不等于UI已解码/显示。
+
+failure_point可区分auth_deadline/read_deadline/inbound_idle/idr_deadline/peer_eof/remote_error/config_state/config_same_generation_changed/video_state/frame_flags/idr_flag_mismatch/pts_regression。不改变wire，不放宽SPS/PPS/尺寸/PTS/代际校验、IDR2秒/心跳6秒等超时，也不乱调视频参数来遮挡断连。实际哪一项触发仍须新运行日志，不能由通用手机提示推定协议非法。
+
+35项网络开发自测通过（17.160s，包含扫码5项），新增真实loopback手机codec ERROR保留、locked STOP保留、原2秒IDR截止分类、PTS倒退固定定位及secret不进入诊断。首轮transport14项也通过；外层命令当时因未落盘QA文档Get-Content而退出1，不是该14项测试失败，最终整组命令退出0。
+
+冻结候选：session.py SHA256 `72DBED876F96C997C3FDEC59FDD48040070F3E7C569359FC703EFA8D47AA4582`；test_network_transport.py `36EF0A06AC0152C434BE03814D4C025B4B4154582B30AE6A97EF6C660C7CF7C0`。只改network及其测试，旧v1备用不动。已有运行窗口不会热加载此代码，需总管/QA在保存当前证据后安排受控重新加载，不能把旧窗口当候选复测。诊断事件需由QA/后续UI收集脱敏metadata；本轮没有修改其持久化或用户文案。等待独立QA及实际日志再做根因修复，不提交推送。
+
 > **当前交QA的是最终26项候选：开发自测26通过、0跳过、21.683s，四个产品/测试文件已冻结；以下20/18项均为历史批次，不是当前交付不足或等待补测。** 独立QA尚未给本候选验收结论，开发不再修改或重复测试。v1原入口已恢复成功并保留备用。
 
 ## 2026-12-10 W01–W03修复候选（待独立QA）

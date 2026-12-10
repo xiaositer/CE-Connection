@@ -116,3 +116,37 @@ H264回归输入为测试中使用libx264实时编码得到的128×72 YUV420P帧
 ### 独立 QA / 手机扫码证据
 
 本轮尚未交付独立QA扫码与生命周期复测结果；未运行手机、系统网络设置、旧ADB/v1，未测试手机相机识码。此前手动配对实机未通过的状态保持，不能把本轮内存二维码和mock测试写成手机已连接或真实画面已通过。QA应分别验证实际扫描可识别、手机确认前无网络、完整pin/有效期和token保持、旧码被刷新后AUTH拒绝，以及过期/消费/停止清除和后台身份ACL错误路径。未提交/推送Git。
+
+## 2026-12-10 短时有画面后清空：UI诊断修复
+
+用户补充已确认首帧/短时实际画面，随后手机提示连接结束或协议验证失败；不能归类“从未采集/从未出帧”。本轮读取时 docs/qa-v2-no-frame-2026-12-10.md 尚未落盘，未读取手机/现场窗口或重新连接，因此尚不能确定真实断连首因。延迟/模糊作为后续独立项，本轮未改码率、分辨率、队列阈值或安全校验。
+
+已证实的UI缺陷：network error事件的metadata.code被丢弃，只显示通用结束；随后stopped/status及close完成又覆盖状态，独立画面清除只剩“无有效画面”。因此先补诊断而不猜手机或线缆故障。
+
+最小改动：NetworkView增加最多200行的内存诊断日志，固定白名单错误码；首个接收帧及每30帧记录计数/代际/PTS微秒/AU字节数/解码队列项数与字节数，首个解码图像及每30帧记录解码计数和尺寸。PTS是远端媒体时间，不拿它与PC时钟相减冒称端到端延迟。没有正文、画面、token、pin、地址、异常repr或持久文件。清帧记录配置/代际/未授权/停止路径；缺少projection_granted不误判，初始false只记projection_not_granted，显式reason=projection_revoked/locked/permission_denied才显示相应错误。
+
+backend固定code保留于主状态和独立窗口文字，后续停止/状态不会吞掉；未知code白名单映射unknown_error，不回显输入。Decoder现在分别返回decoder_init、idr_missing、dimension_mismatch、decode_error、queue_limit，保留尺寸一致性、IDR及3AU/8MiB限制。这里没有为未知的实际协议失败添加绕过或恢复策略。
+
+开发自测：17项UI测试通过、0跳过，4.935秒。新增回归证明bad_frame→stopped→listening不丢错误，任意secret样例不进入日志/状态；初始未授权不冒称撤销，真正撤销保持其原因；畸形IDR得到固定idr_missing；原真实H264/代际/清帧/扫码生命周期继续通过。diff --check通过。独立QA应保留现场、读取当前会话后端固定code，并在协调后用本版复测；开发并未操作手机/网络设置/旧ADB，未提交推送。当前只修复可见诊断缺口，真实断流根因及用户性能问题尚未验证修复。
+
+## 2026-12-10 timeout定位字段补齐
+
+新的受控复现（用户/总管转交，不是本开发实机执行）：paired→projection_not_granted两次→video_config→generation_change→frame count=1 g=1 pts_us=16474064798 au_bytes=16176 queue=0 buffered_bytes=0→decoded count=1 size=572x1280→timeout→clear→stopped→clear。明确已经收帧并解码；当前片段不能区分peer ERROR(timeout)、IDR截止、半包读取截止或入站空闲截止。首帧队列为0仅说明该次入队前没有本地待解码积压，不能推定全链路无延迟或没有后续阻塞。
+
+对照核心真实NetworkEvent，UI此前仅保留code，仍漏掉其新增_diagnostics。现只在error/stopped事件记录固定字段：origin仅peer/local_validation；phase按核心10个固定阶段；failure_point按核心13个固定失败位置。枚举要求精确str、<=64字符且在白名单，未知映射unknown；last_message_type精确int且0..16（0为未收消息哨兵），configs/frames_received/frames_accepted精确int且0..2^64-1，bool/float/负数/超限均unknown。缺失字段不猜测；特别是origin缺失不能自动宣称本地或手机。其他字段、token/QR/帧正文、异常对象均不str/repr/JSON序列化。仍是主界面200行有界内存日志，不持久写文件，不改核心诊断或计时器。
+
+开发自测：19项UI测试通过、0跳过，5.022秒。新增2项覆盖真实MappingProxyType事件中的全部7项字段、error→stopped→status后仍保留timeout及原日志、peer和local_validation枚举、本地各类deadline/PTS失败点、整数边界、bool/浮点/超限/长枚举拒绝、恶意对象的str/repr若被调用立即使测试失败、secret未知字段不输出。原真实H264与扫码生命周期测试仍通过。差异检查通过。未启动产品/真实监听/手机/ADB，没有改network/Android/requirements，不提交Git。交独立QA静态/模拟复测后再由总管协调现场，不能让用户盲目反复配对；尚未宣称断流修复。
+
+### 首帧572×1280与当前画质策略（只读核对）
+
+- UI `NetworkView.request_capture` 明确调用request_start(max_size=1280,max_fps=30,bit_rate=4_000_000)，M1不复用旧v1默认1920/8M配置，也没有网络画质控件自动调参。
+- Android `CaptureService` 从maximumWindowMetrics.bounds取得sourceWidth/sourceHeight；scale=min(1,1280/max(sourceWidth,sourceHeight))。编码宽高分别先乘scale取整，再向下对齐caps.widthAlignment/heightAlignment，至少一个alignment；不主动放大低分辨率屏幕。
+- MediaFormat使用上面尺寸、4Mbps、30FPS、1秒关键帧间隔、Baseline及max B frames=0（实际采纳/性能仍需平台验证），VIDEO_CONFIG.width/height及content_rect使用该编码宽高，display_width/height保留源bounds。
+- Windows Decoder核对真实解码宽高等于VIDEO_CONFIG，再按content_rect裁去padding；本APK当前content_rect等于编码整幅，因此日志572×1280对应APK该配置的有效编码画面。GUI随后KeepAspectRatio+SmoothTransformation缩放到独立窗口，只是显示缩放，不把码流改成另一个尺寸。原屏源尺寸/实际alignment未在本段现场记录中给出，不能猜测精确原屏或按截图反推alignment。
+- 长边缩至1280再显示放大可影响清晰度，但现有证据不足以把“很糊/延迟大”唯一归因于它；4Mbps/降采样、传输与编码器实际输出需在断流定位后作为独立性能/画质项测量。本轮没有修改这些参数、队列限额或超时。
+
+### 最终timeout诊断合同对齐（2026-12-10）
+
+已读取 docs/v2-timeout-investigation.md 最新“UI/Android诊断白名单契约”及session.py实际_diagnostics。新增包进度pending_bytes/buffered_bytes（精确int，0..4194304），rx_ping/rx_pong/tx_ping/tx_pong/last_complete_age_ms（精确int，0..2^64-1），以及stopped.reason五项固定枚举user/projection_revoked/locked/network/error。全部仅从error/stopped事件取白名单，不扩展peer STATUS字段，不修改wire。包进度表示当前解析阶段的目标与缓存字节，不等于socket总排队量；last_complete_age_ms是PC相对计时，不当作跨设备延迟；frames_accepted不等于decoded。origin缺失原样缺失，不推断手机先停。
+
+最终开发自测20项通过、0跳过，6.632秒；新增包进度/心跳/age字段边界回归，真实终止事件模拟包含全部新值并在stopped/status后保留。bool/float/负值/过大/任意字符串或正文均映射unknown或忽略，不调用str/repr(payload)。旧H264、二维码失效及安全诊断测试仍通过，diff --check通过。未启动真实产品/监听、未操作手机、未修改超时/码率/队列，未改network/Android或提交Git。候选交独立QA后再统一载入；本轮是诊断完整性修复，不称真实断流根因已修复，也不要求用户盲目重配。

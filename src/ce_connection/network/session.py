@@ -99,6 +99,27 @@ class NetworkSession:
         self._out_sequence = 0
         self._idr_deadline = None
         self._last_request = -10.0
+        self._reset_diagnostics()
+
+    def _reset_diagnostics(self):
+        self._phase = 'tls_handshake'
+        self._last_kind = 0
+        self._config_count = self._frame_count = self._accepted_count = 0
+        self._failure_point = 'none'
+        self._end_reason = 'network'
+        self._pending_bytes = self._buffered_bytes = 0
+        self._rx_ping = self._rx_pong = self._tx_ping = self._tx_pong = 0
+        self._last_complete_at = time.monotonic()
+
+    def _diagnostics(self):
+        # Fixed metadata only: never include payloads, tokens, pins or frame bytes.
+        return dict(phase=self._phase, last_message_type=self._last_kind,
+                    configs=self._config_count, frames_received=self._frame_count,
+                    frames_accepted=self._accepted_count, failure_point=self._failure_point,
+                    pending_bytes=self._pending_bytes, buffered_bytes=self._buffered_bytes,
+                    rx_ping=self._rx_ping, rx_pong=self._rx_pong,
+                    tx_ping=self._tx_ping, tx_pong=self._tx_pong,
+                    last_complete_age_ms=max(0,int((time.monotonic()-self._last_complete_at)*1000)))
 
     @property
     def state(self):
@@ -220,6 +241,10 @@ class NetworkSession:
     def _send(self, kind, payload, generation=0):
         self._socket.settimeout(2)
         self._socket.sendall(encode(kind, self._out_sequence, payload, generation))
+        if kind == 10:
+            self._tx_ping += 1
+        elif kind == 11:
+            self._tx_pong += 1
         self._out_sequence += 1
         self._socket.settimeout(.1)
 
@@ -232,6 +257,7 @@ class NetworkSession:
             except OSError:
                 break
             try:
+                self._reset_diagnostics()
                 raw.settimeout(5)
                 with self._lock:
                     if self._quit.is_set():
@@ -244,6 +270,7 @@ class NetworkSession:
                 self._socket.do_handshake()
                 self._serve(remote[0])
             except NetworkError as exc:
+                self._end_reason = 'error'
                 code = str(exc)
                 if code not in ('version','auth','expired','busy','bad_frame','bad_state','limit','unsupported','codec','timeout','internal'):
                     code = 'internal'
@@ -252,10 +279,14 @@ class NetworkSession:
                         self._send(14, dict(code=code, fatal=True))
                     except OSError:
                         pass
-                self._event('error', code=code)
-            except (OSError, ValueError, KeyError, TypeError, struct.error):
+                self._event('error', code=code, **self._diagnostics())
+            except (ValueError, KeyError, TypeError, struct.error):
+                self._end_reason = 'error'
+                self._event('error', code='bad_frame', origin='local_validation',
+                            **self._diagnostics())
+            except OSError:
                 # Never log peer payloads, token or exception details.
-                self._event('error', code='connection_closed')
+                self._event('error', code='connection_closed', **self._diagnostics())
             finally:
                 if self._socket:
                     self._socket.close()
@@ -263,9 +294,11 @@ class NetworkSession:
                     self._videos.clear()
                     self._peer = None
                 self._set_state('listening' if not self._quit.is_set() else 'stopped')
-                self._event('stopped', reason='network', resources_released=True)
+                self._event('stopped', reason=self._end_reason, resources_released=True,
+                            **self._diagnostics())
 
     def _serve(self, remote):
+        self._phase = 'hello'
         self._out_sequence = 0
         self._generation = 0
         self._config = None
@@ -284,18 +317,22 @@ class NetworkSession:
         while not self._quit.is_set():
             now = time.monotonic()
             if not authenticated and now >= auth_deadline:
+                self._failure_point = 'auth_deadline'
                 raise NetworkError('timeout')
             if now >= read_deadline and (incoming or header or not authenticated):
+                self._failure_point = 'read_deadline'
                 raise NetworkError('timeout')
             if authenticated:
                 sid = self._peer.session_id
                 if now - last_rx >= 6 or (self._idr_deadline and now >= self._idr_deadline):
+                    self._failure_point = 'idr_deadline' if self._idr_deadline and now >= self._idr_deadline else 'inbound_idle'
                     raise NetworkError('timeout')
                 if self._idr_deadline and now - self._last_request >= 1:
                     self._request_keyframe('backpressure')
                 if stop_deadline and now >= stop_deadline:
                     return
                 if self._stop_requested and stop_deadline is None:
+                    self._end_reason = 'user'
                     self._set_state('stopping')
                     self._send(12, {'session_id': sid, 'reason': 'user'})
                     stop_deadline = now + 3
@@ -311,22 +348,29 @@ class NetworkSession:
                         self._send(6, dict(fields, session_id=sid, codec='h264_annexb', audio=False,
                                            capture_mode='full_display', requested_controls=[]))
                         self._set_state('awaiting_projection')
+                        self._phase = 'awaiting_projection'
             try:
                 chunk = self._socket.recv(65536)
                 if not chunk:
+                    self._failure_point = 'peer_eof'
                     return
             except socket.timeout:
                 continue
             if not incoming and header is None:
                 read_deadline = time.monotonic() + 5
             incoming.extend(chunk)
+            self._buffered_bytes = len(incoming)
+            self._pending_bytes = 24 if header is None else header[2]
             while True:
                 if header is None:
                     if len(incoming) < HEADER.size:
                         break
                     header = validate_header(incoming[:24], sequence)
                     del incoming[:24]
+                    self._pending_bytes = header[2]
+                    self._buffered_bytes = len(incoming)
                     kind, generation, length = header
+                    self._last_kind = kind
                     # Reject forbidden directions/state before accepting a body.
                     if kind not in ((1,) if stage == 'hello' else (3,) if stage == 'auth' else (5, 7, 8, 10, 11, 12, 13, 14)):
                         raise NetworkError('bad_state')
@@ -336,8 +380,11 @@ class NetworkSession:
                     break
                 payload = bytes(incoming[:length])
                 del incoming[:length]
+                self._pending_bytes = 24 if incoming else 0
+                self._buffered_bytes = len(incoming)
                 header, sequence = None, sequence + 1
                 last_rx = time.monotonic()
+                self._last_complete_at = last_rx
                 obj = None if kind == 8 else decode_json(payload)
                 if stage == 'hello':
                     if obj.get('versions') != ['2.0'] or obj.get('codecs') != ['h264_annexb'] or obj.get('audio') is not False or obj.get('control_capabilities') != []:
@@ -349,6 +396,7 @@ class NetworkSession:
                     self._send(2, dict(version='2.0', server_id=self._server_id, auth_method='one_time_token',
                                        max_json_bytes=16384, max_video_bytes=4194304, heartbeat_ms=2000))
                     stage = 'auth'
+                    self._phase = 'auth'
                 elif stage == 'auth':
                     if obj.get('app_instance_id') != instance or not self._tokens.consume(obj.get('token')):
                         self._send(14, {'code': 'auth', 'fatal': True})
@@ -359,21 +407,32 @@ class NetworkSession:
                     self._set_state('paired')
                     self._event('paired')
                     authenticated, stage = True, 'active'
+                    self._phase = 'paired'
                 else:
                     if kind != 8 and kind != 14 and obj.get('session_id') != self._peer.session_id:
                         raise NetworkError('auth')
                     if kind == 10:
                         integer(obj, 'ping_id', 0, 0xffffffff)
+                        self._rx_ping += 1
                         self._send(11, obj)
                     elif kind == 11:
                         integer(obj, 'ping_id', 0, 0xffffffff)
+                        self._rx_pong += 1
                     elif kind in (12, 13):
                         if obj.get('reason') not in ('user', 'projection_revoked', 'locked', 'network', 'error'):
                             raise NetworkError('bad_frame')
                         if kind == 12:
                             self._send(13, dict(session_id=self._peer.session_id, reason=obj['reason'], resources_released=True))
+                        self._end_reason = obj['reason']
+                        self._phase = 'remote_stop'
                         return
                     elif kind == 14:
+                        if obj.get('code') not in ('version','auth','expired','busy','bad_frame','bad_state','limit','unsupported','codec','timeout','internal') or type(obj.get('fatal')) is not bool:
+                            raise NetworkError('bad_frame')
+                        self._failure_point = 'remote_error'
+                        self._end_reason = 'error'
+                        self._event('error', code=obj['code'], origin='peer', fatal=obj['fatal'],
+                                    **self._diagnostics())
                         return
                     elif kind == 5:
                         if obj.get('control_capabilities') != [] or any(type(obj.get(k)) is not bool for k in ('projection_granted', 'accessibility_enabled', 'user_control_enabled')):
@@ -386,14 +445,18 @@ class NetworkSession:
                                 self._videos.clear()
                             self._config = None
                             if self._state == 'streaming':
+                                self._end_reason = 'projection_revoked'
                                 self._send(12, dict(session_id=self._peer.session_id, reason='projection_revoked'))
                                 return
                         self._event('status', **obj)
                     elif stop_deadline:
                         continue
                     elif kind == 7:
+                        self._phase = 'video_config'
                         self._video_config(obj, generation)
                     elif kind == 8:
+                        self._frame_count += 1
+                        self._phase = 'video_frame'
                         self._video_frame(payload, generation)
 
     def _request_keyframe(self, reason):
@@ -406,6 +469,7 @@ class NetworkSession:
 
     def _video_config(self, obj, generation):
         if not self._start_requested or not self._granted or generation not in (self._generation, self._generation + 1) or generation == 0:
+            self._failure_point = 'config_state'
             raise NetworkError('bad_state')
         values = [integer(obj, k, 1, high) for k, high in [('width',4096),('height',4096),('display_width',8192),('display_height',8192)]]
         rotation = integer(obj, 'rotation', 0, 270)
@@ -421,23 +485,34 @@ class NetworkSession:
             raise NetworkError('bad_frame')
         config = VideoConfig(generation, *values, rotation, (x,y,w,h), csd)
         if generation == self._generation and config != self._config:
+            self._failure_point = 'config_same_generation_changed'
             raise NetworkError('bad_frame')
         if generation != self._generation:
             self._pts = -1
         self._generation, self._config = generation, config
+        self._config_count += 1
         self._waiting_idr = True
         with self._lock:
             self._videos.clear()
         self._event('video_config', config=config)
         self._request_keyframe('startup')
+        self._phase = 'waiting_idr'
 
     def _video_frame(self, payload, generation):
         if not self._granted or not self._config or generation != self._generation or len(payload) < 10:
+            self._failure_point = 'video_state'
             raise NetworkError('bad_state')
         pts, flags = struct.unpack('!QB', payload[:9])
         types = nal_types(payload[9:])
         idr = bool(flags & 1)
-        if flags & ~1 or idr != (5 in types) or pts < self._pts:
+        if flags & ~1:
+            self._failure_point = 'frame_flags'
+            raise NetworkError('bad_frame')
+        if idr != (5 in types):
+            self._failure_point = 'idr_flag_mismatch'
+            raise NetworkError('bad_frame')
+        if pts < self._pts:
+            self._failure_point = 'pts_regression'
             raise NetworkError('bad_frame')
         self._pts = pts
         need_request = False
@@ -451,7 +526,9 @@ class NetworkSession:
                 self._waiting_idr = False
                 self._idr_deadline = None
                 self._videos.append(EncodedVideo(generation, pts, idr, payload[9:], self._config))
+                self._accepted_count += 1
         if need_request and not accepted:
             self._request_keyframe('backpressure')
         if accepted:
             self._set_state('streaming')
+            self._phase = 'streaming'

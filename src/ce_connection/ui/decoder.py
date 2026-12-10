@@ -34,7 +34,7 @@ class Decoder:
                 self.byte_count = 0
                 self.image = None
                 self.epoch += 1
-                self.error = "解码队列超限，请停止并重新配对"
+                self.error = "queue_limit"
                 return
             self.queue.append((self.epoch, video))
             self.byte_count += len(video.data)
@@ -57,6 +57,7 @@ class Decoder:
     def _run(self):
         codec = None
         current = None
+        failure_code = "decoder_init"
         try:
             import av
             from PySide6.QtGui import QImage
@@ -74,11 +75,13 @@ class Decoder:
                 if item is None:
                     continue
                 epoch, video = item
+                failure_code = "decode_error"
                 key = (epoch, video.generation)
                 if key != current:
                     if not video.is_idr:
                         continue
                     if not any(nal and (nal[0] & 31) == 5 for nal in re.split(b"\\x00\\x00\\x00?\\x01", video.data)[1:]):
+                        failure_code = "idr_missing"
                         raise ValueError("IDR flag without IDR NAL")
                     codec = av.CodecContext.create("h264", "r")
                     codec.thread_count = 1
@@ -90,6 +93,7 @@ class Decoder:
                 frames = codec.decode(av.Packet(csd + video.data))
                 for frame in frames:
                     if (frame.width, frame.height) != (video.config.width, video.config.height):
+                        failure_code = "dimension_mismatch"
                         raise ValueError("Decoded dimensions differ from config")
                     rgb = frame.reformat(format="rgb24")
                     image = QImage(bytes(rgb.planes[0]), rgb.width, rgb.height,
@@ -102,4 +106,4 @@ class Decoder:
         except Exception:
             with self.lock:
                 self.image = None
-                self.error = "H.264 解码失败，请停止并检查码流配置"
+                self.error = failure_code
