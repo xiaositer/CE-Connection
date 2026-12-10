@@ -1,0 +1,5 @@
+/scrcpy/
+/logs/
+*.log
+/candidates/**/*.exe
+/candidates/**/*.dll
