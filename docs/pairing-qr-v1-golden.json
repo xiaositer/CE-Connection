@@ -1,0 +1,9 @@
+{
+  "type": "ce-connection-pairing",
+  "version": 1,
+  "host": "192.168.42.100",
+  "port": 27184,
+  "certificate_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "token": "AAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "expires_at_unix_ms": 1796868120000
+}

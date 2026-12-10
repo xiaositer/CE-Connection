@@ -57,7 +57,7 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
                 if (closed) { tls.close(); return@Thread }
                 socket = tls
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("2.0"))
-                    .put("app_version", "0.2.0-M1").put("app_instance_id", instanceId)
+                    .put("app_version", "0.3.0-M1").put("app_instance_id", instanceId)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", JSONArray()).put("audio", false))
                 val hello = readMessage(2)
                 require(hello.getString("version") == "2.0" && hello.getString("auth_method") == "one_time_token")
@@ -66,7 +66,12 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
                 M1Wire.integer(hello, "max_video_bytes", 4194304, 4194304)
                 M1Wire.integer(hello, "heartbeat_ms", 2000, 2000)
                 writeDirect(3, JSONObject().put("token", token).put("app_instance_id", instanceId))
-                val auth = readMessage(4)
+                val auth = readMessage()
+                if (lastType == 14) {
+                    close(); notify("配对未成功，二维码可能已过期或已使用，请在电脑刷新后重新扫码")
+                    return@Thread
+                }
+                require(lastType == 4)
                 sessionId = M1Wire.uuid(auth, "session_id")
                 require(auth.getString("mode") == "view_only")
                 M1Wire.emptyArray(auth, "control_capabilities")

@@ -1,5 +1,19 @@
 # Android开发交付记录
 
+## 2026-12-10扫码版最终开发候选0.3（当前交付）
+
+额度恢复后仅复核既有证据并补存报告，未改冻结源码/APK、未重建或扩大测试。此前报告写入因额度审核失败未执行；本节现已补存。本包可交独立QA审查，不能据开发通过直接安装或宣称实机验收通过。
+
+APK：`D:\CE-Connection\android\app\build\outputs\apk\debug\app-debug.apk`，3,249,488字节，applicationId=com.ceconnection.capture，versionName=0.3.0-M1，versionCode=3，min33/target34。SHA256 **484d94abebebfdfbf9075a31e1237b4a7380681cdcb7e31223038d54f6178878**。首轮a1b232...预审包已作废；0.2/f0a3...不是扫码包。apksigner verify实跑Verifies/v2通过；原RSA2048调试证书CN=Android Debug,O=Android,C=US，证书SHA256 `0d5b4a97d4a8613bd99e81f00de1b6bdfa517146b460de3b858b036f19deeb0d`。
+
+**开发构建与自测：** 正式`& .\android\build-local.ps1`的assembleDebug/lintDebug均成功；`.tools/qr-final-build.log`记录BUILD SUCCESSFUL in1m48s、44任务（15执行/29最新）。Lint报告app/build/reports/lint-results-debug.txt为0错误6警告：CustomX509TrustManager、DataExtractionRules、MissingApplicationIcon和三处SetTextI18n，未屏蔽检查。`& .\android\tools\check-pairing-qr.ps1`已通过，`.tools/qr-host-check-final.log`记录核心黄金假样例、29非法载荷拒绝、内存生成QR的0°/90°离线解码；无相机、无网络、无手机。首轮测试的1.0被JSONObject序列化成1而失去负例意义，改原始文本负例后通过，未放宽生产校验。交付源文件SHA256清单见`android/qr-0.3-source-sha256.txt`，不含密钥/缓存/SDK。
+
+实现按批准的docs/pairing-qr-v1.md七字段JSON，只改配对输入，不改M1 TLS wire。主入口“扫码连接”，高级手动配置折叠保留。扫码仅填参并显示目标地址，用户确认前不调用连接；TLS完整pin/有效期/一次token校验保持，屏幕共享另走系统授权。严格检查1024 UTF8字节、恰好七字段/类型/局域网IPv4/端口/小写完整pin/大写token/时间戳，固定错误不回显secret或原载荷。时钟仅提示可能过期，服务端TTL/消费/刷新仍权威。取消、后台、停止清除暂存及输入框秘密；不保存扫码结果/帧、不打开URL、不上传帧。ScanActivity不导出，仅用户点扫码后请求CAMERA；拒绝可手动兜底，onPause调用pauseAndWait，扫码页FLAG_SECURE防截图/任务缩略图。相机实际行为仍待QA。
+
+新增固定离线依赖JourneyApps ZXing Android Embedded4.3.0及ZXing core3.5.3，AndroidX开启，工具/缓存仅项目内。已核对官方Maven HEAD SHA1：AAR=`148ce3deba556cc15fd0b2b32fd3d0c842d91f28`，core JAR=`ca1349214a356cd7958651b2d5a0e1f3811a9c4b`。官方Apache许可证及ZXing NOTICE保留在assets/notices。APK实际权限仅INTERNET、CAMERA、FOREGROUND_SERVICE、FOREGROUND_SERVICE_MEDIA_PROJECTION、POST_NOTIFICATIONS，无音频/存储权限；未恢复无障碍反控、中文或拖动。
+
+**独立QA待验：** 包签名/manifest、确认前零连接、相机授权/拒绝/取消/后台与旋转释放、非法码提示、旧码刷新/过期/消费失效、零secret日志及实际USB扫码画面。总管已转达电脑QImage黄金解码及UI14项通过，属于其他对话证据，本开发未冒领。旧手动实机尚未通过，不把文本或本地QR测试当手机扫码成功。未操作用户手机/ADB、未安装APK、未改系统网络、未提交推送。由总管确认QA门禁后安排更新旧包。
+
 ## 2026-12-10专属测试身份入口增量
 
 仅修改android/tools/simulate_m1.py、check-jvm.ps1及Android文档。新增可选IdentityDirectory/CE_ANDROID_JVM_IDENTITY_DIRECTORY，默认每次选新UUID专属路径；路径限制为.tools/jvm-identity-*直接子目录，核心ACL及证书pin保持严格。未删除旧身份、未改已有ACL、未自动迁移私钥或失败回退。核心创建新目录的权限操作保持原实现。

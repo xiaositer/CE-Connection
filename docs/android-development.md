@@ -1,5 +1,13 @@
 # Android 本地采集原型
 
+## 2026-12-10扫码版0.3当前交付（优先于以下历史记录）
+
+最终开发候选APK `D:\CE-Connection\android\app\build\outputs\apk\debug\app-debug.apk`，0.3.0-M1/code3，SHA256 `484d94abebebfdfbf9075a31e1237b4a7380681cdcb7e31223038d54f6178878`，同原调试签名验签通过。源码/包冻结，正式assembleDebug和lintDebug通过（0错误6警告）。详见android-notes.md首节及android/qr-0.3-source-sha256.txt；安装由总管在独立QA门禁后协调，开发不执行。
+
+手机流程：电脑开始接收→手机“扫码连接”→用户授权相机→扫自己电脑当前显示的配对QR→确认目标IPv4:端口→原TLS pin/一次token配对→电脑START后另点“授权并开始屏幕共享”。相机拒绝/不可用可选“高级手动配置”，不降低TLS校验。取消不连接，后台清暂存，退出关闭相机；不自动同意屏幕共享。二维码合同docs/pairing-qr-v1.md为七字段UTF8 JSON，不是URL/深链接。
+
+扫码仅离线识别，固定依赖ZXing Android Embedded4.3.0+core3.5.3，官方许可/NOTICE在APK assets/notices。自测复现`& .\android\tools\check-pairing-qr.ps1`：同一生产解析器接受黄金假数据、拒绝29非法载荷，本地内存生成并识别0°/90°二维码，无相机或端口。本轮未重跑占用27189的TLS模拟。相机授权/拒绝、生命周期、确认前零连接、刷新失效和真实USB扫码/画面仍待独立QA；不能宣称手机扫码成功。
+
 ## 2026-12-10 JVM身份目录入口（待独立QA执行）
 
 `check-jvm.ps1`现支持`-IdentityDirectory`，默认取`CE_ANDROID_JVM_IDENTITY_DIRECTORY`环境变量；Python入口支持`--identity-directory`，显式参数优先于环境变量。两者均未指定时，每次调用选择新的`android/.tools/jvm-identity-<随机UUID>`，同一次调用的badpin/normal共享该身份。不再默认读取旧`simulation-identity`。

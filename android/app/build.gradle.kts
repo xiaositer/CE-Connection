@@ -9,8 +9,8 @@ android {
         applicationId = "com.ceconnection.capture"
         minSdk = 33
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.0-M1"
+        versionCode = 3
+        versionName = "0.3.0-M1"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -20,4 +20,8 @@ android {
     signingConfigs.getByName("debug") {
         storeFile = rootProject.file(".user-home/debug.keystore")
     }
+}
+dependencies {
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.zxing:core:3.5.3")
 }

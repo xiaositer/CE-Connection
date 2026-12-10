@@ -45,7 +45,7 @@ class NetworkUiTests(unittest.TestCase):
             time.sleep(.01)
         self.fail('timeout')
     def test_mock_pairing_and_stop(self):
-        view=NetworkView(NS(ListenOptions=ListenOptions,NetworkSession=MockSession))
+        view=NetworkView(NS(ListenOptions=ListenOptions,NetworkSession=MockSession,ensure_identity=lambda p:(p/'server.pem',p/'private.key',p/'server-id')))
         view.address.setText('127.0.0.1')
         view.start_listening()
         self.wait(lambda: view.worker is None)
@@ -110,7 +110,7 @@ class NetworkUiTests(unittest.TestCase):
         self.assertTrue(decoder.close())
         self.assertLess(time.monotonic()-start,.7)
         # Same compressed sample through GUI's actual event/video adapter.
-        view=NetworkView(NS(ListenOptions=ListenOptions,NetworkSession=MockSession))
+        view=NetworkView(NS(ListenOptions=ListenOptions,NetworkSession=MockSession,ensure_identity=lambda p:(p/'server.pem',p/'private.key',p/'server-id')))
         view.address.setText('127.0.0.1')
         view.start_listening()
         self.wait(lambda:view.worker is None)

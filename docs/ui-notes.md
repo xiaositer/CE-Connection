@@ -98,3 +98,21 @@ H264回归输入为测试中使用libx264实时编码得到的128×72 YUV420P帧
 网络GUI运行时直接使用真正的 ListenOptions/NetworkSession；不保留自造wire。新增回归使用核心真实 PairingInfo、NetworkEvent、VideoConfig、EncodedVideo，并以mock仅替换会话I/O；VideoConfig.csd bytes与content_rect tuple均按实际API传递。真实libx264编码样本通过mock take_video进入NetworkView→Decoder→QImage→QPixmap，已验证显示非空及projection_granted=false后清帧；测试在Qt offscreen运行，无网络监听或手机访问。
 
 最终命令同上，9项全部通过、0跳过，2.879秒；pip check通过，改动文件diff --check通过。代际2回归使用replace生成generation=2的真实不可变VideoConfig，非IDR不显示、新IDR恢复；3轮空闲Decoder关闭均在0.7秒断言内完成。未运行核心QA职责的真实TLS测试或旧ADB，不将核心20项开发自测冒记为UI执行结果。端到端网络/手机和可见窗口验收仍待独立QA。
+
+## 2026-12-10 扫码配对 UI 交付
+
+按总管批准的 docs/pairing-qr-v1.md 七字段合同接入，调用核心 `network.pairing_qr.build_pairing_payload`，不自行定义schema、不改M1 TLS wire。主操作为“扫码连接”“刷新二维码”，状态含“等待手机扫码”“二维码已过期请刷新”。QR载荷使用当前PairingInfo的实际地址/端口/完整pin/token与UTC过期提示；本机单调时钟控制显示期限，server仍是实际过期权威。QR拒绝loopback等地址时显示不可用，保留高级手动方式，不能将loopback mock视作扫码实机成功。
+
+新增 ui/pairing_qr.py：固定segno==1.6.6（纯Python，已安装项目.venv），make_qr标准QR、M纠错、4模块静区、整数4倍像素；matrix直接转RGB888 QImage深拷贝，再在GUI线程转QPixmap。没有调用save/PNG编码、网络生成、截图、剪贴板或日志，没有将二维码文本持久化。segno API参考：https://segno.readthedocs.io/en/stable/api.html 。依赖requirements已增加固定版本，不改全局环境。
+
+指纹/token、端口、证书/私钥及身份目录默认隐藏于“高级配置 / 手动配对兜底”。二维码及高级token在刷新开始、过期、paired、stopped/error、停止和关闭时清除；刷新只允许无有效会话时调用核心renew_pairing，不只重画或延长旧码。等待中的配对结果如遇停止/关闭不再发布旧/新二维码。后端错误只显示固定安全文案，不拼接异常或载荷。
+
+首次无需手选证书：路径空时，点击扫码连接先后台调用已有ensure_identity，默认项目忽略目录 `.runtime/network-identity-ui`，成功后使用其证书/私钥继续监听。已有身份按核心严格ACL/期限/完整性检查复用；拒绝时不放宽ACL、不修既有目录、不删除或轮换文件，提示在高级配置选择新的专属身份目录/证书再重试。仅允许核心在新专属目录创建安全权限。本轮使用mock验证后台执行与fail-closed，未实际生成身份或修改ACL。真实路径权限验证仍由核心/独立QA负责。
+
+### 开发自测
+
+`PYTHONPATH=src QT_QPA_PLATFORM=offscreen .venv/Scripts/python.exe -m unittest discover -s tests -p 'test_ui*.py' -v`：14项通过、0跳过，4.250秒。新增5项QR UI测试覆盖：准确七字段经核心解析核对、真实内存非空QR与白色静区、隐藏高级配置、后台身份准备、过期清除、renew新假token、paired清除、有效会话拒绝刷新、停止清除、刷新期间停止后晚到结果不复活、ACL失败不回显异常。原9项仍通过。所有输入均固定假值，mock不创建文件/监听，未存储QR PNG或真实token。pip check与本任务diff --check通过。
+
+### 独立 QA / 手机扫码证据
+
+本轮尚未交付独立QA扫码与生命周期复测结果；未运行手机、系统网络设置、旧ADB/v1，未测试手机相机识码。此前手动配对实机未通过的状态保持，不能把本轮内存二维码和mock测试写成手机已连接或真实画面已通过。QA应分别验证实际扫描可识别、手机确认前无网络、完整pin/有效期和token保持、旧码被刷新后AUTH拒绝，以及过期/消费/停止清除和后台身份ACL错误路径。未提交/推送Git。

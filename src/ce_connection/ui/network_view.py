@@ -9,8 +9,10 @@ from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtNetwork import QNetworkInterface
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QFormLayout, QLineEdit,
-    QSpinBox, QPushButton, QLabel, QHBoxLayout, QFileDialog, QPlainTextEdit)
+    QSpinBox, QPushButton, QLabel, QHBoxLayout, QFileDialog, QPlainTextEdit, QGroupBox, QCheckBox)
 from .decoder import Decoder
+from .pairing_qr import qr_image
+from ce_connection.network.pairing_qr import build_pairing_payload
 
 
 class VideoDisplay(QLabel):
@@ -33,12 +35,21 @@ class NetworkView(QWidget):
         self.accepting_video = False
         self.generation = None
         self.deadline = 0
+        self.stop_pending = False
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("仅投屏 · USB 网卡上的 IP 接收；请手动启用手机 USB 网络共享"))
+        self.advanced_toggle = QCheckBox("高级配置 / 手动配对兜底")
+        self.advanced = QGroupBox("端口、证书与手动配对")
+        self.advanced.setVisible(False)
+        self.advanced_toggle.toggled.connect(self.advanced.setVisible)
+        advanced_layout = QVBoxLayout(self.advanced)
+        self.advanced_toggle.setChecked(False)
         form = QFormLayout()
+        basic_form = QFormLayout()
         self.address = QLineEdit()
         self.address.setPlaceholderText("填写本机具体 USB 网卡 IPv4，不能填 0.0.0.0")
-        form.addRow("本地地址", self.address)
+        basic_form.addRow("电脑 USB 网卡地址", self.address)
+        layout.addLayout(basic_form)
         addresses = []
         for interface in QNetworkInterface.allInterfaces():
             for entry in interface.addressEntries():
@@ -55,6 +66,8 @@ class NetworkView(QWidget):
         self.port.setValue(27184)
         form.addRow("端口", self.port)
         self.certificate = QLineEdit()
+        self.identity_directory = QLineEdit(str(Path(__file__).resolve().parents[3] / '.runtime' / 'network-identity-ui'))
+        form.addRow("自动身份专属目录", self.identity_directory)
         self.private_key = QLineEdit()
         self.private_key.setEchoMode(QLineEdit.EchoMode.Password)
         for label, control in (("证书 PEM", self.certificate), ("私钥 PEM（仅本机）", self.private_key)):
@@ -64,11 +77,11 @@ class NetworkView(QWidget):
             button.clicked.connect(lambda checked=False, target=control: self.choose_file(target))
             row.addWidget(button)
             form.addRow(label, row)
-        layout.addLayout(form)
+        advanced_layout.addLayout(form)
         row = QHBoxLayout()
-        self.listen = QPushButton("开始接收")
+        self.listen = QPushButton("扫码连接")
         self.capture = QPushButton("请求手机共享授权")
-        self.renew = QPushButton("重新配对")
+        self.renew = QPushButton("刷新二维码")
         self.stop = QPushButton("停止接收")
         for button in (self.listen, self.capture, self.renew, self.stop):
             row.addWidget(button)
@@ -80,8 +93,13 @@ class NetworkView(QWidget):
         self.pairing = QPlainTextEdit()
         self.pairing.setReadOnly(True)
         self.pairing.setMaximumHeight(140)
-        layout.addWidget(self.pairing)
-        self.status = QLabel("未监听；不自动更改防火墙、路由或网络共享。证书生成由核心工具负责。")
+        advanced_layout.addWidget(self.pairing)
+        self.qr = QLabel("点击扫码连接，等待手机扫码")
+        self.qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.qr)
+        layout.addWidget(self.advanced_toggle)
+        layout.addWidget(self.advanced)
+        self.status = QLabel("未监听；不自动更改防火墙、路由或网络共享。首次连接在后台准备本机身份，手机扫码后仍需确认。")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.status)
@@ -107,7 +125,7 @@ class NetworkView(QWidget):
         self.capture.setEnabled(idle and state == "paired")
         self.renew.setEnabled(idle and self.session is not None and state in ("listening", "stopped"))
         self.stop.setEnabled(idle and self.session is not None)
-        for control in (self.address, self.port, self.certificate, self.private_key):
+        for control in (self.address, self.port, self.certificate, self.private_key, self.identity_directory):
             control.setEnabled(idle and self.session is None)
 
     def job(self, kind, operation):
@@ -126,6 +144,8 @@ class NetworkView(QWidget):
     def start_listening(self):
         if self.session is not None or self.worker is not None:
             return
+        self.stop_pending = False
+        self.clear_pairing()
         try:
             address = str(ipaddress.IPv4Address(self.address.text().strip()))
             if address not in self.local_addresses or ipaddress.ip_address(address).is_unspecified or ipaddress.ip_address(address).is_multicast or address == '255.255.255.255':
@@ -133,6 +153,12 @@ class NetworkView(QWidget):
             if self.backend is None:
                 from ce_connection import network
                 self.backend = network
+            if not self.certificate.text() and not self.private_key.text():
+                self.clear_pairing()
+                identity_dir = Path(self.identity_directory.text())
+                self.status.setText("正在安全准备本机身份…")
+                self.job("identity", lambda: self.backend.ensure_identity(identity_dir))
+                return
             options = self.backend.ListenOptions(bind_address=address, port=self.port.value(),
                 certificate=Path(self.certificate.text()), private_key=Path(self.private_key.text()))
             self.session = self.backend.NetworkSession(options)
@@ -142,9 +168,17 @@ class NetworkView(QWidget):
             self.status.setText("无法开始：请选择具体本机地址及证书/私钥；确认网络核心 API 已安装。")
         self.update_controls()
 
-    def renew_pairing(self):
-        self.clear_picture()
+    def clear_pairing(self):
         self.pairing.clear()
+        self.qr.clear()
+        self.qr.setText("等待手机扫码")
+        self.deadline = 0
+
+    def renew_pairing(self):
+        if self.worker is not None or self.closing or self.session is None or self.session.state not in ("listening", "stopped"):
+            return
+        self.clear_picture()
+        self.clear_pairing()
         self.job("pairing", self.session.renew_pairing)
 
     def request_capture(self):
@@ -159,8 +193,9 @@ class NetworkView(QWidget):
             self.decoder.reset()
 
     def stop_receiving(self):
+        self.stop_pending = True
         self.clear_picture()
-        self.pairing.clear()
+        self.clear_pairing()
         self.deadline = 0
         if self.session and self.worker is None:
             session = self.session
@@ -172,13 +207,29 @@ class NetworkView(QWidget):
             self.worker = None
             kind, result, failed = self.results.get_nowait()
             if failed:
-                self.status.setText("网络操作失败；检查地址、端口、证书及防火墙授权后停止重试。")
+                self.status.setText("网络操作失败；请检查证书及私钥目录安全权限，勿降低 ACL；停止后重试或选择新的专属身份目录。")
                 if kind == "close":
                     self.closing = False
+            elif kind == "identity":
+                self.certificate.setText(str(result[0]))
+                self.private_key.setText(str(result[1]))
+                if not self.closing and not self.stop_pending:
+                    self.start_listening()
+                return
             elif kind in ("listen", "pairing"):
+                if self.closing or self.stop_pending:
+                    self.stop_receiving()
+                    return
                 self.deadline = time.monotonic() + result.expires_in_seconds
                 self.pairing.setPlainText(f"地址 {result.address}:{result.port}\n完整 SHA256 指纹：{result.certificate_sha256}\n一次性配对码：{result.token}\n请手机核对完整指纹后配对；有效 {result.expires_in_seconds} 秒。")
-                self.status.setText("等待手机连接并认证；尚未投屏")
+                try:
+                    payload = build_pairing_payload(result, expires_at_unix_ms=int(time.time() * 1000) + int(result.expires_in_seconds * 1000))
+                    self.qr.setPixmap(QPixmap.fromImage(qr_image(payload)))
+                    self.status.setText("等待手机扫码，扫码后请在手机确认连接；尚未投屏")
+                except Exception:
+                    self.qr.clear()
+                    self.qr.setText("二维码不可用，请使用高级手动配对")
+                    self.status.setText("二维码合同或组件不可用，请停止后检查版本；可在高级配置查看手动信息")
             elif kind == "close":
                 if self.decoder:
                     if not self.decoder.close():
@@ -190,13 +241,15 @@ class NetworkView(QWidget):
                 self.status.setText("已停止接收")
             self.update_controls()
         if self.deadline and time.monotonic() >= self.deadline:
-            self.pairing.clear()
+            self.clear_pairing()
             self.deadline = 0
+            self.qr.setText("二维码已过期请刷新")
+            self.status.setText("二维码已过期请刷新")
         if self.session and self.worker is None and not self.closing:
             try:
                 for event in self.session.drain_events():
                     if event.kind == "paired":
-                        self.pairing.clear()
+                        self.clear_pairing()
                         self.status.setText("已配对；请请求手机共享授权")
                     elif event.kind == "video_config":
                         self.clear_picture()
@@ -204,11 +257,14 @@ class NetworkView(QWidget):
                         self.status.setText("配置已更新，等待本代际关键帧")
                     elif event.kind in ("stopped", "error"):
                         self.clear_picture()
-                        self.pairing.clear()
+                        self.clear_pairing()
                         self.status.setText("会话已停止或断开；请停止接收后重新配对")
                     elif event.kind == "status":
                         data = event.metadata
-                        self.status.setText("手机状态：" + str(data.get("state", "unknown")) + " / " + str(data.get("reason", "none")))
+                        if data.get("state") == "listening" and not self.qr.pixmap().isNull():
+                            self.status.setText("等待手机扫码，扫码后请在手机确认连接；尚未投屏")
+                        else:
+                            self.status.setText("手机状态：" + str(data.get("state", "unknown")) + " / " + str(data.get("reason", "none")))
                         if data.get("projection_granted") is False or data.get("state") in ("stopping", "stopped"):
                             self.clear_picture()
                 for _ in range(3):
@@ -248,4 +304,4 @@ class NetworkView(QWidget):
         self.closing = True
         self.update_controls()
         self.clear_picture()
-        self.pairing.clear()
+        self.clear_pairing()
