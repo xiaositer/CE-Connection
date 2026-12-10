@@ -98,6 +98,7 @@ class NetworkSession:
         self._granted = False
         self._out_sequence = 0
         self._idr_deadline = None
+        self._keyframe_pending = None
         self._last_request = -10.0
         self._reset_diagnostics()
 
@@ -303,6 +304,7 @@ class NetworkSession:
         self._generation = 0
         self._config = None
         self._idr_deadline = None
+        self._keyframe_pending = None
         self._last_request = -10
         self._start_requested = self._granted = self._stop_requested = False
         while not self._commands.empty():
@@ -327,8 +329,8 @@ class NetworkSession:
                 if now - last_rx >= 6 or (self._idr_deadline and now >= self._idr_deadline):
                     self._failure_point = 'idr_deadline' if self._idr_deadline and now >= self._idr_deadline else 'inbound_idle'
                     raise NetworkError('timeout')
-                if self._idr_deadline and now - self._last_request >= 1:
-                    self._request_keyframe('backpressure')
+                if (self._keyframe_pending or self._idr_deadline) and now - self._last_request >= 1:
+                    self._request_keyframe(self._keyframe_pending or 'backpressure')
                 if stop_deadline and now >= stop_deadline:
                     return
                 if self._stop_requested and stop_deadline is None:
@@ -461,11 +463,16 @@ class NetworkSession:
 
     def _request_keyframe(self, reason):
         now = time.monotonic()
-        if self._idr_deadline is None:
-            self._idr_deadline = now + 2
         if now - self._last_request >= 1:
             self._send(9, dict(session_id=self._peer.session_id, reason=reason), self._generation)
-            self._last_request = now
+            self._last_request = time.monotonic()
+            # The response window starts only after a request is actually sent.
+            # Retries must never extend an already active recovery deadline.
+            if self._idr_deadline is None:
+                self._idr_deadline = self._last_request + 2
+            self._keyframe_pending = None
+        else:
+            self._keyframe_pending = reason
 
     def _video_config(self, obj, generation):
         if not self._start_requested or not self._granted or generation not in (self._generation, self._generation + 1) or generation == 0:
@@ -525,6 +532,7 @@ class NetworkSession:
             if accepted:
                 self._waiting_idr = False
                 self._idr_deadline = None
+                self._keyframe_pending = None
                 self._videos.append(EncodedVideo(generation, pts, idr, payload[9:], self._config))
                 self._accepted_count += 1
         if need_request and not accepted:

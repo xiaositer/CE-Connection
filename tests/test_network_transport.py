@@ -207,6 +207,108 @@ class TransportTests(unittest.TestCase):
             self.assertIs(type(message['ping_id']),int)
             self.assertEqual(message['ping_id'],ping)
 
+    def backpressure_request(self):
+        sid = self.begin_static_stream()
+        for pts in range(16474064800,16474064804):
+            self.send(8,struct.pack('!QB',pts,0)+b'\0\0\0\1\x41\x01',1)
+        # No consumer: the fourth dependent AU overflows the three-AU queue.
+        while True:
+            kind,message = self.receive()
+            if kind == 10:
+                self.send(11,dict(session_id=sid,ping_id=message['ping_id']))
+            elif kind == 9:
+                self.assertEqual(message['reason'],'backpressure')
+                self.assertIsNone(self.server.take_video())
+                return sid,time.monotonic()
+            else:
+                self.fail(f'unexpected control type {kind}')
+
+    def recovery_traffic(self,sid,duration):
+        started = time.monotonic()
+        until = started+duration
+        self.client.settimeout(.1)
+        requests = []
+        pts = 16474064900
+        while time.monotonic() < until:
+            # Stop producing before the expected close so unread test data cannot
+            # cause TLS teardown to race receipt of the server's ERROR packet.
+            if time.monotonic()-started < 1.5:
+                self.send(8,struct.pack('!QB',pts,0)+b'\0\0\0\1\x41\x01',1)
+                pts += 1
+                self.send(10,dict(session_id=sid,ping_id=1))
+            try:
+                kind,message = self.receive()
+            except socket.timeout:
+                continue
+            if kind == 10:
+                self.send(11,dict(session_id=sid,ping_id=message['ping_id']))
+            elif kind == 9:
+                requests.append(time.monotonic())
+            elif kind == 14:
+                return message,requests
+            time.sleep(.01)
+        return None,requests
+
+    def test_suppressed_backpressure_request_gets_full_response_window(self):
+        sid,sent_at = self.backpressure_request()
+        error,_ = self.recovery_traffic(sid,1.5)
+        self.assertIsNone(error,'IDR deadline expired before two seconds after actual request')
+        self.send(8,struct.pack('!QB',16475000000,1)+b'\0\0\0\1\x65\x01',1)
+        deadline = time.monotonic()+1
+        frame = None
+        while frame is None and time.monotonic()<deadline:
+            frame = self.server.take_video()
+            time.sleep(.01)
+        self.assertIsNotNone(frame)
+        self.assertTrue(frame.is_idr)
+        self.assertLess(time.monotonic()-sent_at,2.0)
+        self.assertIsNone(self.server._idr_deadline)
+        self.assertIsNone(self.server._keyframe_pending)
+
+    def test_recovery_retries_and_legal_traffic_do_not_extend_deadline(self):
+        sid,sent_at = self.backpressure_request()
+        error,retries = self.recovery_traffic(sid,3)
+        elapsed = time.monotonic()-sent_at
+        self.assertEqual(error,{'code':'timeout','fatal':True})
+        self.assertGreaterEqual(elapsed,1.85)
+        self.assertLess(elapsed,2.7)
+        self.assertTrue(retries)
+        self.assertGreaterEqual(retries[0]-sent_at,.9)
+        for first,second in zip(retries,retries[1:]):
+            self.assertGreaterEqual(second-first,.9)
+        self.wait_state('listening')
+        error_event = next(e for e in self.server.drain_events() if e.kind=='error')
+        self.assertEqual(error_event.metadata['failure_point'],'idr_deadline')
+        self.assertEqual(error_event.metadata['configs'],1)
+        self.assertGreater(error_event.metadata['frames_received'],4)
+        self.assertGreater(error_event.metadata['rx_ping'],0)
+        self.assertEqual(error_event.metadata['frames_accepted'],4)
+
+    def test_idr_before_deferred_request_cancels_pending_recovery(self):
+        sid = self.begin_static_stream()
+        for pts in range(16474064800,16474064804):
+            self.send(8,struct.pack('!QB',pts,0)+b'\0\0\0\1\x41\x01',1)
+        # PING/PONG is a barrier after the fourth AU has been handled.
+        self.send(10,dict(session_id=sid,ping_id=42))
+        self.assertEqual(self.receive()[0],11)
+        self.assertEqual(self.server._keyframe_pending,'backpressure')
+        self.assertIsNone(self.server._idr_deadline)
+        self.send(8,struct.pack('!QB',16475000000,1)+b'\0\0\0\1\x65\x01',1)
+        self.send(10,dict(session_id=sid,ping_id=43))
+        self.assertEqual(self.receive()[0],11)
+        self.assertTrue(self.server.take_video().is_idr)
+        self.assertIsNone(self.server._keyframe_pending)
+        self.assertIsNone(self.server._idr_deadline)
+        # Cross the prior request's one-second throttle boundary without media.
+        time.sleep(1.05)
+        self.send(10,dict(session_id=sid,ping_id=44))
+        kind,message = self.receive()
+        if kind == 10:
+            self.send(11,dict(session_id=sid,ping_id=message['ping_id']))
+            kind,message = self.receive()
+        self.assertEqual((kind,message['ping_id']),(11,44))
+        self.assertIsNone(self.server._keyframe_pending)
+
     def test_one_frame_without_peer_heartbeats_is_inbound_idle_not_idr(self):
         self.begin_static_stream()
         events=[]

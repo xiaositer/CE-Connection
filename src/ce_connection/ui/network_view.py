@@ -6,7 +6,7 @@ import queue
 import threading
 import time
 
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QTimer, Qt, Signal, QObject
 from PySide6.QtGui import QPixmap
 from PySide6.QtNetwork import QNetworkInterface
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QFormLayout, QLineEdit,
@@ -51,6 +51,10 @@ def safe_event_diagnostics(metadata):
     return " ".join(parts)
 
 
+class FrameNotifier(QObject):
+    ready = Signal(object)
+
+
 class VideoDisplay(QLabel):
     dismissed = Signal()
 
@@ -64,6 +68,9 @@ class NetworkView(QWidget):
         self.backend = backend
         self.session = None
         self.decoder = None
+        self.notifier = FrameNotifier(self)
+        self.notifier.ready.connect(self.on_frame_ready, Qt.ConnectionType.QueuedConnection)
+        self.decode_token = None
         self.worker = None
         self.results = queue.Queue()
         self.closing = False
@@ -223,7 +230,10 @@ class NetworkView(QWidget):
             options = self.backend.ListenOptions(bind_address=address, port=self.port.value(),
                 certificate=Path(self.certificate.text()), private_key=Path(self.private_key.text()))
             self.session = self.backend.NetworkSession(options)
-            self.decoder = Decoder()
+            self.decode_token = object()
+            token = self.decode_token
+            self.decoder = Decoder(source=self.session.take_video,
+                                   notify=lambda: self.notifier.ready.emit(token))
             self.job("listen", self.session.start_listening)
         except Exception:
             self.status.setText("无法开始：请选择具体本机地址及证书/私钥；确认网络核心 API 已安装。")
@@ -257,6 +267,9 @@ class NetworkView(QWidget):
 
     def stop_receiving(self):
         self.stop_pending = True
+        self.decode_token = None
+        if self.decoder:
+            self.decoder.suspend()
         self.clear_picture()
         self.clear_pairing()
         self.deadline = 0
@@ -318,9 +331,17 @@ class NetworkView(QWidget):
                         self.clear_pairing()
                         self.status.setText("已配对；请请求手机共享授权")
                     elif event.kind == "video_config":
-                        self.clear_picture("video_config")
+                        # Decoder has already consumed config-attached AUs off-thread.
+                        # Do not reset its codec/image on a delayed GUI config event.
+                        self.diagnostic("video_config")
+                        config = event.metadata.get("config")
+                        if config is not None and (self.generation is None or config.generation > self.generation):
+                            self.generation = config.generation
+                            self.display.clear()
+                            self.display.setText("等待本代际画面")
                         self.accepting_video = True
                         self.status.setText("配置已更新，等待本代际关键帧")
+                        self.present_frame()
                     elif event.kind in ("stopped", "error"):
                         details = safe_event_diagnostics(event.metadata)
                         if details:
@@ -345,44 +366,24 @@ class NetworkView(QWidget):
                             self.status.setText("等待手机扫码，扫码后请在手机确认连接；尚未投屏")
                         else:
                             self.status.setText("手机状态：" + state + " / " + reason)
-                        if data.get("projection_granted") is False:
+                        if (data.get("projection_granted") is False
+                                and state in ("paired", "awaiting_projection") and reason == "none"
+                                and self.session.state == "streaming"):
+                            # Initial permission-wait status may be delivered after
+                            # an already validated config/AU. It is not a revocation.
+                            self.diagnostic("projection_not_granted")
+                        elif data.get("projection_granted") is False:
                             if reason in ("permission_denied", "projection_revoked", "locked"):
                                 self.diagnostic(reason, failure=True)
                             self.clear_picture("projection_not_granted")
                         elif data.get("state") in ("stopping", "stopped"):
                             self.diagnostic(data["state"])
                             self.clear_picture()
-                for _ in range(3):
-                    video = self.session.take_video()
-                    if video is None:
-                        break
-                    if not self.accepting_video:
-                        continue
-                    if self.generation is not None and video.generation < self.generation:
-                        continue
-                    if self.generation != video.generation:
-                        self.clear_picture("generation_change")
-                        self.accepting_video = True
-                        self.generation = video.generation
-                    self.received_frames += 1
-                    if self.received_frames == 1 or self.received_frames % 30 == 0:
-                        values = (video.generation, video.presentation_time_us, len(video.data))
-                        if all(type(value) is int and 0 <= value <= 2**64-1 for value in values):
-                            with self.decoder.lock:
-                                queued, buffered = len(self.decoder.queue), self.decoder.byte_count
-                            self.logs.appendPlainText(f"frame count={self.received_frames} g={values[0]} pts_us={values[1]} au_bytes={values[2]} queue={queued} buffered_bytes={buffered}")
-                    self.decoder.push(video)
-                picture, error = self.decoder.take()
-                if error:
-                    self.diagnostic(error, failure=True)
-                    self.stop_receiving()
-                elif picture and picture[0] == self.generation:
-                    self.decoded_frames += 1
-                    if self.decoded_frames == 1 or self.decoded_frames % 30 == 0:
-                        self.logs.appendPlainText(f"decoded count={self.decoded_frames} size={picture[1].width()}x{picture[1].height()}")
-                    self.display.setPixmap(QPixmap.fromImage(picture[1]).scaled(self.display.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-                    self.display.show()
-                    self.status.setText(f"已解码画面 {picture[1].width()}×{picture[1].height()} · 仅投屏")
+                if self.decoder:
+                    consumed, decoded, generation, pts = self.decoder.stats()
+                    if consumed != self.received_frames and (self.received_frames == 0 or consumed // 30 != self.received_frames // 30):
+                        self.logs.appendPlainText(f"decoder_input count={consumed} g={generation} pts_us={pts} decoded={decoded}")
+                    self.received_frames = consumed
             except Exception:
                 self.diagnostic("ui_adapter", failure=True)
                 self.stop_receiving()
@@ -397,8 +398,39 @@ class NetworkView(QWidget):
                 self.display.close()
                 self.timer.stop()
 
+    def on_frame_ready(self, token):
+        if token is self.decode_token:
+            self.present_frame()
+
+    def present_frame(self):
+        if self.decoder is None:
+            return
+        # A queued frame signal can precede the GUI's config event. Keep that
+        # one latest image until the config/permission gate is processed.
+        if not self.accepting_video:
+            with self.decoder.lock:
+                if self.decoder.error is None:
+                    return
+        picture, error = self.decoder.take()
+        if error:
+            self.diagnostic(error, failure=True)
+            self.stop_receiving()
+        elif (picture and self.accepting_video and not self.stop_pending and not self.closing
+              and self.session is not None and self.session.state == "streaming"
+              and (self.generation is None or picture[0] >= self.generation)):
+            self.generation = picture[0]
+            self.decoded_frames += 1
+            if self.decoded_frames == 1 or self.decoded_frames % 30 == 0:
+                self.logs.appendPlainText(f"presented count={self.decoded_frames} size={picture[1].width()}x{picture[1].height()}")
+            self.display.setPixmap(QPixmap.fromImage(picture[1]).scaled(self.display.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            self.display.show()
+            self.status.setText(f"已解码画面 {picture[1].width()}×{picture[1].height()} · 仅投屏")
+
     def shutdown(self):
         self.closing = True
+        self.decode_token = None
+        if self.decoder:
+            self.decoder.suspend()
         self.update_controls()
         self.clear_picture()
         self.clear_pairing()

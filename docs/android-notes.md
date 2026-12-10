@@ -1,5 +1,27 @@
 # Android开发交付记录
 
+## 2026-12-10 IDR恢复链定位（code4不动，code5待协调）
+
+经理转交PC真实分支：idr_deadline、phase=video_frame、last_type11、configs1、frames_received371、accepted53、pending0、buffered0、PING/PONG各6、last_complete_age328ms；手机首错N_REMOTE_TIMEOUT。结合已加载冻结PC调用点约束（CONFIG/背压/已有期限重试），最初IDR已被接受、单CONFIG后再进入IDR等待，**本次发生过PC视频队列满后背压恢复等待**可据代码与事件确定。不能从这些数值断言3AU还是8MiB先满，也不能断言手机是否收到/执行请求或编码器是否产IDR；371-53不是318个已显示帧。
+
+已完整读取核心docs/v2-idr-recovery-fix.md：其确认PC存在“先设2秒期限、后经1秒限频才真正发请求”的局部窗口缺陷，拟只从实际首个成功发送请求开始既有期限，重试不续命、有效IDR才清除。不改wire/公开API/参数，Android无需字段适配；该修复是否足以解释本次较晚实机失败仍须其真实TLS前后对照，不能代替手机根因证据。
+
+### Android确切路径与最小本地证据
+
+1. M1Client.receive(type9)校验同会话、generation1、streaming和固定reason后，通过dispatch投递onKeyframe。生产dispatch是main Handler；CaptureService也把MediaCodec回调放main Looper。因此网络收包成功不等于调用已执行，主线程是否饿死目前无时耗证据。
+2. Service.requestKeyframe使用PARAMETER_KEY_REQUEST_SYNC_FRAME=0，参数值符合[官方API](https://developer.android.com/reference/android/media/MediaCodec#PARAMETER_KEY_REQUEST_SYNC_FRAME)。API语义为请求“soon”，不是2秒内产IDR承诺；返回不等于产出。当前`runCatching { codec?.setParameters(...) }`结果未检查，异常、null codec跳过与成功提交无法区分；这是确定的可诊断性缺陷，不是已证实手机该次实际抛错。
+3. KEY_I_FRAME_INTERVAL=1只是配置。官方说明很多编码器按配置帧率换算帧数，实际输入率变动时墙钟间隔不等于该值，不能由此保证每秒一次IDR：[间隔语义](https://developer.android.com/reference/android/media/MediaFormat#KEY_I_FRAME_INTERVAL)。恢复门禁要求NAL type5，不能把普通I帧/BUFFER_FLAG_KEY_FRAME一律改标IDR。
+4. 临时宿主harness复用真实M1Client.receive、内存TLS流及Android13 JSON类。startup/backpressure/decode_error三种请求均只投递一次；故意不运行测试dispatcher时回调执行数保持0，运行后为1。这证明阶段区分，不证明真实main Looper饥饿。生产AnnexB的3/4字节起始码、P(type1)/IDR(type5)、带00 00 03 01的SEI及简单AVCC转换均通过，未发现这些样例漏认IDR。日志`.tools/idr-request-check.log`为IDR_REQUEST_PASS，无相机/端口/设备。收束时已撤回HeartbeatNumbersCheck中MemoryTls的单行可见性变更，恢复private；临时IdrRequestCheck.kt和当时internal宿主helper副本保留在忽略目录`android/.tools/idr-request-evidence-20261210/`，不作为持久测试入口提交。该临时harness依赖当时宿主helper可见性，不可直接拿恢复private后的脚本编译；未改生产解析，不借此声称实机回归。
+5. 仍有精确观测缺口：Service跳过CODEC_CONFIG标志buffer且不记录其NAL组成；无法由code4判断设备是否把VCL/IDR与config合并、实际keyframe标志和NAL5是否一致、请求后是否只有P帧。没有真实计数前不改flag过滤或AnnexB识别，也不声称主机NAL样例覆盖全部厂商输出。
+
+### code5最小计划（仅提案，需经理协调后再实现/构建）
+
+建议0.3.2-M1/code5只补IDR链观测与不再静默吞掉请求结果，其他行为保持：网络type9接收/投递/执行次数及main派发等待毫秒；Service请求attempt/submitted/failed/skipped-ending/skipped-null固定码；实际输出NAL5、codec keyframe/config/partial标志计数；已排队和完成发送IDR计数。只记枚举、计数和同机单调时钟差，不记NAL字节、图像、正文、pin/token。重复请求不能重置“最早未满足请求”时刻而伪装延迟缩短；API submitted不能显示成“IDR已生成”。暂不换线程/编码器、不调GOP/码率、不开大队列、不续命门禁，也不绕过NAL校验。
+
+前置回归应在生产请求派发路径验证“排队未执行/正常执行/API异常/null或ending”可区分，NAL5只按内容分类；随后正式assemble/lint、同签名/哈希冻结，交独立QA一次对照。实机判据是PC实际REQUEST发送→手机收到→main执行→setParameters结果→真实IDR输出/发送→PC同代IDR接受的阶段链；断在哪一段才修哪一段。若PC修正窗口后即恢复，仍不能伪造“Android原来吞异常”的因果。不得以新诊断源当已装code4的日志。
+
+收束后本轮只保留本文研究/提案及忽略目录的真实临时实验材料，持久测试入口恢复冻结状态。生产代码、code4 APK/版本未改；未构建APK、未操作手机/ADB、未安装、未提交。冻结包SHA256仍ef6687b3e9332a4ad8b0fb9a181343009cf0d57b76775e5a992194a44389f41c。
+
 ## 2026-12-10 scrcpy固定版本采集编码对照（仅研究，不改code4）
 
 ### 收束：交QA审阅的最小可证伪实验（未执行）

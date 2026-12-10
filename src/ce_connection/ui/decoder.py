@@ -5,7 +5,13 @@ import threading
 
 
 class Decoder:
-    def __init__(self):
+    def __init__(self, source=None, notify=None):
+        self.paused = False
+        self.source = source
+        self.notify = notify
+        self.notification_pending = False
+        self.consumed = self.decoded = 0
+        self.last_pts = self.last_generation = 0
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.queue = deque()
@@ -25,7 +31,14 @@ class Decoder:
             self.image = None
             self.error = None
 
+    def suspend(self):
+        with self.lock:
+            self.paused = True
+        self.reset()
+
     def push(self, video):
+        if self.source is not None:
+            raise RuntimeError("push is not allowed with a continuous source")
         with self.lock:
             if self.closed:
                 return
@@ -44,7 +57,20 @@ class Decoder:
         with self.lock:
             image, error = self.image, self.error
             self.image, self.error = None, None
+            self.notification_pending = False
             return image, error
+
+    def stats(self):
+        with self.lock:
+            return self.consumed, self.decoded, self.last_generation, self.last_pts
+
+    def _notify(self):
+        with self.lock:
+            emit = not self.closed and not self.notification_pending and self.notify is not None
+            if emit:
+                self.notification_pending = True
+        if emit:
+            self.notify()
 
     def close(self, timeout=.5):
         self.reset()
@@ -62,8 +88,6 @@ class Decoder:
             import av
             from PySide6.QtGui import QImage
             while True:
-                self.wake.wait(.1)
-                self.wake.clear()
                 with self.lock:
                     if self.closed:
                         return
@@ -72,9 +96,24 @@ class Decoder:
                         self.byte_count -= len(item[1].data)
                     if self.queue:
                         self.wake.set()
+                if item is None and self.source is not None:
+                    with self.lock:
+                        epoch = self.epoch
+                        paused = self.paused
+                    video = None if paused else self.source()
+                    if video is not None:
+                        item = epoch, video
                 if item is None:
+                    self.wake.wait(.005 if self.source is not None else .1)
+                    self.wake.clear()
                     continue
                 epoch, video = item
+                with self.lock:
+                    if self.closed:
+                        return
+                    self.consumed += 1
+                    self.last_generation = video.generation
+                    self.last_pts = video.presentation_time_us
                 failure_code = "decode_error"
                 key = (epoch, video.generation)
                 if key != current:
@@ -103,7 +142,10 @@ class Decoder:
                     with self.lock:
                         if epoch == self.epoch and not self.closed:
                             self.image = (video.generation, image)
+                            self.decoded += 1
+                    self._notify()
         except Exception:
             with self.lock:
                 self.image = None
                 self.error = failure_code
+            self._notify()

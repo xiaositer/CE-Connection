@@ -216,3 +216,32 @@ QA报告最新事实：code4在14:28:07.469先N_REMOTE_TIMEOUT，随后S_STOP_NE
 所有对照使用单机monotonic记录AU入队、decode完成、转换完成、GUI取帧/呈现调用的相对年龄，报告持续输入/消费计数、丢弃层级、阶段耗时p50/p95/p99、队列高水位与是否随时间增长。远端PTS只看媒体顺序/间距，不直接减PC墙钟；呈现调用时间也不是屏幕实际出光时间。A/B/C“成功”仅表示在该测试源与输入节奏下持续消费、无无界年龄增长/无违规丢P帧，不代表实机端到端或视觉验收。失败必须标出第一个落后阶段，而不是只有总CPU或平均fps。30/60fps等负载按同源节奏分别固定，先不改变码率/期限；码流难度、分辨率、硬解和线程数须记录，避免混杂因素。
 
 只有阶段证据支持时才推荐下一实现：优先保留Python管理器，先缩小已定位的热路径（事件搬运或YUV显示），native/scrcpy派生显示sink是后备对照，不预先判定必需。原版scrcpy.exe不能直接承接CEV2 TLS/认证流；引入adapter或native IPC需另立实现/QA任务，不在本轮执行。此增量只将既有提案收束为可判定门槛，产品与候选保持冻结，待独立QA审阅后由经理归档提交。
+
+## 2026-12-10 IDR恢复修复：UI候选线程契约（实现前记录）
+
+新PC现场failure_point=idr_deadline、phase=video_frame、last_message_type=11、configs1、received371/accepted53、pending/buffered0、四项心跳各6、last_complete_age328ms，已明确等IDR超时而非半包/入站空闲。尚不能仅凭此确定哪层首次溢出；GUI50ms搬运与3AU网络队列耦合是本任务验证目标。核心恢复提案由核心持有，本开发不修改network/Android。
+
+精确所有权：network worker仍独占TLS/权限/帧合法性与其3AU队列；UI Decoder后台线程作为唯一take_video消费者，直接逐个完整AU解码，取消GUI对压缩AU的搬运以及第二个生产解码FIFO。Decoder只在自己的线程使用CodecContext；独立离线push接口保留供测试，不与生产source混用。解码后仅一个最新QImage槽，若已有待处理显示通知，只替换图像不重复排队；GUI线程仅接收合并的ready通知、建QPixmap并绘制，主timer继续处理有界网络状态/诊断。只丢可替换的已解码显示帧，不跳过压缩P帧；解码吞吐不足时仍由原网络门禁/队列恢复报告，不能宣称消灭所有背压。
+
+退出契约：先标stop_pending/closing并立即清图/配对；后台source不再取新AU，通知/epoch防旧结果复活。以现有有界session.close关闭网络后，再有界join Decoder（0.5s）；未结束保留错误和可重试引用，不强杀线程/不绕过真实资源状态。直接source是既有非阻塞take_video方法，不引入wire/API或native依赖。配置由每个EncodedVideo附带的不可变config和代际驱动解码器，UI消费迟到video_config事件不得reset已经连续解码的同代流；授权/停止仍立即禁显示和reset。新版候选后必须独立QA，当前不启动产品/手机，不放宽期限/队列。
+
+### UI连续消费候选交付与冻结（2026-12-10）
+
+已按经理认可契约实现，无network/Android/依赖/API/wire变更。Decoder(source=session.take_video)在同一后台线程连续取一个完整AU并解码，没有source→Decoder的第二压缩FIFO；source为空时Event可中断等待5ms，不忙等，关闭唤醒立即检查closed。离线push模式保留原3AU/8MiB队列；source模式push明确抛RuntimeError，测试禁止混用。生产唯一消费者不在Qt timer内，慢decode时原network仍可背压/等IDR，不转移成新的Decoder.queue_limit，也不无限缓存。
+
+显示：单槽最新已解码QImage，notification_pending合并ready；GUI queued signal消费图像后允许下个通知。50ms timer仅状态与诊断，不再搬运压缩包或周期取图；当GUI刚处理CONFIG解锁门禁时额外取一次已等待图像，避免静态源首帧丢失。视频配置/代际随每个AU进入后台；迟到同代video_config不reset连续解码器。ready携带本地不透明会话token，停止/新会话即失效，旧queued通知不能take或ack新decoder。
+
+初始paired/awaiting_projection、reason=none、projection_granted=false的迟到事件，仅在核心当前state仍streaming时可视为历史等待状态，不清已验证图像。核心已不streaming或显式撤销/锁屏/拒绝仍执行禁显示/reset。present_frame还要求当前核心streaming、accepting_video、无stop_pending/closing；权限判断不是GUI按钮自授。停止/关闭立即使ready token失效并suspend source、清图/递增epoch；网络close后有界join0.5秒，不成功仍保留引用和错误可重试。此候选未修复独立主窗退出协调缺陷，不把它夹带为断流修复。
+
+### 新增前后对照与安全回归（开发执行，非QA）
+
+`tests/test_ui_flow.py`使用真实libx264合成12个逐帧变化的128×72 YUV420P AU（无B帧、gop120、首IDR其后真实依赖P帧），生产NetworkSession._video_frame与take_video及同一个Decoder实现。测试直接准备受控会话字段并stub _send，只验证内部真实队列/消费，不启动TLS或产品入口，不冒称wire/认证/手机端到端。
+
+- 旧路径模拟首tick最多取3AU给push模式Decoder，随后GUI在剩余11个30/60fps间隔不再取包（约367/183ms输入时间）。真实网络3AU队列可重复填满，进入_waiting_idr、触发keyframe请求，尾部依赖P帧不再出队；Decoder已真正解出首帧。此测试断言**背压→等待IDR**，未运行完整网络serve循环等2秒，不冒称本测试实测抛idr_deadline；实际期限回归由核心任务负责。
+- 同样生产网络队列和同一12个压缩AU，新source模式以30/60fps平均节奏每次短突发3AU；整个测试不处理Qt事件/不取显示图像，12个均后台解码、无网络重入等待/无keyframe请求、Decoder生产queue恒空，至多一个合并通知、保留最新图像。证明在这个小尺寸受控输入上，纯GUI停顿不再使网络消费停摆；不外推572×1280或复杂手机编码吞吐。
+- 慢解码替身在首次出队与decode之间阻塞后台线程，其间继续给真实P帧，原network仍有界溢出/请求IDR，Decoder.queue仍空；放行后只保留已取首帧，直到新的真实IDR到达才恢复解码，未乱丢P帧继续。不给IDR时应由原网络期限失败；本UI不放宽该期限，也不承诺解码慢无风险。
+- source独占push拒绝、suspend后不再调用source、有界关闭；唯一首帧ready先于CONFIG时不take丢弃，随后迟到初始false不清帧（仅核心streaming）；若核心不再streaming则同样false会清帧；stop→新session后旧ready不能消费新图或清新notification标志。原代际/reset、授权撤销、QR/secret生命周期与诊断白名单继续通过。
+
+最终命令：`$env:PYTHONPATH='D:\CE-Connection\src'; $env:QT_QPA_PLATFORM='offscreen'; .\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test_ui*.py' -v`。**24项通过，0跳过，6.734秒**；本任务diff --check通过。此前顺序回归暴露了ready先于config吞掉唯一图像的开发失败，已按保留单槽+解锁时取图修正并重复回归；不将那个失败版本交QA。
+
+已读取核心docs/v2-idr-recovery-fix.md：无公开API增量；实际请求发送后计2秒及pending请求修复由核心独立实现，本UI未修改其代码。新的现场configs1/accepted53且首IDR已过，结合核心调用点可确认曾PC网络队满重入等待；消费为何落后、Android为何未按时返回IDR仍需候选QA与实机，不以本机小样本通过冒称最终修复。冻结仅本UI候选与测试，交独立QA，不自行载入/请求用户复现，不操作手机或旧ADB，不提交推送。

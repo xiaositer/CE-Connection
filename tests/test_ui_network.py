@@ -181,6 +181,51 @@ class NetworkUiTests(unittest.TestCase):
         self.assertEqual(errors,['idr_missing'])
         self.assertTrue(decoder.close())
 
+    def test_single_frame_ready_before_delayed_config_and_initial_status(self):
+        from test_ui_flow import stream
+        view=NetworkView(NS(ListenOptions=ListenOptions,NetworkSession=MockSession,ensure_identity=lambda p:(p/'server.pem',p/'private.key',p/'server-id')))
+        view.address.setText('127.0.0.1')
+        view.start_listening()
+        self.wait(lambda:view.worker is None)
+        config=VideoConfig(1,128,72,128,72,0,(0,0,128,72),b'')
+        data=stream(1)[0][1]
+        view.session.videos=[EncodedVideo(1,0,True,data,config)]
+        # Decoder completes the only frame without any GUI/config processing.
+        deadline=time.monotonic()+2
+        while view.decoder.stats()[1] != 1 and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(view.decoder.stats()[1],1)
+        view.on_frame_ready(view.decode_token)
+        self.assertTrue(view.display.pixmap().isNull())
+        self.assertIsNotNone(view.decoder.image)
+        # Intentionally put stale initial permission-wait after config.
+        view.session.state='streaming'
+        view.session.events=[NetworkEvent('video_config',None,{'config':config}),
+            NetworkEvent('status',None,{'state':'awaiting_projection','projection_granted':False,'reason':'none'})]
+        view.tick()
+        self.assertFalse(view.display.pixmap().isNull())
+        self.assertEqual(view.decoder.stats()[1],1)
+        self.assertEqual(view.session.videos,[])
+        # False permission is not ignored if the backend is no longer streaming.
+        view.session.state='paired'
+        view.session.events=[NetworkEvent('status',None,{'state':'awaiting_projection','projection_granted':False,'reason':'none'})]
+        view.tick()
+        self.assertTrue(view.display.pixmap().isNull())
+        self.assertFalse(view.accepting_video)
+        old_token=view.decode_token
+        view.stop_receiving()
+        self.wait(lambda:view.session is None)
+        view.start_listening()
+        self.wait(lambda:view.worker is None)
+        # Old queued ready must not consume/ack a new decoder notification.
+        with view.decoder.lock:
+            view.decoder.notification_pending=True
+        view.on_frame_ready(old_token)
+        self.assertTrue(view.decoder.notification_pending)
+        self.assertTrue(view.display.pixmap().isNull())
+        view.shutdown()
+        self.wait(lambda:view.close_ready)
+
     def test_repeated_bounded_decoder_stop(self):
         for _ in range(3):
             decoder = Decoder()
@@ -227,6 +272,7 @@ class NetworkUiTests(unittest.TestCase):
         view.address.setText('127.0.0.1')
         view.start_listening()
         self.wait(lambda:view.worker is None)
+        view.session.state='streaming'
         view.session.events=[NetworkEvent('video_config',None,{'config':config}),
                              NetworkEvent('status',None,{'state':'streaming'})]
         view.session.videos=[EncodedVideo(1,0,True,b''.join(bytes(p) for p in packets),config)]

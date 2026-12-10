@@ -1,5 +1,15 @@
 # v2.0-M1 Windows网络后端交付（最新：2026-12-10）
 
+## 最新：IDR恢复计时局部修复候选（开发41项通过，待独立QA）
+
+本轮PC实机`idr_deadline/configs=1/received=371/accepted=53`且心跳正常，结合冻结源码调用点可确定首次IDR成功后发生PC网络队满/背压恢复；不是read_deadline/inbound_idle，也不能据此确定IDR迟到原因。详见[v2-idr-recovery-fix.md](v2-idr-recovery-fix.md)。
+
+已复现并最小修复：限频抑制尚未发送的REQUEST_KEYFRAME原先提前消耗2秒窗口；现保存单个pending reason，在实际首请求sendall成功后启动原2秒期限，重试/P帧/心跳不续期，合法IDR取消pending/deadline，新连接重置。无公开API/wire/UI枚举变更，3AU/8MiB及安全门禁不变，没有增大超时。
+
+最终网络全套**41通过、0跳过、44.091秒、exit0**（transport21项，新增3项真实TLS恢复测试）。同一最终回归在内存加载已核哈希旧生产实现时失败，并单独核对诊断确为idr_deadline/configs1/accepted4，合法P帧/心跳未中断；新实现收到实际请求后1.5秒给IDR可恢复。负例证明无IDR时仍约2秒失败，重试不续期；早到IDR取消限频pending。首轮测试负例因关闭瞬间测试端继续写而遇SSLEOFError，已停止临近预期关闭时继续产测试数据修正夹具，最终全套通过，未为测试放宽产品行为。
+
+冻结：`session.py` SHA256 `F16A3C13A079E361196C0EEAD4A70CC493BAB9CF0144CFEAB812F7F819EA6D0B`；`test_network_transport.py` `3D8FCDAA054290EB657AACAAD36BEA5FEBA766F70FB328E0AC1D7A03115ECD99`。仅开发自测，不代表QA/实机断流修复通过；本次未触设备、UI/Android、v1、依赖或系统设置，不提交。经理需协调QA重新加载候选，旧窗口不热更新。以下18/26/35项及旧hash为历史，不是本轮待交数量。
+
 最新timeout协作见v2-timeout-investigation.md：真实TLS单帧后正常心跳超过6秒保持streaming；不回应则准确inbound_idle（非初始IDR）；PING0/1原值回显。transport18项通过，阈值和wire不变。新增诊断含固定心跳收发计数、半包字节数、距完整消息毫秒，均无secret/帧正文。最新session/test冻结hash以该调查文档顶部为准，下方35项/旧hash仅为前批历史。实际手机根因仍未确认，不能拿模拟重现代替实机归因。
 
 ## 2026-12-10 首帧后断连诊断候选（待QA，不是根因修复）
