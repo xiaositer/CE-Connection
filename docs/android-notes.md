@@ -1,5 +1,29 @@
 # Android开发交付记录
 
+## 2026-12-10最小Android诊断候选0.3.1（非断连修复结论）
+
+经理批准离线无法定实机根因时交专诊断包，不再扩张主机模拟。现冻结`0.3.1-M1/code4`：APK `D:\CE-Connection\android\app\build\outputs\apk\debug\app-debug.apk`，3,169,987字节，SHA256 **ef6687b3e9332a4ad8b0fb9a181343009cf0d57b76775e5a992194a44389f41c**。正式assembleDebug/lintDebug成功，日志`.tools/diagnostic-031-build.log`：BUILD SUCCESSFUL in3m30s、44任务（19执行/25最新）；lint0错误6警告。apksigner Verifies/v2通过，原调试证书SHA256 `0d5b4a97d4a8613bd99e81f00de1b6bdfa517146b460de3b858b036f19deeb0d`。源文件/测试清单在`android/diagnostic-0.3.1-source-sha256.txt`。旧已安装0.3/code3与新0.3.1诊断包明确区分，开发未安装新包，交总管/QA决定一次升级采证。
+
+**结论与对照：** 首帧后断连根因尚未证明，不宣称修复。生产writer离开队列synchronized后才取stream/write/flush；未发现业务队列锁持有网络I/O，不能仅凭读写同SSLSocket宣称死锁。已阅读docs/v2-timeout-investigation.md：首个IDR接受后PC会清初始IDR截止，除非重复CONFIG/背压重置，不把后续timeout归因初始2秒等待。Android native TLS/MediaCodec不等于宿主JVM，不能用主机通过排除设备特有问题。
+
+**PING数值假设已证伪：** 用Android13官方libcore JSON源（https://android.googlesource.com/platform/libcore/+/refs/heads/android13-release/json/src/main/java/org/json/ ）原逻辑编译，仅补宿主注解声明，运行真实M1Wire及私有receive路径（内存TLS流，无网络）。直接JSONObject文本构造的小0为Int，但生产自定义M1Wire先raw.toLong再put，存取仍为Long。PING/PONG各覆盖0、1、2^31-1、2^31、2^32-1共10例，PING正常排出PONG、不关闭；5种非法数字值拒绝。日志`.tools/heartbeat-numbers-final.log`为HEARTBEAT_NUMBER_PASS，复现`& .\android\tools\check-heartbeat-numbers.ps1`。没有按猜测接收float/bool或改wire类型。宿主内存receive不是Android手机TLS运行证明。
+
+**仅诊断变更：** CECapture固定tag，固定N_*失败码、readPhase、writer阶段get_stream/write_header/write_body/flush/idle、write_ms、控制/视频队列数、PING/PONG收发计数、CONFIG/FRAME发送计数及gen=1。Service固定S_*起停/格式/编码器/AU拒绝码及stage、首配置/首AU计数。peer ERROR只映射白名单N_REMOTE_*；不记录异常正文/堆栈、payload、图像、用户正文、token/pin或地址。版本仅为QA区分。未改TLS pin、配对、队列策略、锁策略、超时、分辨率/FPS/码率或MediaProjection校验；未缓存stream/改TLS provider去掩盖未证明的锁假设。原通用提示现带固定N_*code供定位。
+
+既有JVM基线以全新专属身份跑过badpin/normal PASS（.tools/timeout-baseline.log），此为结构性AU/短时心跳，不认作实机原因复现或长时稳定性。未新增长时/压力模拟；测试入口临时保持时长/端口扩展已撤回。画质模糊/大延迟另列后续，不混入诊断改码率。
+
+**QA明确目标：** 核对code4/哈希/签名后由独占设备QA安排是否更新；仅一次受控复现，采第一条N_*或S_*及其前后固定计数，和PC timeout.failure_point/origin/phase/配置帧计数对齐。区分N_WRITE_TIMEOUT发生在get_stream/写头/写体/flush，N_READ_TIMEOUT、N_HEARTBEAT_TIMEOUT、N_PEER_EOF与N_REMOTE_TIMEOUT；同时看S_FORMAT_REJECTED/S_AU_REJECTED的stage、撤销/尺寸变化/起停顺序。新源/新日志功能不能冒称已装0.3原有证据。手机/ADB只归QA，本开发未触碰、未安装、未改系统网络、未提交推送；v1不动。
+
+## 2026-12-10首帧后断连排查（未定根因，未出新包）
+
+经理转述真实现象：0.3扫码后短暂有画面，随后手机出现原通用“连接结束或协议验证失败”，同时延迟高/模糊。只读复核CaptureActivity/Service/M1Client/AnnexB/PairingQr及当前PC状态机：手机该句唯一由M1Client.fail发出，可来自读/写异常、5秒读取超时、6秒心跳、2秒写阻塞、服务端ERROR，不能仅凭该句认定授权失败。已见首帧说明该次TLS/配对/用户授权/首次SPS Baseline校验/CONFIG与IDR至少曾成功，不优先猜测首次授权或静态SPS拒绝。onStop仅清扫码暂存/输入框及确认框，不stop连接、不清授权Intent，不支持“切到系统授权页就自动断线”的归因。
+
+优先待证分支：服务端ERROR(timeout/codec/bad_frame等)、网络写阻塞/读超时；高延迟仅支持优先核对背压/关键帧截止，不证明其为根因。编码后续PTS倒退/部分AU/重复格式、Projection撤销/尺寸变化也保留为待证。未改码率/FPS/分辨率、未放宽SPS/部分帧/PTS/权限校验或M1 wire。QA指定docs/qa-v2-no-frame-2026-12-10.md在本轮检查时尚未落盘，本开发未读取未脱敏手机日志、未ADB或手机操作。
+
+仅增量加入脱敏诊断（尚未打入已安装0.3包）：CECapture标签，固定code、内部phase/stage、gen=1、配置/帧计数，不记异常正文/堆栈、token/pin、地址、图像或正文。N_READ_TIMEOUT/N_PEER_EOF/N_TLS/N_READ_OR_PROTOCOL/N_WRITE/N_WRITE_TIMEOUT/N_HEARTBEAT_TIMEOUT/N_AUTH_TIMEOUT/N_CONTROL_QUEUE_LIMIT区分失败层；服务端ERROR只接受固定白名单并映射N_REMOTE_*。Service区分S_START_FAILED、S_FORMAT_REJECTED、S_CODEC_ERROR、S_AU_REJECTED、撤销、尺寸变化及停止；stage定位dimensions/csd/baseline/au_partial_flag/au_length_pts/au_annexb等，首CONFIG/首帧只计数。App错误提示改成固定code以便定位，不回显输入。
+
+上述诊断做过真实SDK34定向Kotlin编译，日志android/.tools/no-frame-compile.log，仅弃用提示；未宣称根因修复或回归通过。根因未确认，因此不升级versionName/code、不重建APK、不刷新冻结0.3哈希清单：现有484d94ab...包仍是原冻结0.3，当前两份生产源的诊断增量待后续证据/经理决策，不得将新源当已在该APK中运行。待QA脱敏证据对齐确定最小修复后，再按指示做有意义回归及正式build/lint/signature/hash。画质/延迟优化另列后续，不混入断连修复；未提交推送。
+
 ## 2026-12-10扫码版最终开发候选0.3（当前交付）
 
 额度恢复后仅复核既有证据并补存报告，未改冻结源码/APK、未重建或扩大测试。此前报告写入因额度审核失败未执行；本节现已补存。本包可交独立QA审查，不能据开发通过直接安装或宣称实机验收通过。

@@ -9,8 +9,8 @@ android {
         applicationId = "com.ceconnection.capture"
         minSdk = 33
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3.0-M1"
+        versionCode = 4
+        versionName = "0.3.1-M1"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

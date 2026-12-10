@@ -9,6 +9,8 @@ import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
+import java.io.EOFException
+import java.net.SocketTimeoutException
 
 internal data class CaptureOptions(val maxSize: Int, val fps: Int, val bitRate: Int)
 
@@ -35,6 +37,21 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
     private var waitingIdr = true
     private var config: WireMessage? = null
     private var pingId = 0L
+    @Volatile private var readPhase = "connect"
+    private var sentFrames = 0L
+    private var sentConfigs = 0L
+    @Volatile private var writerPhase = "idle"
+    @Volatile private var pingRx = 0L
+    @Volatile private var pongRx = 0L
+    @Volatile private var pingTx = 0L
+    @Volatile private var pongTx = 0L
+    private fun diagnose(code: String) {
+        // All values are internal enums/counters; no exception text or peer payloads.
+        val queued = synchronized(lock) { controls.size to video.size }
+        val started = writeStarted
+        val writeMs = if (started == 0L) 0L else (System.nanoTime() - started) / 1_000_000
+        runCatching { android.util.Log.i("CECapture", "code=$code phase=$readPhase writer=$writerPhase write_ms=$writeMs control_q=${queued.first} video_q=${queued.second} ping_rx=$pingRx pong_rx=$pongRx ping_tx=$pingTx pong_tx=$pongTx tx_config=$sentConfigs tx_frame=$sentFrames gen=1") }
+    }
     @Volatile private var releaseSent = false
     val canAuthorize: Boolean get() = !closed && !stopping && state == "awaiting_projection"
     var onStop: ((String) -> Unit)? = null
@@ -47,8 +64,8 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
         timer.scheduleWithFixedDelay({
             if (!closed) {
                 val now = System.nanoTime()
-                if ((!authenticated && now - startedAt > 15_000_000_000L) ||
-                    (writeStarted != 0L && now - writeStarted > 2_000_000_000L)) fail()
+                if (!authenticated && now - startedAt > 15_000_000_000L) fail("N_AUTH_TIMEOUT")
+                else if (writeStarted != 0L && now - writeStarted > 2_000_000_000L) fail("N_WRITE_TIMEOUT")
             }
         }, 100, 100, TimeUnit.MILLISECONDS)
         Thread({
@@ -57,7 +74,7 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
                 if (closed) { tls.close(); return@Thread }
                 socket = tls
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("2.0"))
-                    .put("app_version", "0.3.0-M1").put("app_instance_id", instanceId)
+                    .put("app_version", "0.3.1-M1").put("app_instance_id", instanceId)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", JSONArray()).put("audio", false))
                 val hello = readMessage(2)
                 require(hello.getString("version") == "2.0" && hello.getString("auth_method") == "one_time_token")
@@ -82,12 +99,20 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
                 timer.scheduleWithFixedDelay({
                     if (!closed) {
                         val now = System.nanoTime()
-                        if (now - lastRead > 6_000_000_000L || (writeStarted != 0L && now - writeStarted > 2_000_000_000L)) fail()
+                        if (now - lastRead > 6_000_000_000L) fail("N_HEARTBEAT_TIMEOUT")
+                        else if (writeStarted != 0L && now - writeStarted > 2_000_000_000L) fail("N_WRITE_TIMEOUT")
                         else if (authenticated && !stopping) sendJson(10, session().put("ping_id", pingId++ and 0xffffffffL))
                     }
                 }, 1, 2, TimeUnit.SECONDS)
                 while (!closed) receive()
-            } catch (_: Exception) { fail() }
+            } catch (error: Exception) {
+                fail(when (error) {
+                    is SocketTimeoutException -> "N_READ_TIMEOUT"
+                    is EOFException -> "N_PEER_EOF"
+                    is javax.net.ssl.SSLException -> "N_TLS"
+                    else -> "N_READ_OR_PROTOCOL"
+                })
+            }
         }, "ce-m1-reader").start()
     }
 
@@ -101,7 +126,7 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
     private fun sendJson(type: Int, value: JSONObject) {
         synchronized(lock) {
             if (closed) return
-            if (controls.size >= 32) { fail(); return }
+            if (controls.size >= 32) { fail("N_CONTROL_QUEUE_LIMIT"); return }
             controls.add(WireMessage(type, 0, value.toString().toByteArray(Charsets.UTF_8)))
             lock.notifyAll()
         }
@@ -142,13 +167,23 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
                     }
                 }
                 writeStarted = System.nanoTime()
+                writerPhase = "get_stream"
                 val stream = socket!!.outputStream
                 check(outSequence < Long.MAX_VALUE)
+                writerPhase = "write_header"
                 stream.write(M1Wire.header(message.type, message.generation, outSequence++, message.payload.size))
-                stream.write(message.payload); stream.flush()
+                writerPhase = "write_body"
+                stream.write(message.payload)
+                writerPhase = "flush"
+                stream.flush()
+                if (message.type == 10) pingTx++
+                if (message.type == 11) pongTx++
+                if (message.type == 7) { sentConfigs++; diagnose("N_CONFIG_SENT") }
+                if (message.type == 8) { sentFrames++; if (sentFrames == 1L) diagnose("N_FIRST_FRAME_SENT") }
                 writeStarted = 0L
+                writerPhase = "idle"
             }
-        } catch (_: Exception) { fail() }
+        } catch (_: Exception) { fail("N_WRITE") }
     }
     private fun writeDirect(type: Int, json: JSONObject) {
         val bytes = json.toString().toByteArray(Charsets.UTF_8)
@@ -165,13 +200,16 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
             require(remaining > 0)
             socket!!.soTimeout = (remaining / 1_000_000).coerceAtLeast(1).toInt()
             val count = socket!!.inputStream.read(data, offset, size - offset)
+            if (count < 0) throw EOFException()
             check(count > 0); offset += count
         }
         return data
     }
     private var lastType = 0
     private fun readMessage(expected: Int? = null): JSONObject {
+        readPhase = "read_header"
         val header = ByteBuffer.wrap(exact(24))
+        readPhase = "validate_header"
         require(header.int == 0x43455632 && header.get().toInt() == 2)
         val type = header.get().toInt() and 255
         require(type in setOf(2, 4, 5, 6, 9, 10, 11, 12, 13, 14))
@@ -181,13 +219,17 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
         require(header.long == inSequence++ && inSequence > 0)
         val size = header.int
         require(size in 2..16384 && (expected == null || type == expected))
-        val json = M1Wire.parseJson(exact(size))
+        readPhase = "read_body"
+        val body = exact(size)
+        readPhase = "validate_json"
+        val json = M1Wire.parseJson(body)
         lastType = type; lastRead = System.nanoTime()
         if (authenticated && type != 14) require(json.getString("session_id") == sessionId)
         return json
     }
     private fun receive() {
         val json = readMessage()
+        readPhase = "dispatch_" + lastType
         when (lastType) {
             6 -> {
                 check(options == null && !stopping)
@@ -198,8 +240,8 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
                 notify("电脑已请求投屏，请点击屏幕授权")
             }
             9 -> { check(state == "streaming"); require(json.getString("reason") in setOf("startup", "backpressure", "decode_error")); post { onKeyframe?.invoke() } }
-            10 -> { val id = json.get("ping_id"); require(id is Long && id in 0..0xffffffffL); sendJson(11, session().put("ping_id", id)) }
-            11 -> { val id = json.get("ping_id"); require(id is Long && id in 0..0xffffffffL) }
+            10 -> { val id = json.get("ping_id"); require(id is Long && id in 0..0xffffffffL); pingRx++; sendJson(11, session().put("ping_id", id)) }
+            11 -> { val id = json.get("ping_id"); require(id is Long && id in 0..0xffffffffL); pongRx++ }
             12 -> { require(json.getString("reason") in setOf("user", "projection_revoked", "locked", "network", "error")); stopping = true; clearVideo(); post { onStop?.invoke("user") ?: released("user", true) } }
             13 -> {
                 check(stopping)
@@ -207,7 +249,11 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
                 require(json.getString("reason") in setOf("user", "projection_revoked", "locked", "network", "error"))
                 close()
             }
-            14 -> fail()
+            14 -> {
+                val code = json.optString("code")
+                val known = setOf("version", "auth", "expired", "busy", "bad_frame", "bad_state", "limit", "unsupported", "codec", "timeout", "internal")
+                fail(if (code in known) "N_REMOTE_" + code.uppercase(java.util.Locale.ROOT) else "N_REMOTE_UNKNOWN")
+            }
             // PC cannot authoritatively report phone permission/status.
             else -> error("Unexpected message")
         }
@@ -231,9 +277,10 @@ internal class M1Client(private val instanceId: String, private val event: (Stri
         sendJson(13, session().put("reason", reason).put("resources_released", true))
         runCatching { timer.schedule({ close() }, 2500, TimeUnit.MILLISECONDS) }
     }
-    private fun fail() {
+    private fun fail(code: String) {
         if (closed) return
-        close(); post { onStop?.invoke("network") }; notify("连接结束或协议验证失败，请重新配对")
+        diagnose(code)
+        close(); post { onStop?.invoke("network") }; notify("连接已结束（$code），请重新扫码配对")
     }
     fun close() {
         if (closed) return

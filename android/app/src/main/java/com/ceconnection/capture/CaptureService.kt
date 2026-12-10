@@ -28,11 +28,16 @@ class CaptureService : Service() {
     private var stopReason = "user"
     private var remoteStop = false
     private var lastPts = -1L
+    private var diagnosticStage = "service_start"
+    private var outputCount = 0L
+    private fun trace(code: String) {
+        runCatching { android.util.Log.i("CECapture", "code=$code stage=$diagnosticStage gen=1 output_count=$outputCount") }
+    }
     private val projectionCallback = object : MediaProjection.Callback() {
-        override fun onStop() { stopReason = "projection_revoked"; end() }
+        override fun onStop() { trace("S_PROJECTION_REVOKED"); stopReason = "projection_revoked"; end() }
         override fun onCapturedContentResize(width: Int, height: Int) {
             // A fresh grant is required for changed geometry; never silently stretch.
-            if (width != sourceWidth || height != sourceHeight) end()
+            if (width != sourceWidth || height != sourceHeight) { trace("S_CAPTURE_SIZE_CHANGED"); end() }
         }
     }
     private var sourceWidth = 0
@@ -65,15 +70,18 @@ class CaptureService : Service() {
             receiverRegistered = true
             check(!keyguard.isKeyguardLocked && getSystemService(PowerManager::class.java).isInteractive)
             val manager = getSystemService(MediaProjectionManager::class.java)
+            diagnosticStage = "projection_grant"
             projection = manager.getMediaProjection(Activity.RESULT_OK, data)
             projection!!.registerCallback(projectionCallback, handler)
             connection = ActiveConnection.client ?: error("No paired connection")
+            diagnosticStage = "connection_owner"
             check(connection!!.canAuthorize)
             connection!!.onStop = { reason -> stopReason = reason; remoteStop = true; end() }
             connection!!.onKeyframe = { requestKeyframe() }
             connection!!.status("starting", true, "none")
             startEncoder()
         } catch (error: Exception) {
+            trace("S_START_FAILED")
             android.widget.Toast.makeText(this, "采集失败：${error.javaClass.simpleName}", android.widget.Toast.LENGTH_LONG).show()
             stopReason = "error"; end()
         }
@@ -81,6 +89,7 @@ class CaptureService : Service() {
     }
 
     private fun startEncoder() {
+        diagnosticStage = "encoder_select"
         val options = connection!!.options!!
         val wm = getSystemService(WindowManager::class.java)
         val bounds = wm.maximumWindowMetrics.bounds
@@ -109,47 +118,60 @@ class CaptureService : Service() {
                 override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
                     if (ending) return
                     try {
+                        diagnosticStage = "format_dimensions"
                         require(format.getInteger(MediaFormat.KEY_WIDTH) == width && format.getInteger(MediaFormat.KEY_HEIGHT) == height)
                         fun csd(key: String): ByteArray {
                             val buffer = format.getByteBuffer(key) ?: return byteArrayOf()
                             return ByteArray(buffer.remaining()).also { buffer.duplicate().get(it) }
                         }
+                        diagnosticStage = "format_csd"
                         val config = AnnexB.convert(csd("csd-0")) + (csd("csd-1").takeIf { it.isNotEmpty() }?.let { AnnexB.convert(it) } ?: byteArrayOf())
                         require(config.size <= 6144 && AnnexB.types(config).containsAll(listOf(7, 8)))
+                        diagnosticStage = "format_baseline"
                         AnnexB.requireBaselineConfig(config)
+                        diagnosticStage = "format_config_queue"
                         connection!!.status("streaming", true, "none")
                         connection!!.configure(JSONObject().put("codec", "h264_annexb")
                             .put("width", width).put("height", height).put("display_width", sourceWidth).put("display_height", sourceHeight)
                             .put("rotation", initialRotation * 90)
                             .put("content_rect", JSONObject().put("x", 0).put("y", 0).put("width", width).put("height", height))
                             .put("csd_base64", Base64.encodeToString(config, Base64.NO_WRAP)).put("timebase", "microseconds"))
-                    } catch (_: Exception) { stopReason = "error"; end() }
+                        trace("S_CONFIG_QUEUED")
+                    } catch (_: Exception) { trace("S_FORMAT_REJECTED"); stopReason = "error"; end() }
                 }
-                override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) { stopReason = "error"; end() }
+                override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) { trace("S_CODEC_ERROR"); stopReason = "error"; end() }
                 override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
                     if (ending) return
                     try {
+                        diagnosticStage = "au_partial_flag"
                         require(info.flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME == 0)
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { end(); return }
                         if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                            diagnosticStage = "au_length_pts"
                             require(info.size <= 4194304 - 9 && info.presentationTimeUs >= lastPts)
                             val buffer = codec.getOutputBuffer(index) ?: error("No output")
                             buffer.position(info.offset); buffer.limit(info.offset + info.size)
                             val bytes = ByteArray(info.size); buffer.get(bytes)
+                            diagnosticStage = "au_annexb"
                             val au = AnnexB.convert(bytes)
                             val types = AnnexB.types(au)
                             require(types.any { it == 1 || it == 5 })
                             lastPts = info.presentationTimeUs
+                            diagnosticStage = "au_queue"
                             connection!!.frame(lastPts, types.contains(5), au)
+                            outputCount++
+                            if (outputCount == 1L) trace("S_FIRST_AU_QUEUED")
                         }
-                    } catch (_: Exception) { stopReason = "error"; end() }
+                    } catch (_: Exception) { trace("S_AU_REJECTED"); stopReason = "error"; end() }
                     finally { if (!ending) runCatching { codec.releaseOutputBuffer(index, false) } }
                 }
             }, handler)
+            diagnosticStage = "encoder_configure"
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             surface = encoder.createInputSurface()
             encoder.start()
         }
+        diagnosticStage = "virtual_display"
         display = projection!!.createVirtualDisplay("CE local capture", width, height,
             resources.displayMetrics.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, handler)
     }
@@ -164,6 +186,7 @@ class CaptureService : Service() {
     }
     private fun end() {
         if (ending) return
+        trace("S_STOP_" + stopReason.uppercase(java.util.Locale.ROOT))
         ending = true
         if (!remoteStop) connection?.stop(stopReason)
         if (receiverRegistered) { unregisterReceiver(screenReceiver); receiverRegistered = false }
