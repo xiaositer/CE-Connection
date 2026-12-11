@@ -1,0 +1,400 @@
+"""AOA v3 Qt manager. All transport and report serialization belong to core."""
+from pathlib import Path
+import queue
+import threading
+import time
+from PySide6.QtCore import QObject, QTimer, Signal, Qt
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
+    QHBoxLayout, QFormLayout, QComboBox, QPushButton, QLabel, QLineEdit,
+    QCheckBox, QGroupBox, QPlainTextEdit)
+from .decoder import Decoder
+from .performance import StreamSettings, RateWindow, NetworkRateWindow
+from .qr_image import qr_image
+from .video_display import VideoDisplay
+
+
+ERRORS = {
+    'usb_unavailable':'USB 后端不可用；请准备项目本地 libusb/依赖，不会自动安装驱动。',
+    'usb_permission':'无法访问所选 USB 接口；请核对兼容驱动和占用，本程序不会替换驱动。',
+    'usb_ambiguous':'设备拓扑不唯一，请断开无关设备后明确选择。',
+    'usb_topology':'设备物理端口信息不足，拒绝自动猜选。',
+    'usb_disconnected':'所选 USB 设备已断开，请重新刷新和配对。',
+    'usb_descriptor':'USB 接口或端点描述不符合合同，已拒绝连接。',
+    'usb_timeout':'USB 切换或传输超时。', 'usb_cancelled':'USB 操作已取消。', 'tls':'TLS 握手或证书校验失败。',
+    'auth':'配对未通过，请刷新当前二维码。', 'expired':'配对已过期，请刷新。',
+    'version':'手机与电脑协议版本不匹配。', 'timeout':'会话超时，已停止输入。',
+    'close_timeout':'后台尚未释放；请保留窗口，再次断开重试。',
+    'busy':'当前操作忙或队列已满。', 'bad_state':'当前会话状态不允许此操作。',
+    'bad_frame':'数据不符合协议。', 'limit':'数据或队列超过安全限制。',
+    'unsupported':'设备不支持请求的能力。', 'codec':'手机编码失败。',
+    'queue_limit':'解码队列超过限制。', 'idr_missing':'码流缺少有效关键帧。',
+    'dimension_mismatch':'解码尺寸与配置不一致。', 'decode_error':'画面解码失败。',
+    'decoder_init':'本地解码组件不可用。', 'control_disabled':'HID 未获有效授权或设备不支持。', 'hid_release_failed':'HID 释放未确认；请断开并保留错误信息。', 'bad_input':'输入报告不符合受控范围。', 'internal':'操作失败；请检查组件及专属身份目录的安全权限。',
+}
+
+
+class Notices(QObject):
+    frame = Signal(object)
+
+
+class AoaWindow(QMainWindow):
+    def __init__(self, backend=None, protocol=None):
+        super().__init__()
+        self.api, self.protocol = backend, protocol
+        self.session = self.decoder = self.worker = None
+        self.results = queue.Queue(maxsize=1)
+        self.closing = self.close_ready = self.stop_pending = False
+        self.accepting = self.control_allowed = False
+        self.capabilities = frozenset()
+        self.generation = None
+        self.token = None
+        self.deadline = self.metrics_due = 0
+        self.settings = None
+        self.presented = self.present_ns = 0
+        self.actual_size = None
+        self.last_error = None
+        self.rates, self.transport_rates = RateWindow(), NetworkRateWindow()
+        self.notice = Notices(self)
+        self.notice.frame.connect(self.frame_ready, Qt.ConnectionType.QueuedConnection)
+        self.setWindowTitle('CE-Connection · AOA v3（开发版，未测试）')
+        self.resize(820, 780)
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        intro = QLabel('AOA v3 · 无 IP / 无 ADB · 手机仍须允许配件访问与屏幕共享。\n需要可访问的兼容 USB 接口；本程序不会安装/替换驱动。')
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        row = QHBoxLayout()
+        self.devices = QComboBox()
+        self.refresh = QPushButton('刷新 USB 设备')
+        row.addWidget(self.devices, 1); row.addWidget(self.refresh)
+        layout.addLayout(row)
+        self.preset = QComboBox()
+        self.preset.addItem('最长边1920 / 60fps / 8Mbps（请求目标）', StreamSettings(1920,60,8_000_000))
+        self.preset.addItem('稳定回退：最长边1280 / 30fps / 4Mbps', StreamSettings(1280,30,4_000_000))
+        layout.addWidget(self.preset)
+        row = QHBoxLayout()
+        self.connect_button = QPushButton('连接所选设备')
+        self.disconnect_button = QPushButton('断开')
+        self.renew = QPushButton('刷新配对二维码')
+        self.capture = QPushButton('请求手机屏幕授权')
+        for button in (self.connect_button,self.disconnect_button,self.renew,self.capture):row.addWidget(button)
+        layout.addLayout(row)
+        self.qr = QLabel('连接设备后在本机内存生成配对二维码')
+        self.qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.qr)
+        self.control = QCheckBox('启用 AOA2 HID 键鼠（默认关闭，需手机本次确认）')
+        layout.addWidget(self.control)
+        semantics = QLabel('鼠标遵循 v3 合同：0..32767 绝对 HID 游标，排除窗口黑边，不重复旋转。\n这不是相对鼠标通道；坐标精度和手机兼容性尚未测试。离开画面或失焦释放按键。')
+        semantics.setWordWrap(True);layout.addWidget(semantics)
+        self.status = QLabel('未连接；请点击刷新，明确选择设备。')
+        self.status.setWordWrap(True);self.status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.status)
+        self.metrics = QLabel('实际尺寸 — · 接收 — · 解码 — · 呈现调用 — fps')
+        layout.addWidget(self.metrics)
+        toggle = QCheckBox('高级配置与安全诊断')
+        advanced = QGroupBox('本机身份 / 手动配对兜底')
+        advanced.setVisible(False);toggle.toggled.connect(advanced.setVisible)
+        form = QFormLayout(advanced)
+        self.identity = QLineEdit(str(Path(__file__).resolve().parents[3] / '.runtime' / 'aoa-v3-identity'))
+        form.addRow('专属身份目录',self.identity)
+        self.manual = QPlainTextEdit();self.manual.setReadOnly(True);self.manual.setMaximumHeight(110)
+        form.addRow('完整指纹与当前配对材料',self.manual)
+        self.logs = QPlainTextEdit();self.logs.setReadOnly(True);self.logs.setMaximumBlockCount(200);self.logs.setMaximumHeight(90)
+        form.addRow('固定安全代码',self.logs)
+        self.stages = QLabel('统计预热中');self.stages.setWordWrap(True);form.addRow(self.stages)
+        layout.addWidget(toggle);layout.addWidget(advanced)
+        self.display = VideoDisplay()
+        self.display.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose,False)
+        self.display.dismissed.connect(self.disconnect_session)
+        self.display.keyboard_report.connect(self.keyboard)
+        self.display.mouse_report.connect(self.mouse)
+        self.display.input_error.connect(self.input_limit)
+        self.display.release_requested.connect(self.disable_control)
+        self.refresh.clicked.connect(self.refresh_devices)
+        self.devices.currentIndexChanged.connect(self.update_controls)
+        self.connect_button.clicked.connect(self.connect_device)
+        self.disconnect_button.clicked.connect(self.disconnect_session)
+        self.renew.clicked.connect(self.renew_pairing)
+        self.capture.clicked.connect(self.start_capture)
+        self.control.toggled.connect(self.toggle_control)
+        self.timer = QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
+        self.keepalive = QTimer(self);self.keepalive.timeout.connect(self.input_keepalive);self.keepalive.start(250)
+        self.update_controls()
+
+    def load_core(self):
+        if self.api is None:
+            from ce_connection_v3 import aoa, protocol
+            self.api, self.protocol = aoa, protocol
+
+    def fail(self, code):
+        safe = code if type(code) is str and code in ERRORS else 'internal'
+        self.last_error = safe
+        self.logs.appendPlainText(safe)
+        self.status.setText(ERRORS[safe])
+
+    def job(self, kind, operation):
+        if self.worker is not None:return
+        def work():
+            try:self.results.put((kind,operation(),None))
+            except Exception as exc:
+                code = getattr(exc,'code',None)
+                if type(code) is not str or code not in ERRORS:
+                    code = exc.args[0] if exc.args and type(exc.args[0]) is str and exc.args[0] in ERRORS else 'internal'
+                self.results.put((kind,None,code))
+        self.worker=threading.Thread(target=work,daemon=True,name='ce-aoa-ui')
+        self.worker.start();self.update_controls()
+
+    def update_controls(self,*_):
+        idle=self.worker is None and not self.closing
+        state=self.session.state if self.session else 'stopped'
+        self.refresh.setEnabled(idle and self.session is None)
+        self.devices.setEnabled(idle and self.session is None)
+        self.preset.setEnabled(idle and self.session is None)
+        self.identity.setEnabled(idle and self.session is None)
+        self.connect_button.setEnabled(idle and self.session is None and self.devices.currentData() is not None)
+        self.disconnect_button.setEnabled(idle and self.session is not None)
+        self.renew.setEnabled(idle and self.session is not None and state not in ('paired','awaiting_projection','starting','streaming','stopping'))
+        self.capture.setEnabled(idle and state=='paired')
+        self.control.setEnabled(idle and state=='streaming' and bool(self.capabilities))
+        self.control.setToolTip('仅支持已协商能力；AOA1或手机未授权时不可用。坐标精度未验证。')
+        if self.session and state=='streaming' and not self.capabilities:
+            self.control.setText('AOA2 HID 不可用（设备/手机未协商键鼠能力）')
+        else:
+            self.control.setText('启用 AOA2 HID 键鼠（默认关闭，需手机本次确认）')
+
+    def refresh_devices(self):
+        if self.session or self.worker:return
+        self.clear_pairing();self.devices.clear()
+        try:
+            self.load_core()
+            self.job('refresh',self.api.enumerate_devices)
+        except Exception:self.fail('usb_unavailable')
+
+    def connect_device(self):
+        device=self.devices.currentData()
+        if device is None or self.session or self.worker:return
+        self.settings=self.preset.currentData().validate()
+        directory=Path(self.identity.text())
+        self.stop_pending=False;self.last_error=None
+        def connect():
+            from ce_connection_v3.protocol.certificates import ensure_identity
+            cert,key,_=ensure_identity(directory)
+            options=self.api.SessionOptions(certificate=cert,private_key=key,selector=device)
+            self.session=self.api.AoaSession(options)
+            return self.session.start()
+        self.job('connect',connect)
+
+    def clear_pairing(self):
+        self.qr.clear();self.qr.setText('等待手机扫码')
+        self.manual.clear();self.deadline=0
+
+    def clear_frame(self, reset=True):
+        self.accepting=False;self.generation=None
+        self.display.clear();self.display.setText('无有效画面' if not self.last_error else ERRORS[self.last_error])
+        if reset and self.decoder:self.decoder.reset()
+
+    def disable_control(self, notify_core=True):
+        self.control_allowed=False
+        self.display.enable_input(False)
+        self.control.blockSignals(True);self.control.setChecked(False);self.control.blockSignals(False)
+        if notify_core and self.session:
+            try:self.session.release_inputs()
+            except Exception:self.fail('usb_disconnected')
+
+    def disconnect_session(self):
+        self.stop_pending=True;self.token=None
+        self.disable_control();self.clear_pairing();self.clear_frame()
+        if self.decoder:self.decoder.suspend()
+        if self.session is None or self.worker is not None:return
+        session,decoder=self.session,self.decoder
+        def close():
+            session.close(timeout=3.0)
+            if decoder and not decoder.close(timeout=.5):raise RuntimeError('close_timeout')
+        self.job('disconnect',close)
+
+    def renew_pairing(self):
+        if self.worker or not self.session or not self.renew.isEnabled():return
+        self.clear_pairing();self.job('pairing',self.session.renew_pairing)
+
+    def start_capture(self):
+        if not self.session or self.worker or self.session.state!='paired':return
+        settings=self.settings.validate()
+        self.job('capture',lambda:self.session.request_start(max_size=settings.max_size,max_fps=settings.max_fps,bit_rate=settings.bit_rate))
+
+    def toggle_control(self, enabled):
+        if not self.session:return
+        if not enabled:
+            self.disable_control()
+            return
+        try:self.session.set_control_enabled(bool(enabled))
+        except Exception:
+            self.disable_control();self.fail('unsupported')
+
+    def input_limit(self):
+        self.disable_control()
+        self.fail('limit')
+
+    def keyboard(self, modifiers, keys):
+        if not self.session or not self.control_allowed or 'aoa_keyboard' not in self.capabilities:return
+        try:self.session.keyboard_report(modifiers,keys)
+        except Exception:self.disable_control();self.fail('limit')
+
+    def mouse(self, x, y, buttons, wheel):
+        if not self.session or not self.control_allowed or 'aoa_mouse' not in self.capabilities:return
+        try:self.session.mouse_report(x,y,buttons=buttons,wheel=wheel)
+        except Exception:self.disable_control();self.fail('limit')
+
+    def input_keepalive(self):
+        if self.session and self.control_allowed and self.display.hasFocus():
+            try:self.session.input_keepalive()
+            except Exception:self.disable_control();self.fail('usb_disconnected')
+
+    def application_state(self,state):
+        if state!=Qt.ApplicationState.ApplicationActive:
+            self.disable_control();self.clear_pairing()
+
+    def frame_ready(self,token):
+        if token is not self.token or self.decoder is None:return
+        if not self.accepting:
+            with self.decoder.lock:
+                if self.decoder.error is None:return
+        picture,error=self.decoder.take()
+        if error:
+            self.fail(error);self.disconnect_session();return
+        if not (picture and self.session and self.session.state=='streaming' and self.accepting and not self.stop_pending and not self.closing):return
+        if self.generation is not None and picture[0]<self.generation:return
+        self.generation=picture[0]
+        started=time.perf_counter_ns()
+        self.display.setPixmap(QPixmap.fromImage(picture[1]).scaled(self.display.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+        self.display.show();self.present_ns+=time.perf_counter_ns()-started;self.presented+=1
+        self.actual_size=(picture[1].width(),picture[1].height())
+        self.status.setText('AOA 画面已解码 · 实际坐标精度与性能尚未验证')
+
+    def show_pairing(self,info):
+        if self.stop_pending or self.closing:return
+        self.deadline=time.monotonic()+info.expires_in_seconds
+        payload=self.protocol.build_pairing_payload(info,expires_at_unix_ms=int(time.time()*1000)+info.expires_in_seconds*1000)
+        self.qr.setPixmap(QPixmap.fromImage(qr_image(payload)))
+        self.manual.setPlainText(payload)
+        self.status.setText('等待手机扫码；手机须核对本电脑并确认配件与屏幕权限。')
+
+    def handle_event(self,event):
+        data=event.metadata
+        if event.kind=='paired':self.clear_pairing();self.status.setText('已配对，请请求手机屏幕授权。')
+        elif event.kind=='video_config':
+            config=data.get('config')
+            if config is not None:
+                if self.generation is None or config.generation>self.generation:
+                    self.generation=config.generation;self.display.clear()
+                self.accepting=True;self.frame_ready(self.token)
+        elif event.kind in ('error','stopped'):
+            if event.kind=='error':self.fail(data.get('code'))
+            self.disable_control(notify_core=False);self.clear_pairing();self.clear_frame()
+        elif event.kind=='control':
+            app=QApplication.instance()
+            active=app is not None and app.applicationState()==Qt.ApplicationState.ApplicationActive
+            permitted=(data.get('enabled') is True and self.control.isChecked()
+                       and self.session.state=='streaming' and active and self.display.isVisible())
+            if permitted:
+                self.control_allowed=True
+                self.display.enable_input(True)
+                # Focus transfer is restricted to this explicitly requested grant.
+                self.display.raise_()
+                self.display.activateWindow()
+                self.display.setFocus(Qt.FocusReason.OtherFocusReason)
+            else:
+                self.disable_control(notify_core=False)
+        elif event.kind=='status':
+            caps=data.get('control_capabilities')
+            if isinstance(caps,(list,tuple)):
+                self.capabilities=frozenset(cap for cap in caps if type(cap) is str and cap in ('aoa_keyboard','aoa_mouse'))
+                if not self.capabilities:self.disable_control(notify_core=False)
+            state=data.get('state');reason=data.get('reason')
+            messages={'connecting':'正在连接所选 USB 设备…','awaiting_app':'请在手机允许配件访问，并扫描本机二维码。',
+                'awaiting_tls':'等待手机扫码确认并建立安全连接…','paired':'已配对，请请求屏幕共享授权。',
+                'awaiting_projection':'请在手机确认本次屏幕共享。','starting':'等待首个真实视频帧…',
+                'streaming':'正在接收 AOA 视频。','stopping':'正在释放会话资源…','stopped':'会话已停止。'}
+            if type(state) is str and state in messages and not self.last_error:self.status.setText(messages[state])
+            if data.get('projection_granted') is False:
+                stale=state in ('paired','awaiting_projection') and reason=='none' and self.session.state=='streaming'
+                if not stale:self.disable_control(notify_core=False);self.clear_frame()
+            if data.get('user_control_enabled') is False:self.disable_control(notify_core=False)
+            if state in ('stopping','stopped'):self.disable_control(notify_core=False);self.clear_frame()
+
+    def update_metrics(self):
+        now=time.monotonic()
+        if now<self.metrics_due or not self.decoder or not self.session:return
+        self.metrics_due=now+1
+        decoded=self.rates.sample(self.decoder.performance_snapshot(),self.presented,self.present_ns)
+        received=self.transport_rates.sample(self.session.metrics_snapshot())
+        size=f'{self.actual_size[0]}×{self.actual_size[1]}' if self.actual_size else '—'
+        rx=f'{received[0]:.1f}' if received else '—'
+        output=f'{decoded[0]:.1f}' if decoded else '—'
+        shown=f'{decoded[1]:.1f}' if decoded else '—'
+        self.metrics.setText(f'实际尺寸 {size} · 接收 {rx} · 解码 {output} · 呈现调用 {shown} fps')
+        if decoded:self.stages.setText(f'本机平均解码 {decoded[2]:.2f} ms / 转换 {decoded[3]:.2f} ms / 呈现调用 {decoded[4]:.2f} ms；不是屏幕实显FPS或跨端延迟')
+
+    def tick(self):
+        if self.worker and not self.worker.is_alive():
+            self.worker.join(0);self.worker=None
+            kind,value,error=self.results.get_nowait()
+            if error:
+                self.fail(error)
+                if kind=='disconnect':self.closing=False
+            elif kind=='refresh':
+                for device in value:
+                    try:
+                        selector=self.api.DeviceSelector(device.vid,device.pid,device.bus,tuple(device.ports))
+                    except Exception:
+                        self.devices.addItem('USB 设备拓扑不可用（不可连接）',None)
+                        continue
+                    label=f'VID {selector.vid:04x} PID {selector.pid:04x} · bus {selector.bus} · ports '+'.'.join(map(str,selector.ports))
+                    self.devices.addItem(label,selector)
+                self.status.setText('请选择唯一物理 USB 路径；未验证驱动可访问性。' if value else '未发现可选择设备；请检查数据线与兼容接口。')
+            elif kind=='connect':
+                if self.stop_pending or self.closing:self.disconnect_session()
+                else:
+                    self.token=object();token=self.token
+                    self.rates,self.transport_rates=RateWindow(),NetworkRateWindow()
+                    self.presented=self.present_ns=0;self.actual_size=None;self.metrics_due=0
+                    self.decoder=Decoder(source=self.session.take_video,notify=lambda:self.notice.frame.emit(token))
+                    try:self.show_pairing(value)
+                    except Exception:self.fail('internal');self.disconnect_session()
+            elif kind=='pairing':
+                try:self.show_pairing(value)
+                except Exception:self.fail('internal')
+            elif kind=='disconnect':
+                self.session=self.decoder=None;self.capabilities=frozenset()
+                self.display.close()
+                if not self.last_error:self.status.setText('AOA 已断开。')
+            self.update_controls()
+        if self.deadline and time.monotonic()>=self.deadline:
+            self.clear_pairing();self.qr.setText('二维码已过期，请刷新')
+        if self.session and self.worker is None and not self.closing:
+            try:
+                for event in self.session.drain_events():self.handle_event(event)
+                self.update_metrics()
+            except Exception:self.fail('internal');self.disconnect_session()
+            self.update_controls()
+        if self.closing and self.worker is None:
+            if self.session:self.disconnect_session()
+            else:
+                self.close_ready=True;self.display.close();self.close()
+
+    def closeEvent(self,event):
+        if self.close_ready:
+            self.timer.stop();self.keepalive.stop();event.accept();return
+        event.ignore()
+        if not self.closing:
+            self.closing=True;self.disconnect_session();self.update_controls()
+
+
+def run_app() -> int:
+    import sys
+    app=QApplication.instance() or QApplication(sys.argv)
+    window=AoaWindow()
+    app.applicationStateChanged.connect(window.application_state)
+    window.show()
+    return app.exec()

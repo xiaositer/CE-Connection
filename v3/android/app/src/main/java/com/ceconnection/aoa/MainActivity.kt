@@ -1,0 +1,206 @@
+package com.ceconnection.aoa
+
+import android.Manifest
+import android.app.*
+import android.content.*
+import android.content.pm.PackageManager
+import android.hardware.usb.*
+import android.media.projection.MediaProjectionManager
+import android.os.*
+import android.view.WindowManager
+import android.widget.*
+import java.util.UUID
+
+/** No saved credentials, network addresses, auto-shared screen or implicit control consent. */
+class MainActivity : Activity() {
+    private lateinit var text: TextView
+    private lateinit var usb: UsbManager
+    private val main = Handler(Looper.getMainLooper())
+    private var pairing: Pairing? = null
+    private var candidate: UsbAccessory? = null
+    private var connected: UsbAccessory? = null
+    private var client: AoaClient? = null
+    private var scanning = false
+    private var projectionPrompt = false
+    private var captureStarting = false
+    private var foreground = false
+    private var permissionPending = false
+    private var dialog: AlertDialog? = null
+    private val usbPermission = "com.ceconnection.aoa.USB_PERMISSION"
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == usbPermission) {
+                permissionPending = false
+                val a = intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
+                if (a != null && a == candidate && usb.hasPermission(a) && intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && !isFinishing && !isDestroyed) open(a)
+                else { clearPairing(); show("USB 配件授权未完成，请重新扫码") }
+            } else if (intent?.action == UsbManager.ACTION_USB_ACCESSORY_DETACHED) {
+                val a = intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
+                if (a == candidate || a == connected) end("USB 已拔出，本次授权结束")
+            }
+        }
+    }
+    private val expiry = object : Runnable {
+        override fun run() {
+            val p = pairing
+            if (p != null && !p.validNow()) { dialog?.dismiss(); dialog = null; clearPairing(); show("二维码已过期，请在电脑刷新") }
+            main.postDelayed(this, 1000)
+        }
+    }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        usb = getSystemService(UsbManager::class.java)
+        val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(28, 28, 28, 28) }
+        layout.addView(TextView(this).apply { text = "CE v3 AOA · 0.1.0\nUSB 配件连接，无需 IP。每次共享都需系统授权。" })
+        text = TextView(this); layout.addView(text)
+        fun button(label: String, action: () -> Unit) { layout.addView(Button(this).apply { text = label; setOnClickListener { action() } }) }
+        button("扫码连接") {
+            if (client?.isClosed == false) { show("请先停止当前连接"); return@button }
+            clearPairing()
+            if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) scan()
+            else requestPermissions(arrayOf(Manifest.permission.CAMERA), 10)
+        }
+        button("高级手动配置") { manual() }
+        button("授权本次屏幕共享") {
+            val c = client
+            if (c == null || !c.canAuthorize) { show("请先扫码连接，等待电脑的投屏请求"); return@button }
+            projectionPrompt = true
+            try { startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 12) }
+            catch (_: Exception) { projectionPrompt = false; end("无法打开系统共享授权") }
+        }
+        button("关闭本次控制") { client?.control(false, "user"); show("已关闭本次控制") }
+        button("停止并断开") { end("已停止，需重新配对") }
+        layout.addView(TextView(this).apply { text = "扫码仅离线解析。相机拒绝时可粘贴电脑提供的配对 JSON；不打开其中的链接。反控还需手机明确许可，中文任意文本不支持。" })
+        setContentView(layout)
+        registerReceiver(receiver, IntentFilter().apply { addAction(usbPermission); addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED) }, RECEIVER_NOT_EXPORTED)
+        main.post(expiry)
+        show("请在电脑选择 USB 设备并显示 AOA 配对码，然后扫码")
+    }
+    private fun show(value: String) { if (!isDestroyed) text.text = value }
+    private fun clearPairing() { pairing?.clear(); pairing = null; candidate = null }
+    private fun scan() { scanning = true; startActivityForResult(Intent(this, ScanActivity::class.java), 11) }
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == 10) {
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) scan()
+            else show("相机权限未授予，可使用高级手动配置")
+        }
+    }
+    private fun manual() {
+        if (client?.isClosed == false) { show("请先停止当前连接"); return }
+        val input = EditText(this).apply {
+            hint = "粘贴电脑的 AOA 配对 JSON"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            isSaveEnabled = false
+            filters = arrayOf(android.text.InputFilter.LengthFilter(1024))
+        }
+        dialog = AlertDialog.Builder(this).setTitle("高级手动配置").setView(input)
+            .setNegativeButton("取消") { _, _ -> input.text.clear() }
+            .setPositiveButton("检查") { _, _ -> val raw = input.text.toString(); input.text.clear(); acceptQr(raw) }.create()
+        dialog!!.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog!!.show()
+    }
+    private fun acceptQr(raw: String) {
+        clearPairing()
+        try {
+            val p = Pairing.parse(raw); pairing = p
+            dialog = AlertDialog.Builder(this).setTitle("确认连接这台电脑")
+                .setMessage("请核对这是本电脑刚显示的 v3 AOA 配对码。只连接标识匹配的 USB 配件；屏幕共享稍后另行授权。")
+                .setNegativeButton("取消") { _, _ -> clearPairing() }
+                .setOnCancelListener { clearPairing() }
+                .setPositiveButton("确认连接") { _, _ -> connectMatched() }.show()
+        } catch (_: Exception) { clearPairing(); show("二维码无效或已过期，请使用电脑当前的 v3 AOA 配对码") }
+    }
+    private fun connectMatched() {
+        val p = pairing ?: return
+        if (!p.validNow()) { clearPairing(); show("配对码已过期"); return }
+        val choices = runCatching { (usb.accessoryList ?: emptyArray()).filter {
+            it.manufacturer == "CE-Connection" && it.model == "CE-Connection-v3" && it.version == "3.0" && (!usb.hasPermission(it) || it.serial == p.channel)
+        }
+        }.getOrElse { clearPairing(); show("USB 配件已变化，请重新配对"); return }
+        if (choices.size != 1) { clearPairing(); show("未找到唯一匹配配件，请检查电脑是否已切换 AOA 后重新扫码"); return }
+        val a = choices.single(); candidate = a
+        if (usb.hasPermission(a)) open(a) else {
+            permissionPending = true
+            val result = PendingIntent.getBroadcast(this, 3, Intent(usbPermission).setPackage(packageName), PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_CANCEL_CURRENT)
+            usb.requestPermission(a, result)
+        }
+    }
+    private fun open(a: UsbAccessory) {
+        val p = pairing ?: return
+        if (!p.validNow()) { clearPairing(); show("配对码已过期"); return }
+        val c = AoaClient(UUID.randomUUID().toString(), { message -> show(message) })
+        client = c; ActiveConnection.client = c; connected = a
+        c.onStop = { reason ->
+            if (ActiveConnection.client === c) {
+                if (captureStarting) startService(Intent(this, CaptureService::class.java).setAction("STOP"))
+                else c.released(reason, true)
+            }
+        }
+        c.onControlRequest = {
+            if (!foreground || isFinishing || isDestroyed) c.control(false, "denied")
+            else dialog = AlertDialog.Builder(this).setTitle("允许本次电脑控制？")
+                .setMessage("允许这次已配对连接通过 USB 键盘和鼠标操作手机。锁屏、停止或断开后结束。")
+                .setNegativeButton("拒绝") { _, _ -> c.control(false, "denied") }
+                .setOnCancelListener { c.control(false, "denied") }
+                .setPositiveButton("本次允许") { _, _ -> c.control(true, "user") }.show()
+        }
+        if (runCatching { a.serial == p.channel }.getOrDefault(false).not()) { c.close(); clearPairing(); show("USB 配件标识与二维码不符，请重新配对"); return }
+        val token = p.consumeToken(); val pin = p.pin; val channel = p.channel
+        clearPairing(); show("正在验证 USB 配件与电脑证书")
+        Thread({
+            var io: AccessoryIo? = null
+            try {
+                io = AccessoryIo(usb, a, channel)
+                if (c.isClosed) io.close() else c.connect(io, pin, channel, token)
+            } catch (_: Exception) { io?.close(); c.close(); main.post { show("USB 无法打开，请检查配件授权后重新配对") } }
+        }, "ce-v3-usb-open").start()
+    }
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        super.onActivityResult(request, result, data)
+        if (request == 11) {
+            scanning = false
+            if (result == RESULT_OK) acceptQr(data?.getStringExtra("pairing_qr") ?: "") else show("扫码已取消，可重试或使用高级手动配置")
+        } else if (request == 12) {
+            projectionPrompt = false
+            val c = client
+            if (result == RESULT_OK && data != null && c?.canAuthorize == true) {
+                captureStarting = true
+                try { startForegroundService(Intent(this, CaptureService::class.java).putExtra("resultCode", result).putExtra("resultData", data)) }
+                catch (_: Exception) { captureStarting = false; end("无法启动共享前台服务") }
+            } else { c?.status("stopped", false, "permission_denied"); end("未授权屏幕共享，本次连接结束") }
+        }
+    }
+    private fun end(message: String) {
+        clearPairing(); dialog?.dismiss(); dialog = null
+        val c = client
+        c?.control(false, "stopped")
+        if (captureStarting && c != null && !c.isClosed) startService(Intent(this, CaptureService::class.java).setAction("STOP"))
+        else c?.released("user")
+        main.postDelayed({ c?.close() }, 2800)
+        captureStarting = false; projectionPrompt = false; connected = null
+        show(message)
+    }
+    override fun onResume() { super.onResume(); foreground = true }
+    override fun onStop() {
+        foreground = false
+        if (!scanning && !projectionPrompt && !permissionPending) {
+            clearPairing(); dialog?.dismiss(); dialog = null
+            if (!captureStarting) client?.close()
+        }
+        super.onStop()
+    }
+    override fun onDestroy() {
+        main.removeCallbacks(expiry)
+        unregisterReceiver(receiver)
+        clearPairing(); dialog?.dismiss()
+        if (!captureStarting) client?.close()
+        super.onDestroy()
+    }
+}
+
+
+

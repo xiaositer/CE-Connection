@@ -1,0 +1,5 @@
+"""AOA v3 module entry, independent of v2."""
+from .ui import run_app
+
+if __name__ == '__main__':
+    raise SystemExit(run_app())

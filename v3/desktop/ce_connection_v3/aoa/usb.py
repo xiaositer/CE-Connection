@@ -1,0 +1,173 @@
+"""Explicit-device PyUSB AOA bulk transport. No driver installation or discovery on import."""
+from dataclasses import dataclass
+import socket
+import threading
+import time
+
+from ..protocol.wire import NetworkError
+
+
+@dataclass(frozen=True)
+class DeviceSelector:
+    vid: int
+    pid: int
+    bus: int
+    ports: tuple[int, ...]
+
+    def __post_init__(self):
+        if (any(type(v) is not int for v in (self.vid,self.pid,self.bus))
+                or not 0 <= self.vid <= 65535 or not 0 <= self.pid <= 65535
+                or self.bus < 0 or not isinstance(self.ports,tuple) or not self.ports
+                or any(type(p) is not int or not 1 <= p <= 255 for p in self.ports)):
+            raise NetworkError('usb_topology')
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    vid: int
+    pid: int
+    bus: int | None
+    ports: tuple[int, ...]
+
+
+def _library():
+    try:
+        import usb.core
+        import usb.util
+        return usb.core,usb.util
+    except ImportError:
+        raise NetworkError('usb_unavailable') from None
+
+
+def enumerate_devices():
+    core,_ = _library()
+    try:
+        return tuple(DeviceInfo(d.idVendor,d.idProduct,d.bus,tuple(d.port_numbers or ()))
+                     for d in core.find(find_all=True))
+    except Exception:
+        raise NetworkError('usb_unavailable') from None
+
+
+class BulkTransport:
+    def __init__(self, selector, cancel):
+        self.selector,self.cancel = selector,cancel
+        self.core,self.util = _library()
+        self.device = None
+        self.claimed = False
+        self.protocol_version = 0
+
+    def _find(self, accessory=False):
+        try:
+            devices = [d for d in self.core.find(find_all=True)
+                       if d.bus == self.selector.bus and tuple(d.port_numbers or ()) == self.selector.ports
+                       and ((d.idVendor == 0x18d1 and d.idProduct in (0x2d00,0x2d01)) if accessory
+                            else (d.idVendor == self.selector.vid and d.idProduct == self.selector.pid))]
+        except Exception:
+            raise NetworkError('usb_unavailable') from None
+        if len(devices)>1:
+            raise NetworkError('usb_ambiguous')
+        return devices[0] if devices else None
+
+    def _ctrl(self, direction, request, value=0, index=0, data=None, allow_cancel=False):
+        if self.cancel.is_set() and not allow_cancel:
+            raise NetworkError('usb_cancelled')
+        try:
+            return self.device.ctrl_transfer(direction,request,value,index,data,timeout=100)
+        except self.core.USBTimeoutError:
+            raise NetworkError('usb_timeout') from None
+        except self.core.USBError as exc:
+            raise NetworkError('usb_permission' if exc.errno in (1,13) else 'usb_disconnected') from None
+
+    def open(self, channel_id, allow_existing=False):
+        self.device = self._find()
+        if self.device is None and allow_existing:
+            self.device = self._find(accessory=True)
+        if self.device is None:
+            raise NetworkError('usb_disconnected')
+        already_accessory = self.device.idVendor==0x18d1 and self.device.idProduct in (0x2d00,0x2d01)
+        if already_accessory and not allow_existing:
+            raise NetworkError('usb_replug_required')
+        data = self._ctrl(0xc0,51,data=2)
+        if len(data)!=2 or int.from_bytes(bytes(data),'little') not in (1,2):
+            raise NetworkError('unsupported')
+        self.protocol_version = int.from_bytes(bytes(data),'little')
+        if not already_accessory:
+            strings = ('CE-Connection','CE-Connection-v3','AOA screen sharing','3.0','',channel_id)
+            for index,value in enumerate(strings):
+                data = value.encode('utf-8')+b'\0'
+                if len(data)>256 or self._ctrl(0x40,52,index=index,data=data)!=len(data):
+                    raise NetworkError('usb_descriptor')
+            self._ctrl(0x40,53,data=b'')
+            self.util.dispose_resources(self.device)
+            self.device = None
+            deadline = time.monotonic()+10
+            while not self.cancel.is_set() and time.monotonic()<deadline:
+                self.device = self._find(accessory=True)
+                if self.device is not None:
+                    break
+                self.cancel.wait(.1)
+            if self.device is None:
+                raise NetworkError('usb_cancelled' if self.cancel.is_set() else 'usb_timeout')
+        try:
+            configuration = self.device.get_active_configuration()
+            interface = configuration[(0,0)]
+            if (interface.bInterfaceClass,interface.bInterfaceSubClass,interface.bInterfaceProtocol)!=(255,255,0):
+                raise NetworkError('usb_descriptor')
+            endpoints = list(interface)
+            inputs = [e.bEndpointAddress for e in endpoints if e.bmAttributes & 3 == 2 and e.bEndpointAddress & 0x80]
+            outputs = [e.bEndpointAddress for e in endpoints if e.bmAttributes & 3 == 2 and not e.bEndpointAddress & 0x80]
+            if len(endpoints)!=2 or len(inputs)!=1 or len(outputs)!=1:
+                raise NetworkError('usb_descriptor')
+            self.util.claim_interface(self.device,0)
+            self.claimed = True
+            alt = self._ctrl(0x81,10,data=1)
+            if bytes(alt)!=b'\0':
+                raise NetworkError('usb_descriptor')
+            self.ep_in,self.ep_out = inputs[0],outputs[0]
+            return self
+        except NetworkError:
+            raise
+        except Exception:
+            raise NetworkError('usb_permission') from None
+
+    def read(self, size=16384, timeout=.1):
+        if self.cancel.is_set() or self.device is None:
+            raise NetworkError('usb_cancelled')
+        try:
+            return bytes(self.device.read(self.ep_in,min(size,16384),timeout=max(1,min(100,int(timeout*1000)))))
+        except self.core.USBTimeoutError:
+            raise socket.timeout() from None
+        except self.core.USBError:
+            raise NetworkError('usb_disconnected') from None
+
+    def write(self, data, deadline):
+        offset = 0
+        while offset<len(data):
+            if self.cancel.is_set():
+                raise NetworkError('usb_cancelled')
+            if time.monotonic()>=deadline:
+                raise NetworkError('usb_timeout')
+            try:
+                n = self.device.write(self.ep_out,data[offset:offset+16384],timeout=100)
+            except self.core.USBTimeoutError:
+                # PyUSB does not expose a reliable partial transferred count here.
+                # Replaying the slice could duplicate TLS ciphertext. Fail closed.
+                raise NetworkError('usb_timeout') from None
+            except self.core.USBError:
+                raise NetworkError('usb_disconnected') from None
+            if n<=0:
+                raise NetworkError('usb_disconnected')
+            offset += n
+
+    def hid_request(self, request, hid_id, value=0, data=b'',cleanup=False):
+        return self._ctrl(0x40,request,value=hid_id,index=value,data=data,allow_cancel=cleanup)
+
+    def close(self):
+        if self.device is not None:
+            try:
+                if self.claimed:
+                    self.util.release_interface(self.device,0)
+            finally:
+                self.util.dispose_resources(self.device)
+                self.device = None
+                self.claimed = False

@@ -15,5 +15,7 @@
 
 - 分支：`codex/v3-aoa`；新源码位于 `v3/`，不覆盖 v1/v2 产品代码。
 - 路线：MediaProjection/MediaCodec 手机 App + AOA USB bulk 数据通道；基本鼠键使用 AOA 2.0 HID。
-- 本轮范围：完整源码开发与静态评审。依用户要求暂不运行测试、构建、实机联调或安装驱动/APK。
-- 编译、自动测试、USB/驱动兼容性、实际画质帧率和反控均留待下一阶段验收；不得把“源码交付”写为“已运行通过”。
+- 本轮范围：完整源码开发、静态评审与构建交付（安卓 APK 编译打包、桌面语法检查）。依用户要求暂不运行自动测试、模拟联调、实机测试或安装驱动/APK。
+- 自动测试、USB/驱动兼容性、实际画质帧率和反控均留待下一阶段验收；不得把“源码交付／编译成功”写为“已运行通过”。
+- 开发交付：Android `com.ceconnection.aoa`，`0.1.0-AOA` / code 1；最终 assembleDebug 成功，APK 签名与包元数据核验完成。Windows 核心与界面已完成源码语法检查，限定独立静态复核未留未解决项，均非功能测试结论。
+- 本地 APK：`v3/android/app/build/outputs/apk/debug/app-debug.apk`；SHA256 `f0ead4169f0877ca5e33dc1a093bed3c52917fed2f9e98abc894fe0f3202d179`。构建产物、缓存和密钥不进入源码仓库。
