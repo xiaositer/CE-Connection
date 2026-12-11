@@ -245,3 +245,63 @@ QA报告最新事实：code4在14:28:07.469先N_REMOTE_TIMEOUT，随后S_STOP_NE
 最终命令：`$env:PYTHONPATH='D:\CE-Connection\src'; $env:QT_QPA_PLATFORM='offscreen'; .\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test_ui*.py' -v`。**24项通过，0跳过，6.734秒**；本任务diff --check通过。此前顺序回归暴露了ready先于config吞掉唯一图像的开发失败，已按保留单槽+解锁时取图修正并重复回归；不将那个失败版本交QA。
 
 已读取核心docs/v2-idr-recovery-fix.md：无公开API增量；实际请求发送后计2秒及pending请求修复由核心独立实现，本UI未修改其代码。新的现场configs1/accepted53且首IDR已过，结合核心调用点可确认曾PC网络队满重入等待；消费为何落后、Android为何未按时返回IDR仍需候选QA与实机，不以本机小样本通过冒称最终修复。冻结仅本UI候选与测试，交独立QA，不自行载入/请求用户复现，不操作手机或旧ADB，不提交推送。
+
+## 2026-12-10 用户确认断流修复后的性能阶段提案（只读基线，不实施）
+
+经理转交最新用户验收：断流已修复、延迟降低，用户希望继续优化分辨率与帧率。保留该真实反馈；不把之前未通过记录覆盖为过去已成功。此轮经理尚在确认1920/60、1920/30或原生60目标，当前已验收代码不改、产品不启动、设备不操作，不重启v1或中文/拖动专项。
+
+### 当前实际基线与参数边界
+
+- NetworkView.request_capture固定request_start(max_size=1280,max_fps=30,bit_rate=4_000_000)。当前request_start公开API及Android START解析已经支持max_size256..1920、max_fps1..60、bit_rate100000..20000000；1920/60/8M本身无需wire增量，但是否能按请求输出还取决于设备编码器能力、对齐和实际帧生成，不能将请求帧率当测得帧率。
+- Android仍从原屏bounds按min(1,max_size/长边)等比例缩小，编码宽高分别向下对齐硬件alignment并检查尺寸/速率支持；PC必须展示VIDEO_CONFIG与真实解码/有效内容尺寸，不承诺请求1920就会得到精确某个短边。当前上限1920不能表达长边大于1920的“原生分辨率”；若用户选择原生60而原屏超限，需要核心/Android另立接口与资源界限提案，UI不得自行传0或越界扩大上限。
+- 已验收连续Decoder source模式是唯一take_video消费者，生产无第二压缩FIFO；thread_count=1，未显式thread_type、未开启硬解，软件FFmpeg/PyAV。RGB888 reformat、bytes拷贝、QImage深拷贝及内容区域copy在后台；GUI事件合并只拿最新已解码图像，GUI内QPixmap创建和平滑缩放。50ms timer只状态/诊断，不再是AU搬运或显示节拍门控，不能沿用“新基线只有20fps显示”的旧结论。
+- Decoder.stats目前返回consumed/decoded/last_generation/last_pts：consumed是从已通过核心校验/接受的队列取出的AU，不是全网络接收数；decoded在转换成有效QImage后计数，不是独立的纯codec输出计数。NetworkView.decoded_frames字段实际是在呈现路径计数，日志已标presented；它不能称屏幕真实fps，更不能据此知道手机原始采集fps。
+
+### 最小可配置方案（目标等待经理确认）
+
+UI增加一组明确的受控预设，保留已验收1280/30/4M可一键回退；候选1920/30/8M与1920/60/8M先作为待确认选择，不自动启用。高级自定义控件限制为现有API范围，码率用明确Mbps显示并转换为整数bps。请求共享前将不可变参数快照送既有后台request_start，当前会话开始后锁定；调整时先停止，再显式重配/共享授权，不向运行会话偷偷重发START。显示“请求上限/实际编码尺寸/只投屏”以免混淆协商和实测。
+
+同宽高比从1280到1920，像素约2.25倍；再从30到60，像素处理量合计约4.5倍，单线程解码/转换/缩放都可能增加成本。这是数量关系，不是本机测量或必慢结论。若按此前572×1280近似比例推算1920的短边，仍须真实alignment/CONFIG确认，不能把推算当实际输出。提高码率到8M可减少部分压缩损失，但不保证编码器实际码率、真实帧率或整条链路延迟。
+
+### 有界单端性能测量提案（接口增量先协调）
+
+建议主界面独立性能行每1秒更新一次，不每帧写日志；新会话/代际切换清窗口，停止冻结最后摘要并标“已停止”，无数据标“等待/不可用”而不是把请求fps或0填成实测。
+
+| 指标 | 定义与来源 | 可独立推进/待协调 |
+|---|---|---|
+| 手机采集/编码输出 | 真正采集fps只有手机明确计数才可报；编码回调输出AU另列编码输出fps，不能充当屏幕采集fps | 当前PC无周期权威数据，先显示不可用；如需远端统计由Android/core先提字段与频率，不擅改wire |
+| PC网络完整视频AU接收/接受 | 本机monotonic窗口内核心完整合法VIDEO_FRAME数、accepted数及视频字节数的增量，分别标接收/接受 | 当前仅终止诊断事件提供累计数，不能靠读私有属性做周期统计；向核心提readonly有界snapshot API，包含会话/代际标识、累计计数和本机采样时刻，明确计数归零语义，不含peer/secret/帧正文 |
+| PC解码输入/codec输出/转换 | consumed输入AU；新增codec实际返回帧计数、转换有效QImage计数；分别累计decode、RGB/copy耗时 | 可在UI Decoder内部做不可变PerformanceSnapshot与线程安全stats扩展，保留原stats兼容，不改network接口；实现仍待本轮经理目标/范围确认 |
+| PC呈现调用 | GUI成功提交setPixmap的次数/本机窗口秒数，另报最新已解码帧被覆盖数 | 命名呈现调用fps，不命名屏幕真实fps；既无屏幕采样也无出光反馈。可独立在UI计数，不恢复压缩AU搬运 |
+| 本机处理年龄/耗时 | source出队→decode结束→转换结束→GUI取/提交之间的PC monotonic差值；GUI tick间隔另计 | 仅同端同clock；不将远端PTS减PC墙钟/monotonic冒称端到端延迟。图像槽可带本地时间戳，不带画面副本；输出为聚合数值 |
+
+内部使用固定大小计数器、总耗时/最大耗时及固定桶直方图（例如64桶），或明确最多256项的短窗口；不可累计无限逐帧样本。UI每秒一次获取不可变快照，用delta_count/delta_monotonic_seconds计算速率，遇代际/会话变更或dt<=0标预热，计数类型和范围检验。聚合只读，不在统计锁内decode/Qt绘制。需要长时证据时另经经理安排周期摘要，不能每帧刷200行日志造成观测负担，也不能保存画面、pin/token/QR或用户正文。
+
+建议Decoder新增performance_snapshot()而非改变stats()现有tuple位置；字段含epoch/generation、consumed_au、codec_output_frames、converted_frames、overwritten_images、阶段耗时聚合/采样monotonic。呈现端自己的display_calls由GUI所有，不跨线程反写解码状态。核心snapshot API的命名/字段由核心负责人评审后冻结，本UI不先假造实现。采集不可获、核心周期统计未提供时明确缺项，不拿consumed去冒充全接收fps。
+
+### 推荐推进顺序与可独立工作
+
+1. 先由经理确认受控目标。UI预设/自定义参数校验与参数快照送START、会话期间锁定及回退，可在mock核心完成，不需要操作手机；已有API支持1920/60/8M，无需用户选择实现技术。
+2. UI内部有界monotonic测量、速率计算和假时钟/会话切换回归可独立开发；核心周期snapshot与手机采集/输出计数须分工协调。当前仅提案，不为“可独立”擅自改已验收代码。
+3. 在同源合成流上先测1280/30→1920/30→1920/60单变量阶梯，记录真实decode/转换/呈现调用计数、阶段耗时和恢复次数，再由独立QA协调唯一产品/手机实测。高负载仍保留非阻塞后台消费、原3AU/8MiB及原超时，不任意丢参考P帧；性能失败要显式报错/受控回退，不能隐藏为自动降参。
+4. 只有聚合证据定位转换/缩放为瓶颈后，再评估YUV纹理或减少重复copy；只有decode明显跟不上才比较SLICE线程/硬解或native sink。Python管理器保留，native/YUV不是预设必选；FRAME/AUTO线程不能只追吞吐忽略额外帧等待。独立退出协调缺陷继续另列，不夹带全面重构。
+
+此节为baseline分析与接口/测量提案，无产品改动、无新增测试执行/性能结果、无依赖变更、无设备/网络操作或Git提交。待经理目标确认再实施，开发自测、独立QA与用户实机验收仍分列。
+
+### 1920/60性能实现合同（目标已确认，实施前记录）
+
+经理确认最长边1920、动态稳定60fps、优先低延迟，初始8Mbps。UI以1920/60/8M为默认受控预设，1280/30/4M为显式稳定回退；开始连接前选取不可变快照，连接及活动会话锁定，不静默降参。现有START范围无需改wire。新增Decoder.performance_snapshot()仅为UI内部不可变本机计数/耗时，保留stats()兼容；接收FPS待核心snapshot合同落盘再按真字段接入，未提供时显示不可用，不假造API。每秒一次本机delta速率，codec输出与呈现调用分开、呈现不称屏幕真实fps；内部仅累计计数/总耗时，固定内存，不每帧日志。正常页只显示配置、实际尺寸与fps；实现级诊断放高级配置。保留连续唯一AU消费者及合并latest，不做无证据copy/native/FRAME线程优化。
+
+### 1920/60配置与周期指标候选交付（2026-12-10）
+
+已实施经理确认的两档：默认“清晰流畅 · 最长边1920 / 60fps / 8Mbps”，可选“稳定回退 · 最长边1280 / 30fps / 4Mbps”。连接开始前取frozen StreamSettings，逐项严格int与现有START范围检查；连接后锁定选择，request_capture只用该快照，非paired/后台操作中不再次START。程序测试中强改已禁用选择框也不会改变发给核心的快照。无自动降参/运行中重配置，无wire增量。
+
+新增ui/performance.py：不可变DecoderPerformance；Decoder新增performance_snapshot而保留旧stats tuple。累计记录取出AU、FFmpeg实际返回帧、转换后有效帧、decode调用/耗时、转换耗时及被覆盖的已解码图像数；不新增逐帧样本队列。阶段时长与本地解码快照用perf_counter_ns高精度单调计时，区间只在该时钟内相减；Windows初版monotonic_ns对短操作出现0，开发回归已暴露并改为高精度区间计时，不编造非零值。GUI呈现成功提交计数与调用区间耗时由GUI独占，不能称屏幕真实显示fps。
+
+已读取并对齐核心docs/v2-performance-plan.md实际NetworkMetrics/metrics_snapshot合同，接收/接纳fps、视频正文Mbps与背压/IDR请求增量按其sampled_at_ns/epoch/generation独立计算；不将该monotonic采样时间与Decoder perf_counter或手机PTS混减。Decoder窗口和网络窗口各只保留上一份快照、固定累计数；首样本/新epoch/新代际/dt<=0/计数下降标预热。每秒至多一次更新，不逐帧写统计日志。正常页仅显示实际有效尺寸、接收/解码/呈现调用fps；接纳/视频正文Mbps/背压请求变化、平均decode/转换/呈现耗时与固定诊断日志在高级配置。未获手机采集计数，不能以请求60或网络帧数冒称采集fps；停止保留最后摘要并标已停止。当前实现只有窗口速率与平均耗时，不声称已提供p50/p95/p99或端到端延迟。
+
+保留已验收唯一source消费者、无第二生产压缩FIFO、合并最新图像与会话token/授权门禁。没有减少像素copy、延迟RGB、调整线程/hwdec/native/YUV或改变超时/队列；因此不以暂无完整阶段吞吐证据为由先改热路径。1920请求仍以实际VideoConfig/解码有效尺寸为准，首次测试模拟860×1920只是合法示例，不承诺用户机短边860。
+
+开发自测命令同前UI全套：**30项通过、0跳过，7.820秒**。新增tests/test_ui_performance.py的6项覆盖两档参数真实送mock START、连接后快照锁定、类型/边界拒绝、frozen快照、假时钟速率/epoch及负增量预热、接收与接纳/解码/呈现计数分离、周期更新不写帧日志、真实NetworkMetrics字段展示，以及真实libx264 860×1920无B帧4AU解码/尺寸校验/非零高精度阶段耗时/仅一次合并ready。4帧源不构成持续60fps测试；原连续消费30/60突发、慢解码恢复、首帧顺序、扫码及关闭回归均仍通过。差异检查通过。
+
+交付文件：ui/decoder.py、ui/network_view.py、新增ui/performance.py、新增tests/test_ui_performance.py及本说明。无依赖更新，未修改network/Android，不启动产品入口/实际监听，不操作手机/旧ADB或当前成功窗口，不提交。候选待独立QA冻结复测后由经理统一载入；用户此前已确认断流/延迟改善，新1920/60动态稳定目标尚未验收。已知独立主窗退出协调问题继续保留。

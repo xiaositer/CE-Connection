@@ -73,6 +73,22 @@ class NetworkEvent:
     metadata: object
 
 
+@dataclass(frozen=True)
+class NetworkMetrics:
+    sampled_at_ns: int
+    epoch: int
+    generation: int
+    frames_received: int
+    frames_accepted: int
+    video_bytes_received: int
+    backpressure_events: int
+    idr_requests: int
+    idr_received: int
+    queued_au: int
+    queued_bytes: int
+    waiting_idr: int
+
+
 def valid_uuid(value):
     if not isinstance(value, str) or str(uuid.UUID(value)) != value:
         raise NetworkError('bad_frame')
@@ -100,12 +116,22 @@ class NetworkSession:
         self._idr_deadline = None
         self._keyframe_pending = None
         self._last_request = -10.0
+        self._metrics_epoch = 0
+        self._waiting_idr = False
         self._reset_diagnostics()
 
     def _reset_diagnostics(self):
+        with self._lock:
+            self._metrics_epoch += 1
+            self._frame_count = self._accepted_count = 0
+            self._video_bytes_received = self._backpressure_events = 0
+            self._idr_requests = self._idr_received = 0
+            self._generation = 0
+            self._waiting_idr = False
+            self._videos.clear()
         self._phase = 'tls_handshake'
         self._last_kind = 0
-        self._config_count = self._frame_count = self._accepted_count = 0
+        self._config_count = 0
         self._failure_point = 'none'
         self._end_reason = 'network'
         self._pending_bytes = self._buffered_bytes = 0
@@ -155,6 +181,15 @@ class NetworkSession:
     def take_video(self):
         with self._lock:
             return self._videos.popleft() if self._videos else None
+
+    def metrics_snapshot(self):
+        # At most three AUs: bounded work; no I/O, payload or identity exposed.
+        with self._lock:
+            return NetworkMetrics(time.monotonic_ns(), self._metrics_epoch,
+                                  self._generation, self._frame_count, self._accepted_count,
+                                  self._video_bytes_received, self._backpressure_events,
+                                  self._idr_requests, self._idr_received, len(self._videos),
+                                  sum(len(v.data) for v in self._videos), int(self._waiting_idr))
 
     def start_listening(self):
         if self._thread and self._thread.is_alive():
@@ -457,7 +492,8 @@ class NetworkSession:
                         self._phase = 'video_config'
                         self._video_config(obj, generation)
                     elif kind == 8:
-                        self._frame_count += 1
+                        with self._lock:
+                            self._frame_count += 1
                         self._phase = 'video_frame'
                         self._video_frame(payload, generation)
 
@@ -465,6 +501,8 @@ class NetworkSession:
         now = time.monotonic()
         if now - self._last_request >= 1:
             self._send(9, dict(session_id=self._peer.session_id, reason=reason), self._generation)
+            with self._lock:
+                self._idr_requests += 1
             self._last_request = time.monotonic()
             # The response window starts only after a request is actually sent.
             # Retries must never extend an already active recovery deadline.
@@ -496,10 +534,10 @@ class NetworkSession:
             raise NetworkError('bad_frame')
         if generation != self._generation:
             self._pts = -1
-        self._generation, self._config = generation, config
-        self._config_count += 1
-        self._waiting_idr = True
         with self._lock:
+            self._generation, self._config = generation, config
+            self._config_count += 1
+            self._waiting_idr = True
             self._videos.clear()
         self._event('video_config', config=config)
         self._request_keyframe('startup')
@@ -524,7 +562,10 @@ class NetworkSession:
         self._pts = pts
         need_request = False
         with self._lock:
+            self._video_bytes_received += len(payload)-9
+            self._idr_received += int(idr)
             if len(self._videos) >= 3 or sum(len(v.data) for v in self._videos)+len(payload)-9 > 8*1024*1024:
+                self._backpressure_events += 1
                 self._videos.clear()
                 self._waiting_idr = True
                 need_request = True

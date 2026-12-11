@@ -10,8 +10,9 @@ from PySide6.QtCore import QTimer, Qt, Signal, QObject
 from PySide6.QtGui import QPixmap
 from PySide6.QtNetwork import QNetworkInterface
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QFormLayout, QLineEdit,
-    QSpinBox, QPushButton, QLabel, QHBoxLayout, QFileDialog, QPlainTextEdit, QGroupBox, QCheckBox)
+    QSpinBox, QPushButton, QLabel, QHBoxLayout, QFileDialog, QPlainTextEdit, QGroupBox, QCheckBox, QComboBox)
 from .decoder import Decoder
+from .performance import StreamSettings, RateWindow, NetworkRateWindow
 from .pairing_qr import qr_image
 from ce_connection.network.pairing_qr import build_pairing_payload
 
@@ -81,7 +82,13 @@ class NetworkView(QWidget):
         self.stop_pending = False
         self.last_failure = None
         self.received_frames = 0
-        self.decoded_frames = 0
+        self.presented_calls = 0
+        self.present_ns = 0
+        self.active_settings = None
+        self.actual_size = None
+        self.rate_window = RateWindow()
+        self.network_rate_window = NetworkRateWindow()
+        self.metrics_due = 0
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("仅投屏 · USB 网卡上的 IP 接收；请手动启用手机 USB 网络共享"))
         self.advanced_toggle = QCheckBox("高级配置 / 手动配对兜底")
@@ -95,6 +102,10 @@ class NetworkView(QWidget):
         self.address = QLineEdit()
         self.address.setPlaceholderText("填写本机具体 USB 网卡 IPv4，不能填 0.0.0.0")
         basic_form.addRow("电脑 USB 网卡地址", self.address)
+        self.stream_preset = QComboBox()
+        self.stream_preset.addItem("清晰流畅 · 最长边1920 / 60fps / 8Mbps", StreamSettings(1920,60,8_000_000))
+        self.stream_preset.addItem("稳定回退 · 最长边1280 / 30fps / 4Mbps", StreamSettings(1280,30,4_000_000))
+        basic_form.addRow("投屏配置", self.stream_preset)
         layout.addLayout(basic_form)
         addresses = []
         for interface in QNetworkInterface.allInterfaces():
@@ -154,7 +165,11 @@ class NetworkView(QWidget):
         self.logs.setMaximumBlockCount(200)
         self.logs.setMaximumHeight(100)
         self.logs.setPlaceholderText("会话诊断：仅固定状态/错误码，不含配对材料或画面")
-        layout.addWidget(self.logs)
+        advanced_layout.addWidget(self.logs)
+        self.performance_label = QLabel("实际尺寸 — · 接收 — · 解码 — · 呈现调用 — fps")
+        layout.addWidget(self.performance_label)
+        self.stage_label = QLabel("等待性能采样")
+        advanced_layout.addWidget(self.stage_label)
         self.display = VideoDisplay("等待真实视频帧 · 仅投屏")
         self.display.dismissed.connect(self.stop_receiving)
         self.display.setWindowTitle("CE-Connection · 网络只读画面")
@@ -192,6 +207,7 @@ class NetworkView(QWidget):
         self.capture.setEnabled(idle and state == "paired")
         self.renew.setEnabled(idle and self.session is not None and state in ("listening", "stopped"))
         self.stop.setEnabled(idle and self.session is not None)
+        self.stream_preset.setEnabled(idle and self.session is None)
         for control in (self.address, self.port, self.certificate, self.private_key, self.identity_directory):
             control.setEnabled(idle and self.session is None)
 
@@ -215,6 +231,7 @@ class NetworkView(QWidget):
         self.last_failure = None
         self.clear_pairing()
         try:
+            self.active_settings = self.stream_preset.currentData().validate()
             address = str(ipaddress.IPv4Address(self.address.text().strip()))
             if address not in self.local_addresses or ipaddress.ip_address(address).is_unspecified or ipaddress.ip_address(address).is_multicast or address == '255.255.255.255':
                 raise ValueError()
@@ -230,6 +247,12 @@ class NetworkView(QWidget):
             options = self.backend.ListenOptions(bind_address=address, port=self.port.value(),
                 certificate=Path(self.certificate.text()), private_key=Path(self.private_key.text()))
             self.session = self.backend.NetworkSession(options)
+            self.rate_window = RateWindow()
+            self.network_rate_window = NetworkRateWindow()
+            self.presented_calls = 0
+            self.present_ns = 0
+            self.actual_size = None
+            self.metrics_due = 0
             self.decode_token = object()
             token = self.decode_token
             self.decoder = Decoder(source=self.session.take_video,
@@ -254,7 +277,15 @@ class NetworkView(QWidget):
         self.job("pairing", self.session.renew_pairing)
 
     def request_capture(self):
-        self.job("capture", lambda: self.session.request_start(max_size=1280, max_fps=30, bit_rate=4_000_000))
+        if self.session is None or self.worker is not None or self.closing or self.session.state != "paired":
+            return
+        try:
+            settings = self.active_settings.validate()
+        except (AttributeError, ValueError):
+            self.diagnostic("operation_failed", failure=True)
+            return
+        self.job("capture", lambda: self.session.request_start(max_size=settings.max_size,
+                 max_fps=settings.max_fps, bit_rate=settings.bit_rate))
 
     def clear_picture(self, reason="clear"):
         self.diagnostic(reason)
@@ -315,6 +346,7 @@ class NetworkView(QWidget):
                         return
                     self.decoder = None
                 self.session = None
+                self.performance_label.setText(self.performance_label.text() + "（已停止）")
                 if not self.last_failure:
                     self.status.setText("已停止接收")
             self.update_controls()
@@ -380,10 +412,7 @@ class NetworkView(QWidget):
                             self.diagnostic(data["state"])
                             self.clear_picture()
                 if self.decoder:
-                    consumed, decoded, generation, pts = self.decoder.stats()
-                    if consumed != self.received_frames and (self.received_frames == 0 or consumed // 30 != self.received_frames // 30):
-                        self.logs.appendPlainText(f"decoder_input count={consumed} g={generation} pts_us={pts} decoded={decoded}")
-                    self.received_frames = consumed
+                    self.update_performance()
             except Exception:
                 self.diagnostic("ui_adapter", failure=True)
                 self.stop_receiving()
@@ -419,12 +448,36 @@ class NetworkView(QWidget):
               and self.session is not None and self.session.state == "streaming"
               and (self.generation is None or picture[0] >= self.generation)):
             self.generation = picture[0]
-            self.decoded_frames += 1
-            if self.decoded_frames == 1 or self.decoded_frames % 30 == 0:
-                self.logs.appendPlainText(f"presented count={self.decoded_frames} size={picture[1].width()}x{picture[1].height()}")
+            started = time.perf_counter_ns()
             self.display.setPixmap(QPixmap.fromImage(picture[1]).scaled(self.display.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            self.presented_calls += 1
+            self.actual_size = (picture[1].width(), picture[1].height())
             self.display.show()
+            self.present_ns += time.perf_counter_ns() - started
             self.status.setText(f"已解码画面 {picture[1].width()}×{picture[1].height()} · 仅投屏")
+
+    def update_performance(self):
+        now = time.monotonic()
+        if now < self.metrics_due or self.decoder is None:
+            return
+        self.metrics_due = now + 1.0
+        result = self.rate_window.sample(self.decoder.performance_snapshot(), self.presented_calls, self.present_ns)
+        received = "—"
+        network_text = "接收统计预热中 / 不可用"
+        snapshot = getattr(self.session, "metrics_snapshot", None) if self.session else None
+        if snapshot is not None:
+            network = self.network_rate_window.sample(snapshot())
+            if network is not None:
+                received = f"{network[0]:.1f}"
+                network_text = f"接纳 {network[1]:.1f} AU/s · 视频正文 {network[2]:.2f} Mbps · 背压 +{network[3]} · IDR请求 +{network[4]}"
+        size = f"{self.actual_size[0]}×{self.actual_size[1]}" if self.actual_size else "—"
+        self.stage_label.setText(network_text)
+        if result is None:
+            self.performance_label.setText(f"实际尺寸 {size} · 接收 {received} · 解码/呈现调用预热中")
+            return
+        decoded, presented, decode_ms, convert_ms, present_ms = result
+        self.performance_label.setText(f"实际尺寸 {size} · 接收 {received} · 解码 {decoded:.1f} · 呈现调用 {presented:.1f} fps")
+        self.stage_label.setText(network_text + f"\n本机平均：解码 {decode_ms:.2f} ms · 转换 {convert_ms:.2f} ms · 呈现调用 {present_ms:.2f} ms；非端到端延迟")
 
     def shutdown(self):
         self.closing = True

@@ -8,6 +8,8 @@ import tempfile
 import time
 import unittest
 import uuid
+from dataclasses import FrozenInstanceError, fields
+import threading
 
 from ce_connection.network import ListenOptions, NetworkSession, ensure_identity
 from ce_connection.network.security import verify_certificate_pin
@@ -107,6 +109,71 @@ class TransportTests(unittest.TestCase):
     def test_auth_wrong_token_and_unauthenticated_media(self):
         self.assertEqual(self.auth('A'*26)[0],14)
         self.assertIsNone(self.server.take_video())
+
+    def test_performance_request_supported_without_wire_change(self):
+        self.auth()
+        self.wait_state('paired')
+        for values in [dict(max_size=1921),dict(max_fps=61),dict(bit_rate=20000001),
+                       dict(max_size=True),dict(max_fps=0),dict(bit_rate=99999)]:
+            with self.assertRaises(NetworkError):
+                self.server.request_start(**values)
+        self.server.request_start(max_size=1920,max_fps=60,bit_rate=8000000)
+        kind,message = self.receive()
+        self.assertEqual(kind,6)
+        self.assertEqual((message['max_size'],message['max_fps'],message['bit_rate']),(1920,60,8000000))
+
+    def test_metrics_snapshot_counters_recovery_and_epoch(self):
+        from ce_connection.network import NetworkMetrics
+        sid,_ = self.backpressure_request()
+        snap = self.server.metrics_snapshot()
+        self.assertIsInstance(snap,NetworkMetrics)
+        self.assertEqual((snap.frames_received,snap.frames_accepted),(5,4))
+        self.assertEqual((snap.video_bytes_received,snap.backpressure_events),(30,1))
+        self.assertEqual((snap.idr_requests,snap.idr_received),(2,1))
+        self.assertEqual((snap.queued_au,snap.queued_bytes,snap.waiting_idr),(0,0,1))
+        self.assertTrue(all(type(getattr(snap,f.name)) is int and getattr(snap,f.name)>=0 for f in fields(snap)))
+        with self.assertRaises(FrozenInstanceError):
+            snap.frames_received = 0
+        self.assertNotIn(self.info.token,repr(snap))
+        self.assertNotIn(self.info.certificate_sha256,repr(snap))
+        self.send(8,struct.pack('!QB',16475000000,1)+b'\0\0\0\1\x65\x01',1)
+        until=time.monotonic()+1
+        while self.server.metrics_snapshot().idr_received<2 and time.monotonic()<until:
+            time.sleep(.01)
+        after=self.server.metrics_snapshot()
+        self.assertEqual((after.frames_received,after.frames_accepted,after.video_bytes_received),(6,5,36))
+        self.assertEqual((after.idr_received,after.queued_au,after.queued_bytes,after.waiting_idr),(2,1,6,0))
+        self.assertGreater(after.sampled_at_ns,snap.sampled_at_ns)
+        self.server.take_video()
+        self.assertEqual(self.server.metrics_snapshot().queued_bytes,0)
+        self.client.close()
+        self.wait_state('listening')
+        self.info=self.server.renew_pairing()
+        self.seq=0
+        self.auth()
+        fresh=self.server.metrics_snapshot()
+        self.assertGreater(fresh.epoch,after.epoch)
+        self.assertEqual((fresh.frames_received,fresh.frames_accepted,fresh.video_bytes_received,
+                          fresh.backpressure_events,fresh.idr_requests,fresh.idr_received,fresh.generation),(0,0,0,0,0,0,0))
+
+    def test_concurrent_metrics_are_bounded_and_do_not_produce_events(self):
+        self.begin_static_stream()
+        self.server.drain_events()
+        observed=[]
+        def sample():
+            for _ in range(500):
+                observed.append(self.server.metrics_snapshot())
+        readers=[threading.Thread(target=sample) for _ in range(3)]
+        for reader in readers:
+            reader.start()
+        # Consumer and snapshots share only the bounded queue lock.
+        self.server.take_video()
+        for reader in readers:
+            reader.join(2)
+            self.assertFalse(reader.is_alive())
+        self.assertEqual(len(observed),1500)
+        self.assertTrue(all(0<=s.queued_au<=3 and 0<=s.queued_bytes<=8*1024*1024 for s in observed))
+        self.assertFalse(self.server.drain_events())
 
     def test_peer_codec_error_survives_final_stopped_event(self):
         self.auth()

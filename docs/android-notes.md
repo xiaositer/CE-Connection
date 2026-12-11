@@ -1,5 +1,30 @@
 # Android开发交付记录
 
+## 2026-12-10断流改善后的帧率/分辨率优化提案（未实施）
+
+经理转交用户最新实测：断流已修复、延迟降低；本节按此观察转入性能目标讨论，不将其扩写成独立QA全矩阵通过，也不因历史code5观测提案自动改包。目标尚由经理询问，本轮只读并写本文，不改已装code4、不构建、不操作手机。
+
+### 现有APK能否直接1920/60/8M
+
+**协议与APK现已接受，无需为传这些参数升级Android。** M1Client START严格范围max_size256–1920、max_fps1–60、bit_rate100000–20000000，因此1920/60/8000000合法。CaptureService直接取这些值配置尺寸与编码器；下一次经批准的正常新会话，PC发送相应START即可。当前PC UI request_capture仍写死1280/30/4M，需其文件负责人在目标确定后提供受控参数入口，不由Android对话越权修改。START不是运行中动态调参命令，既有会话不重复发START；停止/新配对与系统授权按现有生命周期，由经理/QA协调一次有明确目标的会话。
+
+max_size为长边上限，不等于固定1920×1080，也不会放大原本较小的屏幕。按实际朝向尺寸计算scale=min(1,maxSize/长边)，宽/高各向下取codec alignment，再校验areSizeAndRateSupported(width,height,fps)。因此必须用VIDEO_CONFIG的实际width/height确认，不能只看UI数字。当前只选首个硬件AVC Surface编码器；如果其caps不支持该尺寸/60，现逻辑会明确失败，不自动降分辨率/帧率或改用软件。caps只是声明约束，不是持续满速承诺；真实输出仍需测。
+
+仍保留Baseline/SPS66、MAX_B_FRAMES0、同代NAL/PTS/IDR门禁及全部安全超时。不能为60fps放宽这些条件，或把硬件支持“视频编码”当作该组合稳定输出保证。
+
+### 最小改进优先级与证据
+
+1. **P0：先用现有START表达用户确认目标，不先改App。** 把实际尺寸、codec名、输出/接收/解码/显示帧率分开；Screen静止时可变帧率低并不等于性能失败，使用相同持续变化的非敏感场景比较。若允许单变量诊断，可先比较相同分辨率30/60，或相同fps的尺寸档；若用户直接选1920/60/8M则标明多因素负载变化，不伪造单因素因果。
+2. **P1：若现有code4计数不足，先提最低开销数值观测，而非盲优化。** 建议每秒最多一条汇总：monotonic窗口毫秒、codec输出AU数/字节及其中NAL5数、丢弃/排队/完成写出数与字节、IDR输出/发送数、队列高水位/最老项年龄、主回调总时耗/最大值/有限桶估计p95。codec系统名及实际width/height、profile/B0、请求fps/码率、可取得的实际output format白名单字段只在起流时记一次，不dump整个format。不记帧/正文/token/pin，不逐帧打日志。输出计数/窗口时间给实际fps；flush完成仅是本端写出，不是远端显示。
+3. **P2：按测得瓶颈选唯一Android改动。** 当前MediaCodec回调在main Looper，先复制codec ByteBuffer→ByteArray，AnnexB转换/扫描，再在frame中复制到9字节前缀payload，finally释放codec buffer。若回调耗时/派发积压确实占满帧预算，再提专用codec线程/减少冗余扫描或有界复制方案；release后的codec ByteBuffer不得直接交异步writer，生命周期必须串行归属。未测前不宣称主线程必为瓶颈，也不一次上线程、池化与格式重构。
+4. **P2另一条件分支：若实际输入超过用户帧率目标造成无效负载，再评估显式最大输入fps。** 我们仅设KEY_FRAME_RATE提示，未设KEY_MAX_FPS_TO_ENCODER，所以30/60均不能当严格实测cap。既有固定scrcpy5.0.1源码研究表明其用后者做Surface输入上限、独立视频线程，另显式设priority/latency；这些公开MediaFormat key可做单变量兼容性试验，但不保证设备接受/有效，不因上游用了就全加。目标未定前不实现。
+
+帧预算参考：30fps约33.3ms/帧，60fps约16.7ms/帧；回调“最大/p95耗时+排队等待”比单看平均值更能说明是否吃掉预算。实际fps用单调时钟窗口统计，不把Android PTS直接与Windows墙钟相减。固定8M时60fps平均每帧位预算约为30fps的一半，提高分辨率/帧率不保证同时更清楚；4M只是平均目标生成量，writer本来无发送cap，不能把加码率叫网络提速。
+
+**成功/失败判据：** 在相同受控场景、实际尺寸达到用户目标的前提下，持续输出/显示更接近目标fps，延迟分布不恶化、无再次idr_deadline且恢复/退出仍正确，才支持该候选；只有设置被接受、瞬时fps高或主观更清楚均不足。若caps拒绝，明确报告实际codec/尺寸/请求组合，不偷偷降档；若更高目标导致排队或IDR恢复增多，回到对应瓶颈，不放大队列/超时掩盖。详细时长和安装/采证次数由经理与独立QA确定，本文不承诺未测指标。
+
+本轮未复做scrcpy源码研究或JVM探索，只核现有START/编码路径；未改冻结产品、协议或APK，哈希仍ef6687b3e9332a4ad8b0fb9a181343009cf0d57b76775e5a992194a44389f41c，未提交推送。
+
 ## 2026-12-10 IDR恢复链定位（code4不动，code5待协调）
 
 经理转交PC真实分支：idr_deadline、phase=video_frame、last_type11、configs1、frames_received371、accepted53、pending0、buffered0、PING/PONG各6、last_complete_age328ms；手机首错N_REMOTE_TIMEOUT。结合已加载冻结PC调用点约束（CONFIG/背压/已有期限重试），最初IDR已被接受、单CONFIG后再进入IDR等待，**本次发生过PC视频队列满后背压恢复等待**可据代码与事件确定。不能从这些数值断言3AU还是8MiB先满，也不能断言手机是否收到/执行请求或编码器是否产IDR；371-53不是318个已显示帧。

@@ -1,5 +1,11 @@
 # v2.0-M1 Windows网络后端交付（最新：2026-12-10）
 
+## 最新：1920/60/8M性能观测合同与候选
+
+用户实际确认上一轮断流修复、延迟降低，来源为用户实测；1920/60/8M性能尚未验收。本地e6146df祖先a3052de包含已通过修复，本轮保留。现有request_start参数范围已支持目标，不改wire/队列/超时。新增`NetworkSession.metrics_snapshot()->NetworkMetrics`，固定不可变非负整数快照，UI每秒delta，字段与精确口径见[v2-performance-plan.md](v2-performance-plan.md)；AU吞吐不等物理带宽、accepted不等解码/显示、不推算跨钟延迟。无逐帧事件/日志或secret。
+
+开发网络全套44通过、0跳过、44.924秒；transport24通过、32.791秒。候选冻结：session.py `8E6B68C9CC02848FA212295782CA39A0B7EF3A2E44D7B82202DA57CF6615E96B`；network/__init__.py `1FA5DBD1D4272BC94E467D87D6E24C8027B9D8FE320258394CA1A29107964E6F`；test_network_transport.py `D5A3D71F73E27EDE552B709575366C83845614639DF7A4F70AA2E4374DA71507`。待独立QA，不称实机60fps通过；无设备/系统设置/依赖/UI/Android改动，不提交。下方41项及hash为前批历史。
+
 ## 最新：IDR恢复计时局部修复候选（开发41项通过，待独立QA）
 
 本轮PC实机`idr_deadline/configs=1/received=371/accepted=53`且心跳正常，结合冻结源码调用点可确定首次IDR成功后发生PC网络队满/背压恢复；不是read_deadline/inbound_idle，也不能据此确定IDR迟到原因。详见[v2-idr-recovery-fix.md](v2-idr-recovery-fix.md)。

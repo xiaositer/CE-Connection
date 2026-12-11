@@ -2,6 +2,8 @@
 import re
 from collections import deque
 import threading
+import time
+from .performance import DecoderPerformance
 
 
 class Decoder:
@@ -11,6 +13,8 @@ class Decoder:
         self.notify = notify
         self.notification_pending = False
         self.consumed = self.decoded = 0
+        self.codec_frames = self.decode_calls = 0
+        self.decode_ns = self.convert_ns = self.overwritten_images = 0
         self.last_pts = self.last_generation = 0
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -63,6 +67,12 @@ class Decoder:
     def stats(self):
         with self.lock:
             return self.consumed, self.decoded, self.last_generation, self.last_pts
+
+    def performance_snapshot(self):
+        with self.lock:
+            return DecoderPerformance(time.perf_counter_ns(), self.epoch, self.last_generation,
+                self.consumed, self.codec_frames, self.decoded, self.decode_calls,
+                self.decode_ns, self.convert_ns, self.overwritten_images)
 
     def _notify(self):
         with self.lock:
@@ -129,18 +139,29 @@ class Decoder:
                     csd = config.csd
                 else:
                     csd = b""
+                started = time.perf_counter_ns()
                 frames = codec.decode(av.Packet(csd + video.data))
+                elapsed = time.perf_counter_ns() - started
+                with self.lock:
+                    self.decode_calls += 1
+                    self.decode_ns += elapsed
+                    self.codec_frames += len(frames)
                 for frame in frames:
                     if (frame.width, frame.height) != (video.config.width, video.config.height):
                         failure_code = "dimension_mismatch"
                         raise ValueError("Decoded dimensions differ from config")
+                    started = time.perf_counter_ns()
                     rgb = frame.reformat(format="rgb24")
                     image = QImage(bytes(rgb.planes[0]), rgb.width, rgb.height,
                                    rgb.planes[0].line_size, QImage.Format.Format_RGB888).copy()
                     rect = video.config.content_rect
                     image = image.copy(*rect)
+                    elapsed = time.perf_counter_ns() - started
                     with self.lock:
                         if epoch == self.epoch and not self.closed:
+                            self.convert_ns += elapsed
+                            if self.image is not None:
+                                self.overwritten_images += 1
                             self.image = (video.generation, image)
                             self.decoded += 1
                     self._notify()
