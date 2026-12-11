@@ -176,5 +176,3 @@ internal class UsbTls(private val usb: AccessoryIo, private val pin: String) : C
         synchronized(lock) { inbound.clear(); inboundBytes = 0; outbound = null; lock.notifyAll() }
     }
 }
-
-

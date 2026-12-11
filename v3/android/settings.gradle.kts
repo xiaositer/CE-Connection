@@ -5,4 +5,3 @@ dependencyResolutionManagement {
 }
 rootProject.name = "CEConnectionAoaV3"
 include(":app")
-

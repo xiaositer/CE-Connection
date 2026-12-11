@@ -102,7 +102,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 }
                 require(lastType == 4)
                 sessionId = V3Wire.uuid(auth, "session_id")
-                
+
                 val caps = auth.getJSONArray("control_capabilities"); require(caps.length() <= 2)
                 negotiated = (0 until caps.length()).map { caps.getString(it) }.toSet()
                 require(negotiated.all { it in setOf("aoa_keyboard", "aoa_mouse") })
@@ -347,8 +347,3 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
 }
 
 internal object ActiveConnection { @Volatile var client: AoaClient? = null }
-
-
-
-
-

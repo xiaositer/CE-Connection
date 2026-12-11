@@ -28,4 +28,3 @@ internal class Pairing private constructor(val channel: String, val pin: String,
         fun matches(pin: String, der: ByteArray) = MessageDigest.isEqual(pinBytes(pin), MessageDigest.getInstance("SHA-256").digest(der))
     }
 }
-

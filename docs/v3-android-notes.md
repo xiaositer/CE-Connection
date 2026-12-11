@@ -41,3 +41,15 @@
 - 编译警告：首轮两处WindowManager.defaultDisplay弃用警告；两轮均有现有SDK工具理解XML v3但见到v4的版本警告。没有为消警告安装/升级工具；无编译错误。
 
 **本轮不运行test/lint/JVM/模拟端，不安装或执行APK，不操作手机/ADB/驱动/网络；没有投屏、TLS互通、二维码实机、USB撤销、HID或1920/60性能通过结论。** APK仅作为已编译开发候选交经理和独立静态评审，用户恢复测试后再由QA安排安装/验证。build输出与报告忽略，不纳入源码提交；开发者未提交/推送。
+
+## 格式收尾后的最终产物（2026-12-11，覆盖前述包与清单摘要）
+
+按经理归档门禁仅清除AoaClient.kt:105、CaptureService.kt:153的尾空格，以及app/build.gradle.kts、AoaClient、CaptureService、MainActivity、Pairing、UsbTls、V3Wire、settings.gradle.kts的多余EOF空行。静态`git diff --ignore-all-space --ignore-blank-lines --exit-code`为0，确认无逻辑/依赖变更；`git diff --check`为0。没有改v2或他人文件，没有提交/推送。
+
+更新`v3/android/SOURCE-MANIFEST.sha256`的22项公开源码/配置原始文件哈希；新清单SHA256：`d90da2aefbc069e1434f64c3d05315d694ec3a40f7c46520630871a5597ca26f`。编译后逐项核验仍一致（SOURCE_MANIFEST_UNCHANGED）。
+
+仅再执行一次既有`build-local.ps1`离线assembleDebug，session43572取得exit0，`v3/android/.reports/assemble-format.log`记载BUILD SUCCESSFUL in2m30s，33 tasks（4 executed/29 up-to-date）。保留两处defaultDisplay弃用及现有SDK XML版本警告，不升级工具或更改依赖。
+
+最终APK绝对路径仍为`D:\CE-Connection\v3\android\app\build\outputs\apk\debug\app-debug.apk`，大小**3193613 bytes**；最终SHA256为 **`93a5f49d3e61f5feb08b3cf77f79f349d8ed3823b5d6b57460baed1d94863e8b`**。上一包`f0ead416...`为格式清理前历史产物，不再作为最终安装候选。aapt元数据仍为`com.ceconnection.aoa` / `0.1.0-AOA` / code1 / min33 / target34，label CE v3 AOA。apksigner核验exit0、APK Signature Scheme v2=true；调试证书SHA256不变：`0d5b4a97d4a8613bd99e81f00de1b6bdfa517146b460de3b858b036f19deeb0d`。包元数据/签名日志为`.reports/aapt-format.log`、`.reports/apksigner-format.log`。
+
+本次仍未执行test/lint/JVM/模拟、App运行、安装、手机/ADB/驱动/系统网络操作。仅格式与编译产物同步，不产生功能/性能/独立QA通过结论。产物及日志继续被忽略；源清单可入库，源码和APK在此再次冻结，交经理单独提交格式修正，不重写已有历史。

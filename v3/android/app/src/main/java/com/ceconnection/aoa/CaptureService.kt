@@ -150,7 +150,7 @@ class CaptureService : Service() {
                 override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) { trace("S_CODEC_ERROR"); stopReason = "error"; end() }
                 override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
                     if (ending) return
-                   
+
                     var failed = false
                     if (!getSystemService(PowerManager::class.java).isInteractive || getSystemService(KeyguardManager::class.java).isKeyguardLocked) { stopReason = "locked"; end(); return }
                     try {
@@ -229,6 +229,3 @@ class CaptureService : Service() {
     }
     override fun onDestroy() { handler.post { end() }; super.onDestroy() }
 }
-
-
-

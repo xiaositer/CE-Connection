@@ -13,4 +13,3 @@ internal object V3Wire {
     fun falseValue(json: JSONObject, key: String) = StrictJson.falseValue(json, key)
     fun emptyArray(json: JSONObject, key: String) = StrictJson.emptyArray(json, key)
 }
-
