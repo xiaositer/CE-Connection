@@ -52,7 +52,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         usb = getSystemService(UsbManager::class.java)
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(28, 28, 28, 28) }
-        layout.addView(TextView(this).apply { text = "CE v3 AOA · 0.1.0\nUSB 配件连接，无需 IP。每次共享都需系统授权。" })
+        layout.addView(TextView(this).apply { text = "CE v3 AOA · 0.1.1\nUSB 配件连接，无需 IP。每次共享都需系统授权。" })
         text = TextView(this); layout.addView(text)
         fun button(label: String, action: () -> Unit) { layout.addView(Button(this).apply { text = label; setOnClickListener { action() } }) }
         button("扫码连接") {

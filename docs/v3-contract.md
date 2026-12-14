@@ -88,3 +88,9 @@ start预检固定错误：identity_files/identity_permissions/identity_id/identi
 操作阶段仍为 `usb_open`。控制传输明确 NO_DEVICE 才映射 `usb_disconnected`，权限和超时沿用原码，其余控制错误为 `usb_control`。仅请求 53 若遇旧句柄 NO_DEVICE，继续在原 10 秒窗口内核对同 bus、完整端口链和唯一的 18d1:2d00/2d01，绝不重发 53。未重现则保留断开错误。新设备仍需类别、接口、端点、通道和 TLS 配对校验。
 
 重枚举后绕过旧展示缓存读取一次有界 PnP 快照。仅当双方签名唯一且该根设备唯一 MI00 的 ProblemCode 为 28、INF 与 Service 均空时返回 `usb_driver_missing`，不使用 MI01 推断。快照不可用或不确定时仍由原 USB 校验决定。无自动安装或驱动修改。
+
+## 2026-12-14 协议超时诊断增量
+
+本地 error/stopped 继续提供 phase、failure_point、last_message_type、pending_bytes（目标长度）、buffered_bytes、last_complete_age_ms、configs、帧数及双向 ping/pong 计数。新增 read_stage（none/header/body）、rx_messages、tx_messages、rx_plain_bytes、rx_polls_expired，分别记录读位置、收齐消息数、成功发出消息数、收到的协议明文字节总量和短轮询超时次数。只记录固定枚举和计数，不记录内容。UI 可按 operation=protocol、phase、failure_point、read_stage 区分 hello/auth 首头、部分头、待正文、inbound_idle、idr_deadline 和总 auth_deadline。错误通知前冻结首错快照。
+
+TLS 完成后 HELLO 和 AUTH 各自等待新头，头和正文各限 5 秒，鉴权总计 10 秒不续期。已认证后空闲按 6 秒完整消息判定，2 秒心跳；已开始的部分头或正文限 5 秒。跨包残留按新头计时。wire、IDR 期限、认证和安全限制不变。

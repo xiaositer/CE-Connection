@@ -255,6 +255,56 @@ class QrStateChecks(unittest.TestCase):
         self.assertTrue(self.view.qr.pixmap().isNull())
         self.assertEqual(self.view.manual.toPlainText(),'')
 
+    def test_timeout_diagnostics_survive_stop_and_disconnect(self):
+        self.connect()
+        data=dict(code='timeout',operation='protocol',phase='awaiting_projection',
+                  failure_point='inbound_idle',last_message_type=5,configs=0,
+                  frames_received=0,frames_accepted=0,rx_ping=1,rx_pong=2,
+                  tx_ping=3,tx_pong=4,pending_bytes=0,buffered_bytes=8,last_complete_age_ms=5012,
+                  read_stage='header',rx_messages=7,tx_messages=9,rx_plain_bytes=1024,
+                  rx_polls_expired=41,token='DO-NOT-LOG')
+        self.view.session.state='stopped'
+        self.view.session.drain_events=lambda:[NS(kind='error',metadata=data),
+            NS(kind='status',metadata={'state':'stopped'}),
+            NS(kind='stopped',metadata={'failure_point':'none','phase':'paired'})]
+        self.view.tick()
+        self.view.disconnect_session()
+        self.wait(lambda:self.view.worker is None)
+        for text in (self.view.status.text(),self.view.logs.toPlainText()):
+            for key,value in data.items():
+                if key not in ('code','operation','token'):self.assertIn(f'{key}={value}',text)
+            self.assertNotIn('DO-NOT-LOG',text)
+        self.assertFalse(self.view.capture.isEnabled())
+
+    def test_diagnostic_fields_reject_untrusted_values(self):
+        from .window import diagnostic_fields
+        self.assertEqual(diagnostic_fields(dict(origin='DO-NOT-LOG',phase='x'*200,
+            failure_point=['auth_deadline'],tx_ping=True,rx_ping=-1,rx_pong=2**80,
+            last_message_type=256,frames_received='0',payload=b'fake')), '')
+        self.assertIn('origin=peer',diagnostic_fields(dict(origin='peer')))
+        for stage in ('none','header','body'):
+            self.assertEqual(diagnostic_fields(dict(read_stage=stage)),f'read_stage={stage}')
+        self.assertEqual(diagnostic_fields(dict(read_stage='SECRET',rx_messages=True,
+            tx_messages=-1,rx_plain_bytes=2**64,rx_polls_expired='42')), '')
+
+    def test_pairing_requires_explicit_start_and_blocks_duplicate(self):
+        self.connect()
+        calls=[]
+        self.view.session.request_start=lambda **settings:calls.append(settings)
+        self.view.session.state='paired'
+        self.view.handle_event(NS(kind='paired',metadata={}))
+        self.view.update_controls()
+        self.assertTrue(self.view.capture.isEnabled())
+        self.assertEqual(calls,[])
+        self.view.capture.click()
+        self.wait(lambda:self.view.worker is None)
+        self.view.handle_event(NS(kind='status',metadata={'state':'paired'}))
+        self.assertFalse(self.view.capture.isEnabled())
+        self.view.start_capture()
+        self.assertEqual(calls,[dict(max_size=1920,max_fps=60,bit_rate=8000000)])
+        self.assertIn('ui_start_queued',self.view.logs.toPlainText())
+        self.assertIn('手机确认',self.view.status.text())
+
     def test_new_core_errors_and_operation_are_preserved_safely(self):
         for code in ('identity_files','identity_permissions','identity_id','identity_certificate','tls_context','usb_hub','usb_internal','usb_control'):
             self.view.fail(code,'usb_open')

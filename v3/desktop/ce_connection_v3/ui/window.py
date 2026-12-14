@@ -45,6 +45,33 @@ ERRORS = {
 }
 
 
+DIAGNOSTIC_ENUMS = {
+    'read_stage': frozenset(('none','header','body')),
+    'failure_point': frozenset(('none','auth_deadline','read_deadline','idr_deadline','inbound_idle',
+        'peer_eof','remote_error','config_state','config_same_generation_changed','video_state',
+        'frame_flags','idr_flag_mismatch','pts_regression')),
+    'phase': frozenset(('tls_handshake','hello','auth','paired','awaiting_projection','remote_stop',
+        'video_config','video_frame','waiting_idr','streaming')),
+    'origin': frozenset(('local_validation','peer')),
+}
+DIAGNOSTIC_COUNTS = ('rx_messages','tx_messages','rx_plain_bytes','rx_polls_expired',
+    'last_message_type','configs','frames_received','frames_accepted',
+    'pending_bytes','buffered_bytes','rx_ping','rx_pong','tx_ping','tx_pong','last_complete_age_ms')
+
+
+def diagnostic_fields(data):
+    fields=[]
+    for key,allowed in DIAGNOSTIC_ENUMS.items():
+        value=data.get(key)
+        if type(value) is str and len(value)<=40 and value in allowed:
+            fields.append(f'{key}={value}')
+    for key in DIAGNOSTIC_COUNTS:
+        value=data.get(key)
+        if type(value) is int and 0<=value<=(255 if key=='last_message_type' else 2**63-1):
+            fields.append(f'{key}={value}')
+    return ' '.join(fields)
+
+
 class Notices(QObject):
     frame = Signal(object)
 
@@ -58,6 +85,7 @@ class AoaWindow(QMainWindow):
         self.closing = self.close_ready = self.stop_pending = False
         self.accepting = self.control_allowed = False
         self.capabilities = frozenset()
+        self.capture_queued = False
         self.device_cache = ()
         self.generation = None
         self.token = None
@@ -178,7 +206,7 @@ class AoaWindow(QMainWindow):
         self.connect_button.setEnabled(idle and self.session is None and self.devices.currentData() is not None)
         self.disconnect_button.setEnabled(idle and self.session is not None)
         self.renew.setEnabled(idle and self.session is not None and not self.stop_pending and state in ('connecting','awaiting_app','awaiting_tls'))
-        self.capture.setEnabled(idle and state=='paired')
+        self.capture.setEnabled(idle and not self.capture_queued and not self.stop_pending and state=='paired')
         self.control.setEnabled(idle and state=='streaming' and bool(self.capabilities))
         self.control.setToolTip('仅支持已协商能力；AOA1或手机未授权时不可用。坐标精度未验证。')
         if self.session and state=='streaming' and not self.capabilities:
@@ -234,7 +262,7 @@ class AoaWindow(QMainWindow):
         if device is None or self.session or self.worker:return
         self.settings=self.preset.currentData().validate()
         directory=Path(self.identity.text())
-        self.stop_pending=False;self.last_error=None
+        self.stop_pending=False;self.last_error=None;self.capture_queued=False
         def connect():
             from ce_connection_v3.protocol.certificates import ensure_identity
             cert,key,_=ensure_identity(directory)
@@ -276,7 +304,7 @@ class AoaWindow(QMainWindow):
         self.clear_pairing('正在刷新二维码，旧码已失效');self.job('pairing',self.session.renew_pairing)
 
     def start_capture(self):
-        if not self.session or self.worker or self.session.state!='paired':return
+        if not self.session or self.worker or self.capture_queued or self.stop_pending or self.session.state!='paired':return
         settings=self.settings.validate()
         self.job('capture',lambda:self.session.request_start(max_size=settings.max_size,max_fps=settings.max_fps,bit_rate=settings.bit_rate))
 
@@ -354,7 +382,11 @@ class AoaWindow(QMainWindow):
         return True
     def handle_event(self,event):
         data=event.metadata
-        if event.kind=='paired':self.clear_pairing('已配对，二维码已消费');self.status.setText('已配对，请请求手机屏幕授权。')
+        if event.kind=='paired':
+            self.clear_pairing('已配对，二维码已消费')
+            self.logs.appendPlainText('paired')
+            if not self.last_error and not self.capture_queued:
+                self.status.setText('已配对，请点击“请求手机屏幕授权”。')
         elif event.kind=='video_config':
             config=data.get('config')
             if config is not None:
@@ -363,6 +395,11 @@ class AoaWindow(QMainWindow):
                 self.accepting=True;self.frame_ready(self.token)
         elif event.kind in ('error','stopped'):
             if event.kind=='error':self.fail(data.get('code'),data.get('operation'))
+            details=diagnostic_fields(data)
+            if details:
+                self.logs.appendPlainText(event.kind+' '+details)
+                if event.kind=='error':
+                    self.status.setText(self.status.text()+'\n'+details)
             self.stop_pending=True;self.token=None
             if self.decoder:self.decoder.suspend()
             self.disable_control(notify_core=False)
@@ -392,7 +429,8 @@ class AoaWindow(QMainWindow):
                 'awaiting_tls':'等待手机扫码确认并建立安全连接…','paired':'已配对，请请求屏幕共享授权。',
                 'awaiting_projection':'请在手机确认本次屏幕共享。','starting':'等待首个真实视频帧…',
                 'streaming':'正在接收 AOA 视频。','stopping':'正在释放会话资源…','stopped':'会话已停止。'}
-            if type(state) is str and state in messages and not self.last_error:self.status.setText(messages[state])
+            if type(state) is str and state in messages and not self.last_error:
+                if state!='paired' or not self.capture_queued:self.status.setText(messages[state])
             if data.get('projection_granted') is False:
                 stale=state in ('paired','awaiting_projection') and reason=='none' and self.session.state=='streaming'
                 if not stale:self.disable_control(notify_core=False);self.clear_frame()
@@ -434,6 +472,10 @@ class AoaWindow(QMainWindow):
                     self.presented=self.present_ns=0;self.actual_size=None;self.metrics_due=0
                     self.decoder=Decoder(source=self.session.take_video,notify=lambda:self.notice.frame.emit(token))
                     if not self.show_pairing(value):self.disconnect_session()
+            elif kind=='capture':
+                self.capture_queued=True
+                self.logs.appendPlainText('ui_start_queued')
+                self.status.setText('已请求屏幕共享，请在手机确认授权。')
             elif kind=='pairing':
                 if not self.show_pairing(value):self.disconnect_session()
             elif kind=='disconnect':

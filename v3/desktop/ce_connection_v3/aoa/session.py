@@ -143,6 +143,9 @@ class AoaSession:
             self._videos.clear()
         self._phase = 'tls_handshake'
         self._last_kind = 0
+        self._read_stage = 'none'
+        self._rx_messages = self._rx_plain_bytes = self._rx_polls_expired = 0
+        self._out_sequence = 0
         self._config_count = 0
         self._failure_point = 'none'
         self._end_reason = 'network'
@@ -153,6 +156,9 @@ class AoaSession:
     def _diagnostics(self):
         # Fixed metadata only: never include payloads, tokens, pins or frame bytes.
         return dict(phase=self._phase, last_message_type=self._last_kind,
+                    read_stage=self._read_stage, rx_messages=self._rx_messages,
+                    tx_messages=self._out_sequence, rx_plain_bytes=self._rx_plain_bytes,
+                    rx_polls_expired=self._rx_polls_expired,
                     configs=self._config_count, frames_received=self._frame_count,
                     frames_accepted=self._accepted_count, failure_point=self._failure_point,
                     pending_bytes=self._pending_bytes, buffered_bytes=self._buffered_bytes,
@@ -428,6 +434,7 @@ class AoaSession:
             code = code if code in allowed else 'internal'
             if code=='hid_release_failed':
                 self._cleanup_failed = True
+            first_error = self._diagnostics()
             if tls_ready and not self._quit.is_set():
                 try:
                     self._send(14,dict(code=code if code in ('version','auth','expired','busy','bad_frame',
@@ -435,7 +442,7 @@ class AoaSession:
                 except Exception:
                     pass
             if not self._quit.is_set():
-                self._event('error',code=code,operation=operation,**self._diagnostics())
+                self._event('error',code=code,operation=operation,**first_error)
         except (ValueError,KeyError,TypeError,struct.error):
             self._end_reason = 'error'
             self._event('error',code='bad_frame',origin='local_validation',**self._diagnostics())
@@ -472,6 +479,7 @@ class AoaSession:
 
     def _serve(self, remote):
         self._phase = 'hello'
+        self._read_stage = 'header'
         self._out_sequence = 0
         self._generation = 0
         self._config = None
@@ -485,6 +493,7 @@ class AoaSession:
         header = None
         authenticated = False
         now = time.monotonic()
+        self._last_complete_at = now
         auth_deadline, read_deadline, last_rx, last_ping = now + 10, now + 5, now, now
         stop_deadline = None
         self._socket.settimeout(.1)
@@ -530,8 +539,10 @@ class AoaSession:
                     self._failure_point = 'peer_eof'
                     return
             except socket.timeout:
+                self._rx_polls_expired += 1
                 continue
-            if not incoming and header is None:
+            self._rx_plain_bytes += len(chunk)
+            if authenticated and not incoming and header is None:
                 read_deadline = time.monotonic() + 5
             incoming.extend(chunk)
             self._buffered_bytes = len(incoming)
@@ -546,6 +557,7 @@ class AoaSession:
                     self._buffered_bytes = len(incoming)
                     kind, generation, length = header
                     self._last_kind = kind
+                    self._read_stage = 'body'
                     # Reject forbidden directions/state before accepting a body.
                     if kind not in ((1,) if stage == 'hello' else (3,) if stage == 'auth' else (5, 7, 8, 10, 11, 12, 13, 14, 16)):
                         raise NetworkError('bad_state')
@@ -560,6 +572,10 @@ class AoaSession:
                 header, sequence = None, sequence + 1
                 last_rx = time.monotonic()
                 self._last_complete_at = last_rx
+                self._read_stage = 'header'
+                self._rx_messages += 1
+                # A coalesced partial next header must not inherit this body's clock.
+                read_deadline = last_rx + 5
                 obj = None if kind == 8 else decode_json(payload)
                 if stage == 'hello':
                     caps = obj.get('control_capabilities')
@@ -575,6 +591,8 @@ class AoaSession:
                         raise NetworkError('bad_frame')
                     self._send(2, dict(version='3.0-AOA-M1', server_id=self._server_id, auth_method='one_time_token',
                                        max_json_bytes=16384, max_video_bytes=4194304, heartbeat_ms=2000))
+                    if not incoming:
+                        read_deadline = time.monotonic() + 5
                     stage = 'auth'
                     self._phase = 'auth'
                 elif stage == 'auth':

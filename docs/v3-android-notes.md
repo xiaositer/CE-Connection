@@ -53,3 +53,13 @@
 最终APK绝对路径仍为`D:\CE-Connection\v3\android\app\build\outputs\apk\debug\app-debug.apk`，大小**3193613 bytes**；最终SHA256为 **`93a5f49d3e61f5feb08b3cf77f79f349d8ed3823b5d6b57460baed1d94863e8b`**。上一包`f0ead416...`为格式清理前历史产物，不再作为最终安装候选。aapt元数据仍为`com.ceconnection.aoa` / `0.1.0-AOA` / code1 / min33 / target34，label CE v3 AOA。apksigner核验exit0、APK Signature Scheme v2=true；调试证书SHA256不变：`0d5b4a97d4a8613bd99e81f00de1b6bdfa517146b460de3b858b036f19deeb0d`。包元数据/签名日志为`.reports/aapt-format.log`、`.reports/apksigner-format.log`。
 
 本次仍未执行test/lint/JVM/模拟、App运行、安装、手机/ADB/驱动/系统网络操作。仅格式与编译产物同步，不产生功能/性能/独立QA通过结论。产物及日志继续被忽略；源清单可入库，源码和APK在此再次冻结，交经理单独提交格式修正，不重写已有历史。
+
+## 2026-12-14 USB 读阻塞修复候选 code2
+
+code1 在 UsbTls.pump 完成握手并通知 awaitReady 后，可在 AoaClient 提交 HELLO 之前进入 receiveInput → usb.read。即使 writer 已提交 outbound 并 notifyAll，正在执行 Os.read 的同一个线程也不能同时 wrap。PC 在握手后等 HELLO，认证前的 read_deadline 为 5 秒。相同调度问题也能影响 AUTH、主动 PING 和 PONG。poll 的 10ms 只约束 poll，不能保证后续 read 的返回时间。此为静态可证的线程依赖，尚无本机内核阻塞栈或 PC 首错证明本次实机命中。operation=protocol 还包括 auth_deadline、inbound_idle 和 idr_deadline。
+
+code2 将读取交给独立 USB reader，按需发起一个读取并只交接一块最多 16384 字节的密文。TLS 仍由一个线程处理，等待输入时释放锁，writer 提交后唤醒，不再等待下一次 USB 输入才能发送。USB 写仍有原 watchdog，未改变 wire、pin、token、时限或视频参数。厂商阻塞读能否被 close 及时取消、投屏吞吐和实机效果仍待验证。
+
+离线 assembleDebug exit 0，1m43s，日志 v3/android/.reports/assemble-code2.log。包 package: name='com.ceconnection.aoa' versionCode='2' versionName='0.1.1-AOA' platformBuildVersionName='14' platformBuildVersionCode='34' compileSdkVersion='34' compileSdkVersionCodename='14'。APK 位于 D:\CE-Connection\v3\android\app\build\outputs\apk\debug\app-debug.apk ，大小 3194201 bytes，SHA256 45A5D25E52EF3843F2514D028D888687181338ADA90D076B83379E706F1C5FD9 。apksigner verify exit 0，Signer #1 certificate SHA-256 digest: 0d5b4a97d4a8613bd99e81f00de1b6bdfa517146b460de3b858b036f19deeb0d 。源码清单 SHA256 C8D83D263564B96BB83C3D5F05AD278D5E87C9939F865C044804EC55347C6E9E 。此包替代此前 code1 作为待测候选。
+
+仅做静态检查、编译及包核验，未操作手机或运行端到端测试。QA 请在同一 PC 版本和 USB 拓扑下记录 phase、failure_point、last_type、buffered_bytes、双方心跳计数，确认 HELLO/AUTH、待授权期间持续双向心跳、授权后 CONFIG/IDR 首帧及停止后重连。若仍失败，保留首错和手机固定阶段码，不记录配对正文。
