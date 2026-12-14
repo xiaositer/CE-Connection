@@ -29,3 +29,25 @@
 真实项目隔离入口 `pythonw -m ce_connection_v3` 已启动，launcher2420/实际32388；主窗标题`CE-Connection · AOA v3（开发版，未测试）`，Responding=true、stderr为空。仅启动主窗，没有生成二维码或开始会话。新进程环境中指定局部libusb路径，未改全局PATH。初次进程基线查询无符合的旧CE进程，未关闭其他程序。
 
 当前仅APK安装前置问题未解决：经理已请用户检查手机安装许可。等待该信息后再安排侧载及AOA切换；不反复推送、不将安装等待当AOA失败。后续屏幕共享/配件许可/控制许可均由用户明确操作。
+
+## 用户操作后：误选 USB hub 与二维码现场
+
+经理转交用户截图：选择项为VID05e3/PID0626、bus2/ports2，二维码区显示等待文字，底部tls错误。该截图是用户来源，不冒充QA直接读取当前窗口内容。
+
+只读PnP确认该设备为“通用 SuperSpeed USB 集线器”，服务USBHUB3、CompatibleId `USB\USB30_HUB`，不是OnePlus。手机仍是22d9/2765、OEM复合模式。原实际PID32388/launcher2420未变且响应，stdout/stderr均0字节；证据pnp-user-selection.json、hub-class.json、process-user-selection.json。未向hub发送51/52/53/HID请求，也未重启/切换USB模式或ADB。
+
+按computer-use技能使用官方@oai/sky，node_repl初始化因windows sandbox setup refresh错误退出。未绕过注入或内存读取，故不能恢复当前进程session.state、错误栈或高级日志；界面tls文本只能依据用户截图记录。只读代码显示error/stopped处理会clear_pairing，说明失败后二维码被清有实现路径，但不足单独判定这轮异常细节。
+
+仅固定假数据离线二维码检查：260字节六字段JSON经真实build/parse/qr_image路径，exit0、解析往返一致、QImage非空292×292且黑白像素存在。未保存真实token/QR或手机画面，未进行独立扫码解码；该结果只证明此固定输入下渲染路径能产生图像，不是当前进程的二维码/配对成功。
+
+经理已将设备筛选与错误/配对状态问题交原开发。QA未修改产品，暂不对正在变化候选正式回归；等待最终冻结。手机安装许可信息仍未返回，不能假定APK已安装，不再安装/推文件或切AOA。
+
+## 新截图后的当前 AOA 重枚举与命名证据
+
+用户新增反馈列表全是VID/PID、无法识别手机；经理转交新截图选择22d9/2765、bus1/ports1并出现usb_disconnected。随后本QA只读PnP核查发现状态已变化：**当前手机为18d1/2d01 AOA composite，serial6723adef**；本QA没有发51/52/53或操作用户GUI，模式变化具体触发操作不在本QA直接证据内。
+
+当前父节点服务usbccgp、OK，位置 `PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(1)`；MI01 ADB Interface仍WINUSB/OK。MI00真实名称为Android Accessory Interface，Class/Service为空、Status Error。额外只读属性确认 **ProblemCode=28、DriverInfPath=null**，硬件ID `USB\VID_18D1&PID_2D01&MI_00`（REV0510），兼容class_ff/subclass_ff/prot00。因此AOA重枚举已成立，而数据接口缺驱动是可定位的后续阻塞；未证明bulk/TLS可用。
+
+fixture保存 `pnp-identification.json`，含本机相关节点FriendlyName/Class/Service/InstanceId/Parent/LocationPaths；hub对应PCI0D00/USB2，服务USBHUB3，不应作为可连接手机。`accessory-interface-problem.json`保存问题码/硬件与兼容ID。当前OEM MTP节点已不在，不能把旧MTP友好名当成新配件节点原生名称，或未经匹配伪造营销型号。
+
+当前ADB没有运行，本轮未为包查询重启ADB；用户尚未回答安装许可，因此此刻com.ceconnection.aoa是否已安装仍未知，先前“未安装”只是当时有界查询的历史事实。未改驱动、重装APK、再发USB请求或重启窗口。开发正在修友好候选识别及失败状态，QA仅保存新证据，等待冻结后独立验证；不执行正在变化代码的正式回归。

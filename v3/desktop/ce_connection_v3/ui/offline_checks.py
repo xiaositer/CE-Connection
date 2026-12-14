@@ -1,0 +1,255 @@
+"""Explicit offline regression entry. Fixed dummy secrets, no USB or GUI display."""
+import os
+os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
+import time
+import threading
+from pathlib import Path
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+import segno
+from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+from ce_connection_v3 import protocol
+from ce_connection_v3.aoa import DeviceInfo, DeviceSelector, PairingInfo, NetworkError, NetworkMetrics
+from .window import AoaWindow
+from .qr_image import qr_image
+
+DUMMY=PairingInfo('00000000-0000-4000-8000-000000000003','a'*64,'A'*26,120)
+
+
+class FakeSession:
+    def __init__(self,options):
+        self.options=options
+        self.state='awaiting_app'
+        self.renewals=0
+    def start(self):return DUMMY
+    def renew_pairing(self):
+        self.renewals+=1
+        return PairingInfo(DUMMY.channel_id,DUMMY.certificate_sha256,'B'*26,120)
+    def take_video(self):return None
+    def drain_events(self):return []
+    def release_inputs(self):pass
+    def close(self,timeout=3):self.state='stopped'
+    def metrics_snapshot(self):return NetworkMetrics(time.monotonic_ns(),1,0,0,0,0,0,0,0,0,0,0)
+
+
+class QrStateChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
+    def setUp(self):
+        self.api=NS(DeviceSelector=DeviceSelector,SessionOptions=lambda **kw:NS(**kw),
+            AoaSession=FakeSession,enumerate_devices=lambda **kw:(
+                DeviceInfo(0x05e3,0x0626,2,(2,),9,False,'usb_hub','USB Hub','unknown','unknown'),
+                DeviceInfo(0x22d9,0x2765,1,(1,),0,True,'protocol_probe_required','NE2210','phone_candidate','pnp_topology'),
+                DeviceInfo(1,2,3,(3,),0,True,'protocol_probe_required','Network adapter','unknown','unknown'),
+                DeviceInfo(3,4,3,(4,),0,True,'protocol_probe_required','Bluetooth','unknown','unknown')))
+        self.view=AoaWindow(self.api,protocol)
+        self.view.timer.stop();self.view.keepalive.stop()
+    def wait(self,predicate):
+        deadline=time.monotonic()+3
+        while time.monotonic()<deadline:
+            self.view.tick();self.app.processEvents()
+            if predicate():return
+            time.sleep(.005)
+        self.fail('offline UI worker timeout')
+    def tearDown(self):
+        self.view.closing=True;self.view.disconnect_session()
+        self.wait(lambda:self.view.close_ready)
+    def connect(self):
+        self.view.refresh_devices()
+        self.wait(lambda:self.view.worker is None)
+        self.view.devices.setCurrentIndex(1)
+        with patch('ce_connection_v3.protocol.certificates.ensure_identity',
+                   return_value=(Path('fake-cert'),Path('fake-key'),Path('fake-id'))):
+            self.view.connect_device()
+            self.wait(lambda:self.view.worker is None)
+        self.assertFalse(self.view.qr.pixmap().isNull())
+    def test_real_segno_qimage_pixels_no_serializer(self):
+        payload=protocol.build_pairing_payload(DUMMY,expires_at_unix_ms=2000000000000)
+        with patch.object(segno.QRCode,'save',side_effect=AssertionError('No serialization')):
+            image=qr_image(payload)
+        self.assertFalse(image.isNull())
+        self.assertEqual(image.width(),image.height())
+        self.assertEqual(image.width()%4,0)
+        self.assertTrue(all(image.pixelColor(x,0).name()=='#ffffff' for x in range(image.width())))
+        self.assertTrue(any(image.pixelColor(x,y).name()=='#000000' for y in range(16,image.height()-16,4) for x in range(16,image.width()-16,4)))
+    def test_only_unique_identified_phone_is_preselected_not_connected(self):
+        self.view.refresh_devices();self.wait(lambda:self.view.worker is None)
+        self.assertEqual(self.view.devices.count(),2)
+        self.assertIn('NE2210',self.view.devices.currentText())
+        self.assertNotIn('VID',self.view.devices.currentText())
+        self.assertEqual(self.view.devices.currentData().vid,0x22d9)
+        self.assertTrue(self.view.connect_button.isEnabled())
+        self.assertIsNone(self.view.session)
+        self.view.show_other.setChecked(True)
+        self.assertEqual(self.view.devices.count(),5)
+        self.view.devices.setCurrentIndex(1) # hub row, displayed but not connectable
+        self.assertIsNone(self.view.devices.currentData())
+        self.assertFalse(self.view.connect_button.isEnabled())
+
+    def test_same_model_multiple_phones_require_explicit_choice(self):
+        phones=(DeviceInfo(1,1,1,(1,),0,True,'protocol_probe_required','NE2210','phone_candidate','pnp_topology'),
+                DeviceInfo(1,1,1,(2,),0,True,'protocol_probe_required','NE2210','phone_candidate','pnp_topology'))
+        self.api.enumerate_devices=lambda **kw:phones
+        self.view.refresh_devices();self.wait(lambda:self.view.worker is None)
+        self.assertIsNone(self.view.devices.currentData())
+        self.assertFalse(self.view.connect_button.isEnabled())
+        self.assertEqual(self.view.status.text(),self.view.device_hint.text())
+        self.assertIn('请明确选择',self.view.status.text())
+        self.assertNotIn('点击连接',self.view.status.text())
+        self.assertIn('设备 1',self.view.devices.itemText(1))
+        self.assertIn('设备 2',self.view.devices.itemText(2))
+        self.view.devices.setCurrentIndex(2)
+        self.assertEqual(self.view.devices.currentData().ports,(2,))
+        self.assertIsNone(self.view.session)
+
+    def test_no_metadata_and_untrusted_names_do_not_become_phone_identity(self):
+        unknown=DeviceInfo(0x22d9,0x2765,1,(1,),0,True,'protocol_probe_required',
+                           '<b>NE2210</b>\u202e\n','unknown','unknown')
+        self.api.enumerate_devices=lambda **kw:(unknown,)
+        self.view.refresh_devices();self.wait(lambda:self.view.worker is None)
+        self.assertEqual(self.view.devices.count(),1)
+        self.assertIn('未能识别',self.view.device_hint.text())
+        self.assertEqual(self.view.status.text(),self.view.device_hint.text())
+        self.assertNotIn('点击连接',self.view.status.text())
+        self.assertNotIn('稍后',self.view.device_hint.text())
+        self.assertFalse(self.view.connect_button.isEnabled())
+        self.view.show_other.setChecked(True)
+        self.assertEqual(self.view.devices.count(),2)
+        self.assertIsNone(self.view.devices.currentData())
+        label=self.view.devices.itemText(1)
+        self.assertNotIn('<',label);self.assertNotIn('\u202e',label);self.assertNotIn('\n',label)
+        self.assertIn('未识别',label)
+        self.view.devices.setCurrentIndex(1)
+        self.assertEqual(self.view.devices.currentData(),DeviceSelector(unknown.vid,unknown.pid,unknown.bus,unknown.ports))
+        self.assertTrue(self.view.connect_button.isEnabled())
+        self.assertIsNone(self.view.session)
+
+    def test_cold_identification_waits_only_in_worker_and_populates_once(self):
+        entered=threading.Event();release=threading.Event();calls=[]
+        original=self.api.enumerate_devices
+        def identify(*,wait_for_metadata=False):
+            calls.append((wait_for_metadata,threading.current_thread() is threading.main_thread()))
+            entered.set()
+            if not release.wait(2):raise AssertionError('offline fixture not released')
+            return original()
+        self.api.enumerate_devices=identify
+        self.view.refresh_devices()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.app.processEvents()
+            self.assertIn('正在识别',self.view.device_hint.text())
+            self.assertFalse(self.view.connect_button.isEnabled())
+            self.assertFalse(self.view.refresh.isEnabled())
+            self.assertIsNotNone(self.view.worker)
+        finally:release.set()
+        self.wait(lambda:self.view.worker is None)
+        self.assertEqual(calls,[(True,False)])
+        self.assertIn('NE2210',self.view.devices.currentText())
+        self.assertIsNone(self.view.session)
+
+    def test_wpd_only_is_portable_candidate_and_not_preselected(self):
+        device=DeviceInfo(1,2,1,(1,),0,True,'protocol_probe_required',
+                          'NE2210','portable_candidate','pnp_topology')
+        self.api.enumerate_devices=lambda **kw:(device,)
+        self.view.refresh_devices();self.wait(lambda:self.view.worker is None)
+        self.assertEqual(self.view.devices.count(),2)
+        self.assertIn('便携设备候选',self.view.devices.itemText(1))
+        self.assertNotIn('手机候选',self.view.devices.itemText(1))
+        self.assertIsNone(self.view.devices.currentData())
+        self.assertIn('相机',self.view.device_hint.text())
+        self.assertIsNone(self.view.session)
+
+    def test_connect_renew_uses_real_qr_payload(self):
+        self.connect()
+        parsed=protocol.parse_pairing_payload(self.view.manual.toPlainText())
+        self.assertEqual(parsed.channel_id,DUMMY.channel_id)
+        self.assertEqual(parsed.token,'A'*26)
+        self.assertTrue(self.view.renew.isEnabled())
+        self.view.renew_pairing()
+        self.assertTrue(self.view.qr.pixmap().isNull())
+        self.wait(lambda:self.view.worker is None)
+        self.assertEqual(protocol.parse_pairing_payload(self.view.manual.toPlainText()).token,'B'*26)
+    def test_terminal_error_invalidates_qr_and_renew(self):
+        self.connect()
+        self.view.session.state='stopped'
+        self.view.handle_event(NS(kind='error',metadata={'code':'tls'}))
+        self.view.update_controls()
+        self.assertTrue(self.view.qr.pixmap().isNull())
+        self.assertEqual(self.view.manual.toPlainText(),'')
+        self.assertFalse(self.view.renew.isEnabled())
+        self.assertIn('失效',self.view.qr.text())
+        self.assertIn('[tls]',self.view.status.text())
+        self.assertNotIn('证书校验失败',self.view.status.text())
+        self.assertTrue(self.view.decoder.paused)
+        self.assertIsNone(self.view.token)
+    def test_qr_errors_are_distinct_and_no_secret_is_echoed(self):
+        with patch.object(protocol,'build_pairing_payload',side_effect=ValueError('FAKE-SECRET')):
+            self.assertFalse(self.view.show_pairing(DUMMY))
+        self.assertEqual(self.view.last_error,'qr_payload')
+        with patch('ce_connection_v3.ui.window.qr_image',side_effect=RuntimeError('FAKE-SECRET')):
+            self.assertFalse(self.view.show_pairing(DUMMY))
+        self.assertEqual(self.view.last_error,'qr_render')
+        self.assertEqual(self.view.deadline,0)
+        self.assertEqual(self.view.manual.toPlainText(),'')
+        self.assertNotIn('FAKE-SECRET',self.view.logs.toPlainText()+self.view.status.text())
+    def test_application_inactive_is_clearing_not_generation_error(self):
+        self.connect()
+        self.view.application_state(Qt.ApplicationState.ApplicationInactive)
+        self.assertTrue(self.view.qr.pixmap().isNull())
+        self.assertEqual(self.view.manual.toPlainText(),'')
+        self.assertIsNone(self.view.last_error)
+        self.assertIn('已隐藏',self.view.qr.text())
+    def test_worker_error_preserves_fixed_code(self):
+        def denied():raise NetworkError('usb_permission')
+        self.view.job('connect',denied)
+        self.wait(lambda:self.view.worker is None)
+        self.assertEqual(self.view.last_error,'usb_permission')
+        self.assertFalse(self.view.renew.isEnabled())
+
+
+    def test_identified_accessory_with_unavailable_interface_is_visible_but_blocked(self):
+        accessory=DeviceInfo(0x18d1,0x2d01,1,(1,),0,True,'protocol_probe_required',
+                             'Android Accessory Interface','android_accessory','pnp_topology',driver_status='missing')
+        self.api.enumerate_devices=lambda **kw:(accessory,)
+        self.view.refresh_devices();self.wait(lambda:self.view.worker is None)
+        self.assertIn('Android Accessory Interface',self.view.devices.currentText())
+        self.assertNotIn('NE2210',self.view.devices.currentText())
+        self.assertIsNone(self.view.devices.currentData())
+        self.assertFalse(self.view.connect_button.isEnabled())
+        self.assertIn('AOA数据接口驱动未准备',self.view.devices.currentText())
+        self.assertIn('驱动',self.view.device_hint.text())
+        self.assertEqual(self.view.status.text(),self.view.device_hint.text())
+        self.assertIn('连接已禁用',self.view.status.text())
+        self.assertNotIn('点击连接',self.view.status.text())
+        self.assertNotIn('管理流程',self.view.status.text())
+        self.assertIsNone(self.view.session)
+
+    def test_refresh_failure_does_not_leave_identifying_label(self):
+        def unavailable(**kw):raise NetworkError('usb_unavailable')
+        self.api.enumerate_devices=unavailable
+        self.view.refresh_devices();self.wait(lambda:self.view.worker is None)
+        self.assertIn('识别失败',self.view.device_hint.text())
+        self.assertNotIn('正在识别',self.view.devices.currentText())
+        self.assertFalse(self.view.connect_button.isEnabled())
+        self.assertEqual(self.view.last_error,'usb_unavailable')
+
+    def test_expiry_clears_qr_and_manual_payload(self):
+        self.connect()
+        self.view.deadline=time.monotonic()-1
+        self.view.tick()
+        self.assertTrue(self.view.qr.pixmap().isNull())
+        self.assertEqual(self.view.manual.toPlainText(),'')
+        self.assertIn('已过期',self.view.qr.text())
+
+    def test_new_core_errors_and_operation_are_preserved_safely(self):
+        for code in ('identity_files','identity_permissions','identity_id','identity_certificate','tls_context','usb_hub','usb_internal'):
+            self.view.fail(code,'usb_open')
+            self.assertEqual(self.view.last_error,code)
+        self.view.fail('usb_internal','usb_open')
+        self.assertIn('operation=usb_open',self.view.logs.toPlainText())
+        self.view.fail('tls','FAKE-SECRET')
+        self.assertNotIn('FAKE-SECRET',self.view.logs.toPlainText()+self.view.status.text())
+
+if __name__=='__main__':unittest.main()

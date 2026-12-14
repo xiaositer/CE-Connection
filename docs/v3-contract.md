@@ -59,7 +59,19 @@ AOA2 endpoint0请求54注册、56描述符、57报告、55注销；键盘ID1为8
 
 公开入口：`from ce_connection_v3.aoa import AoaSession,SessionOptions,DeviceSelector,enumerate_devices`；协议模型与QR从`ce_connection_v3.protocol`导出。
 
-- `enumerate_devices()->tuple[DeviceInfo,...]`：显式用户动作才调用，不安装驱动。
+- `enumerate_devices(*,wait_for_metadata=False)->tuple[DeviceInfo,...]`：显式用户动作才调用，不安装驱动。默认不等待元数据；UI后台刷新传`wait_for_metadata=True`，单次等待最多8秒，禁止在GUI线程等待。
+
+2026-12-11实机首错后的最小增量：DeviceSelector保持原4字段不变。DeviceInfo新增必需`device_class:int, eligible:bool, eligibility_reason:str`，不默认为已证Android；enumerate_devices只读描述符并过滤class9 Hub，class9判定函数为eligible=false/reason=usb_hub；descriptor非法为usb_descriptor；其他为eligible=true/reason=protocol_probe_required，只表示允许用户明确选择后探测，**不是已确认Android/AOA**，不采用厂商白名单。UI不得默认自动选首设备、不得允许Hub连接；核心BulkTransport.open在51之前独立重复拒绝Hub，防止绕过UI。首请求51未返回合法1/2不发52/53。
+
+友好名称增量（仅显示，不改变DeviceSelector）：DeviceInfo再加`display_name:str,device_kind:str,identification_confidence:str`，默认`未知设备/unknown/unknown`。device_kind仅`android_accessory/portable_candidate/phone_candidate/unknown`；confidence仅`usb_descriptor/pnp_topology/unknown`。18d1:2d00/1的描述符可标Android Accessory；其他必须唯一匹配present-only PnP的VID/PID+USB物理端口链，且该签名在libusb/PnP两边都唯一，才用PnP名；同签名多bus/控制器/多个根设备一律unknown，不拿bus号猜Windows控制器。WPD子设备证据仅标portable_candidate（便携设备候选，也可能相机），不称Android手机；只有明确Android命名证据且无WPD优先项时可标phone_candidate，仍不证明AOA。名称保留NE2210等系统值，不造营销名；仅名称不判手机。名称最长80字符，去控制/格式字符、合并空白，仅纯文本显示；禁止执行/作为命令参数或匹配选择器。
+
+Windows 在同一 Python 环境的独立子进程中用原生 SetupAPI 只读采集一次快照。SetupDiGetClassDevsW 使用 DIGCF_PRESENT 和 DIGCF_ALLCLASSES，最多枚举 4096 个节点，仅保留 USB/WPD 的名称、类型、HardwareIds、LocationPaths、父子关系及下述驱动属性，最多 1024 条、2 MiB。无需 PowerShell；不读用户数据/USB字符串、不open设备或发vendor请求。后台单次子进程限6秒，缓存30秒，同一时间只允许一个metadata worker。默认枚举不等待，未就绪先unknown；UI后台等待模式在一次刷新中最多等8秒以取得元数据，失败/超时降级unknown并明确提示，不要求用户猜测是否需第二次刷新。不会在GUI线程阻塞或自动重复循环。PnP快照与libusb非原子，仍需连接前唯一选择器+类别检查，友好名不替代身份/配对。
+
+设备处于 AOA 模式时，不能沿用旧OEM名称。DeviceInfo额外`driver_status:str='unknown'`，仅`missing/bound/unknown`；present-only快照追加ProblemCode/DriverInfPath/Service，只对唯一匹配AOA根设备的MI00数据接口判断：28且INF/Service空→missing；0且有INF/Service→bound（仅绑定存在，不保证libusb可打开）；其他unknown。MI01 ADB永不作为bulk驱动依据。唯一匹配的MI00 FriendlyName优先作为配件名，例如Android Accessory Interface，禁止贴旧NE2210。UI若missing应提示“AOA数据接口驱动未准备”，禁止盲连接，由经理另行安排精确驱动准备；核心不改驱动，不发51/52/53来填补metadata。原四字段选择器仍不变。
+
+冷启动衔接最终合同：`enumerate_devices(*,wait_for_metadata=False)`保持默认不等；**UI后台刷新使用wait_for_metadata=True，GUI线程禁止调用等待模式**，一次最多等待8秒（PnP subprocess实际限6秒），只读描述符枚举一次、等待既有metadata任务，不重新探测USB。`from ce_connection_v3.aoa import metadata_status`返回固定pending/ready/unavailable，仅内存，不触发刷新。UI任务开始显示“正在识别设备”，完成后一次显示候选或明确“设备识别未完成/不可用，请查看高级候选”，不要把pending隐藏成无设备、不要自动选择首项。极端情况下8秒后仍pending，可仅轮询内存状态并在完成时做一次后台刷新，不无界USB重枚举。
+
+start预检固定错误：identity_files/identity_permissions/identity_id/identity_certificate/tls_context，均不含路径/密钥/证书正文或底层异常；无worker创建就失败，不能映射为已发生TLS握手。worker.error新增operation固定枚举usb_open/awaiting_app/tls_handshake/protocol，未知USB阶段错误为usb_internal，仅握手阶段异常才为tls。UI需按白名单显示/保留，不能dump exception。二维码空白不证明算法失败：后台/失焦按安全设计清除secret须单独判断。
 - `DeviceSelector(vid:int,pid:int,bus:int,ports:tuple[int,...])`：唯一物理路径；拒绝无拓扑。
 - `SessionOptions(certificate:Path,private_key:Path,selector:DeviceSelector)`；`AoaSession(options)`。
 - `start()->PairingInfo(channel_id,certificate_sha256,token repr隐藏,expires_in_seconds=120)`：返回当前QR资料，worker切换/握手；`renew_pairing()`未认证时刷新；`state`只读。

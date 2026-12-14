@@ -28,6 +28,21 @@ class DeviceInfo:
     pid: int
     bus: int | None
     ports: tuple[int, ...]
+    device_class: int
+    eligible: bool
+    eligibility_reason: str
+    display_name: str = '未知设备'
+    device_kind: str = 'unknown'
+    identification_confidence: str = 'unknown'
+    driver_status: str = 'unknown'
+
+
+def descriptor_eligibility(device_class):
+    if type(device_class) is not int or not 0<=device_class<=255:
+        return False,'usb_descriptor'
+    if device_class==9:
+        return False,'usb_hub'
+    return True,'protocol_probe_required'
 
 
 def _library():
@@ -39,11 +54,17 @@ def _library():
         raise NetworkError('usb_unavailable') from None
 
 
-def enumerate_devices():
+def enumerate_devices(*, wait_for_metadata=False):
     core,_ = _library()
     try:
-        return tuple(DeviceInfo(d.idVendor,d.idProduct,d.bus,tuple(d.port_numbers or ()))
-                     for d in core.find(find_all=True))
+        devices = tuple(DeviceInfo(d.idVendor,d.idProduct,d.bus,tuple(d.port_numbers or ()),
+                                d.bDeviceClass,*descriptor_eligibility(d.bDeviceClass))
+                     for d in core.find(find_all=True) if d.bDeviceClass!=9)
+        from .metadata import enrich_devices
+        try:
+            return enrich_devices(devices,wait=wait_for_metadata)
+        except Exception:
+            return devices
     except Exception:
         raise NetworkError('usb_unavailable') from None
 
@@ -84,6 +105,9 @@ class BulkTransport:
             self.device = self._find(accessory=True)
         if self.device is None:
             raise NetworkError('usb_disconnected')
+        eligible,reason = descriptor_eligibility(self.device.bDeviceClass)
+        if not eligible:
+            raise NetworkError(reason)
         already_accessory = self.device.idVendor==0x18d1 and self.device.idProduct in (0x2d00,0x2d01)
         if already_accessory and not allow_existing:
             raise NetworkError('usb_replug_required')

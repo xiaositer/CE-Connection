@@ -1,4 +1,42 @@
-# v3 Windows核心交付记录（2026-12-11）
+# v3 Windows 核心交付记录
+
+## 2026-12-14 冻结候选，待独立 QA 复测
+
+针对两次冷启动超时，改用同一 Python 环境的子进程，通过原生 SetupAPI 一次取得当前在场设备信息集，只读筛选 USB/WPD 节点及指定属性。最多枚举 4096 个节点，保留 1024 条记录，输出上限 2 MiB。单个后台任务，子进程限 6 秒，缓存 30 秒。默认枚举不等待，UI 后台使用 `enumerate_devices(wait_for_metadata=True)` 最多等待 8 秒，失败降级为未知。
+
+开发只读 PnP 采样用时 0.125 秒，共 14 条记录。用快照提供的端口链 (13,) 构造描述符后匹配到 OnePlus 10 Pro，WPD 仅标为 `portable_candidate`。旧端口链 (1,) 未匹配。本次没有通过 libusb 核实当前总线和端口，未打开 USB、发送设备请求或更改驱动。实际 UI 候选显示和连接仍待 QA 核实。
+
+离线自测 15 项通过，0 跳过，耗时 0.012 秒。新增覆盖单次有界子进程、端口变化和 pythonw 同环境解释器选择。以下保留 12 月 11 日各阶段记录。
+
+## 2026-12-11 冷启动衔接
+
+最终冷启动衔接候选：UI后台`enumerate_devices(wait_for_metadata=True)`最多8秒等待同一个metadata任务（子进程限6秒），默认调用仍不等；metadata_status为纯内存pending/ready/unavailable，不触发USB或PnP。UI需识别中→完成一次刷新，不靠用户第二次猜，也不无限重枚举。WPD现在portable_candidate，不是已证Android；phone_candidate仅明确Android命名候选，Accessory为描述符确认。精确枚举/字段以后附合同最后增量为准。最终离线**12通过、0跳过、0.010s、exit0**，包含fake完成等待、不重新枚举及之前安全回归；未运行真实PnP/USB/产品，未改驱动或提交。下文10/11项为中间批次。
+
+## 历史：友好设备元数据候选（离线11项通过，待QA）
+
+新增aoa/metadata.py：present-only PnP固定脚本后台收集名称/类型/HardwareIds/LocationPaths/父子关系，一次最多1024项/2MiB输出、8秒超时、30秒缓存、同一进程最多一个worker。仅在用户刷新枚举时触发，不在导入时读系统；初次未就绪即unknown，失败降级，不阻塞libusb枚举。开发本轮未实际执行该脚本，Windows实际映射待QA验证。
+
+DeviceInfo追加display_name/device_kind/identification_confidence，默认未知。签名VID/PID+USB端口链在两边都必须唯一；同签名多bus/host controller或多PnP根节点拒绝匹配。USBROOT/PCI路径只用于PnP辨别，未把libusb bus号硬等同Windows控制器。子设备经最多8层parent链匹配，WPD仅标portable_candidate，无WPD且有明确Android命名证据时可标phone_candidate，型号照系统值显示，不按VID推营销型号；18d1:2d00/1独立标AndroidAccessory。所有名称去Unicode控制/格式字符、合并空白、限80字符，只用于纯文本，不能作命令/连接选择器。
+
+DeviceSelector四字段及Hub过滤/51前硬拒保留，未知设备仍是高级候选，不让所有非Hub默认叫Android。metadata无USB open/vendor请求/USB字符串读取、无ADB、无全局修改，UI应显式选设备，不按名称自动绑定。
+
+离线测试aoa/tests/test_metadata.py与test_preflight.py共**10通过、0跳过、0.011s、exit0**：虚构VID的WPD型号、跨控制器/多bus歧义、非手机/无匹配、Accessory描述符、字符清理、无PnP子进程，以及前轮5项安全回归。USB库、真实PnP读取与USB worker均未执行；不是实际NE2210识别/驱动/配对成功。核心只改自有文件，UI负责友好列表与分组，经理协调统一载入，不提交。
+
+QA阶段更新已读固定文件：当前18d1:2d01同拓扑，MI00 Android Accessory Interface的ProblemCode28、INF/Service空，MI01 ADB正常不证明bulk可用。metadata额外只读这三项，只对唯一根设备MI00判driver_status=missing/bound/unknown，优先真实配件名，绝不沿用旧OEM的NE2210。UI据missing禁盲连/提示精确数据接口驱动未准备；核心不操作驱动或发新请求。新增离线MI00缺驱动/ADB正常对照，首轮fake接口ID位置写错导致1失败，已修fixture为真实USB实例ID形状；最终**11通过、0跳过、0.012s、exit0**。上述10项是中间批次，最终11项含前轮回归；真实PnP刷新仍待QA。已AOA识别只用descriptor/PnP，不为命名再探51/52/53。
+
+## 最新：首次运行故障候选（开发离线5项通过，待独立QA）
+
+已读qa-v3-runtime-2026-12-11.md：真实手机22d9:2765 bus1/ports1仍OEM模式，释放本项目ADB占用后51返回0200（QA证据）；经理转交所选05e3:0626 bus2/ports2为“通用SuperSpeed USB集线器”，不是手机。没有对Hub运行新请求。截图空QR/tls不足证明二维码算法或真实握手失败；窗口失活会清QR亦须由UI区分。
+
+发现并修正核心缺口：枚举原未区分Hub且open无前置类别拒绝；现在DeviceInfo带class/eligible/reason，class9标不可选，open独立在任何51前拒绝。其他设备仍须用户明确选手机，再合法GET_PROTOCOL确认，不按OnePlus白名单猜测。start身份/context细分固定预检码；worker未知异常不再把USB阶段一律标tls，附固定operation。未降低ACL/证书或TLS校验，没有改手机/驱动、UI或既有成功配置。
+
+新增`protocol/identity.py`与`aoa/tests/test_preflight.py`；测试完全mock USB库/设备/worker，不读取真实身份或产生密钥。4项0.005s/exit0：Hub零vendor调用、非白名单枚举eligibility、预检异常不启worker、DummyContext下仅生成/解析QR输入JSON（未生成QR图/未建TLS）。执行隔离v3/.venv unittest discover该单目录，不运行实机/模拟传输。此为本轮新授权离线开发自测，下面原交付“未测试”是历史状态；仍不称独立QA或实机成功。真实产品已由QA运行，核心开发未探测/重启它。
+
+最终收束增量：enumerate显式过滤class9；DeviceSelector四字段不变，非hub仍仅protocol_probe_required。增加fake USB open未知异常用例，确认usb_internal/operation=usb_open而非tls，且异常正文不泄露。最终同一离线目录**5项通过、0跳过、0.010s、exit0**，替代前述4项批次；未改变QR算法。QA独立dummy二维码292×292非空是经理转交证据，与核心仅JSON用例分开，不冒称本次实际扫码成功或已捕获原异常栈。
+
+交UI固定新错误码：`usb_hub,usb_internal,identity_files,identity_permissions,identity_id,identity_certificate,tls_context`；新operation字段仅`usb_open,awaiting_app,tls_handshake,protocol`。不回显任意异常；首次身份生成ensure_identity若自身失败仍沿UI固定internal处理，本文没有声称已覆盖或复现该现场错误。
+
+UI协调增量以合同为准：白名单新错误码/operation，明确禁选Hub、不默认首选设备、失活清码与生成失败分别文案。核心不代改UI；经理统一交QA加载候选，旧运行进程不会热更新。
 
 ## 实际状态
 

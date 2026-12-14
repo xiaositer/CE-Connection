@@ -15,6 +15,7 @@ import uuid
 from ..protocol.security import OneTimeToken, certificate_sha256
 from ..protocol.wire import HEADER, NetworkError, decode_json, encode, integer, nal_types, validate_header
 from ..protocol.certificates import verify_private_permissions
+from ..protocol.identity import prepare_context
 from .usb import BulkTransport, DeviceSelector
 from .tls import BioTLS
 from .hid import HidDevices, keyboard_bytes, mouse_bytes
@@ -207,17 +208,7 @@ class AoaSession:
             raise NetworkError('busy')
         if not isinstance(self.options.selector,DeviceSelector):
             raise NetworkError('usb_topology')
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.options |= ssl.OP_NO_COMPRESSION | ssl.OP_NO_TICKET
-        context.num_tickets = 0
-        verify_private_permissions(Path(self.options.certificate).parent,
-                                   [Path(self.options.certificate), Path(self.options.private_key)])
-        context.load_cert_chain(str(self.options.certificate), str(self.options.private_key))
-        der = ssl.PEM_cert_to_DER_cert(Path(self.options.certificate).read_text())
-        self._fingerprint = certificate_sha256(der)
-        identity_file = Path(self.options.certificate).parent / 'server-id'
-        self._server_id = valid_uuid(identity_file.read_text().strip())
+        context,self._fingerprint,self._server_id = prepare_context(self.options.certificate,self.options.private_key)
         self._context = context
         if not self._known_accessory:
             self._channel_id = str(uuid.uuid4())
@@ -395,6 +386,7 @@ class AoaSession:
 
     def _run(self):
         tls_ready = False
+        operation = 'usb_open'
         cleanup_ok = True
         try:
             self._reset_diagnostics()
@@ -403,6 +395,7 @@ class AoaSession:
             self._known_accessory = True
             self._hid = HidDevices(self._bulk)
             self._set_state('awaiting_app')
+            operation = 'awaiting_app'
             # User permissions/scanning do not consume the five-second TLS window.
             while not self._quit.is_set():
                 with self._lock:
@@ -418,10 +411,12 @@ class AoaSession:
             else:
                 return
             self._set_state('awaiting_tls')
+            operation = 'tls_handshake'
             self._socket = BioTLS(self._context,self._bulk)
             self._socket.incoming.write(first)
             self._socket.do_handshake()
             tls_ready = True
+            operation = 'protocol'
             self._serve('usb')
         except NetworkError as exc:
             self._end_reason = 'user' if self._quit.is_set() else 'error'
@@ -429,7 +424,7 @@ class AoaSession:
             allowed = {'version','auth','expired','busy','bad_frame','bad_state','limit','unsupported',
                        'codec','timeout','internal','usb_unavailable','usb_ambiguous','usb_topology',
                        'usb_permission','usb_disconnected','usb_descriptor','usb_timeout','usb_cancelled',
-                       'usb_replug_required','hid_release_failed','tls'}
+                       'usb_replug_required','usb_hub','hid_release_failed','tls'}
             code = code if code in allowed else 'internal'
             if code=='hid_release_failed':
                 self._cleanup_failed = True
@@ -440,13 +435,14 @@ class AoaSession:
                 except Exception:
                     pass
             if not self._quit.is_set():
-                self._event('error',code=code,**self._diagnostics())
+                self._event('error',code=code,operation=operation,**self._diagnostics())
         except (ValueError,KeyError,TypeError,struct.error):
             self._end_reason = 'error'
             self._event('error',code='bad_frame',origin='local_validation',**self._diagnostics())
         except Exception:
             self._end_reason = 'error'
-            self._event('error',code='tls' if not tls_ready else 'internal',**self._diagnostics())
+            self._event('error',code='tls' if operation=='tls_handshake' else 'usb_internal' if operation in ('usb_open','awaiting_app') else 'internal',
+                        operation=operation,**self._diagnostics())
         finally:
             if self._quit.is_set() and self._end_reason=='network':
                 self._end_reason = 'user'
