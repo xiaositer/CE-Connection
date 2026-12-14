@@ -82,3 +82,9 @@ start预检固定错误：identity_files/identity_permissions/identity_id/identi
 控制关闭幂等：空闲重复release/remote false/STATUS false不回发CONTROL_SET(false)，只在真实已请求/授权/注册输入状态向关闭转换时通知；等待用户grant时普通STATUS false不取消未完成启用意图，真正共享撤销/CONTROL_STATE false仍撤销。输入队列里的启用可取消，不存在隐式恢复。stopped.metadata.resources_released仅表示PC核心本地清理结果，新增peer_resources_released bool只在预期stopping阶段收到手机STOPPED且resources_released严格true时置true；缺失/false报bad_frame，非预期STOPPED报bad_state。不能把本地关闭当手机已确认释放；UI/Decoder清理仍由UI负责人管理。
 
 依赖声明PyUSB1.3.1、cryptography51.0.1及沿用v2 UI声明PySide6-Essentials6.12.1/PyAV19.0.2/segno1.6.6；libusb需项目本地合法分发DLL并另审版本/许可证/驱动。本轮不安装，未来只能v3/.venv隔离，不用root v2.venv安装v3依赖。核心不依赖v2运行时，复用逻辑以隔离源码副本实现，v2不变。当前合同为并行开发基线，不代表编译/运行/QA通过，跨端黄金报文与实机均未执行。
+
+## 2026-12-14 USB 打开错误与切换核验增量
+
+操作阶段仍为 `usb_open`。控制传输明确 NO_DEVICE 才映射 `usb_disconnected`，权限和超时沿用原码，其余控制错误为 `usb_control`。仅请求 53 若遇旧句柄 NO_DEVICE，继续在原 10 秒窗口内核对同 bus、完整端口链和唯一的 18d1:2d00/2d01，绝不重发 53。未重现则保留断开错误。新设备仍需类别、接口、端点、通道和 TLS 配对校验。
+
+重枚举后绕过旧展示缓存读取一次有界 PnP 快照。仅当双方签名唯一且该根设备唯一 MI00 的 ProblemCode 为 28、INF 与 Service 均空时返回 `usb_driver_missing`，不使用 MI01 推断。快照不可用或不确定时仍由原 USB 校验决定。无自动安装或驱动修改。

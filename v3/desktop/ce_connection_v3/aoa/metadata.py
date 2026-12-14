@@ -145,6 +145,28 @@ def _snapshot():
         return _rows if time.monotonic()<_due else ()
 
 
+def fresh_accessory_hints(devices, cancel):
+    """Wait for a post-switch snapshot only, never reuse a prior OEM result."""
+    global _running, _status, _due
+    if os.name != 'nt':
+        return ()
+    deadline = time.monotonic() + 2
+    started = False
+    while not cancel.is_set() and time.monotonic() < deadline:
+        with _lock:
+            if not _running:
+                if started:
+                    return match_hints(devices, _rows)
+                _due = 0
+                _running = True
+                _status = 'pending'
+                _ready.clear()
+                threading.Thread(target=_refresh, daemon=True, name='ce-v3-pnp-switch').start()
+                started = True
+        _ready.wait(.05)
+    return ()
+
+
 def _signature(row):
     instance = row.get('instance','')
     if not isinstance(instance,str) or not instance.upper().startswith('USB\\') or '&MI_' in instance.upper():

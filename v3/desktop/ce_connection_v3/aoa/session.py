@@ -424,7 +424,7 @@ class AoaSession:
             allowed = {'version','auth','expired','busy','bad_frame','bad_state','limit','unsupported',
                        'codec','timeout','internal','usb_unavailable','usb_ambiguous','usb_topology',
                        'usb_permission','usb_disconnected','usb_descriptor','usb_timeout','usb_cancelled',
-                       'usb_replug_required','usb_hub','hid_release_failed','tls'}
+                       'usb_control','usb_driver_missing','usb_replug_required','usb_hub','hid_release_failed','tls'}
             code = code if code in allowed else 'internal'
             if code=='hid_release_failed':
                 self._cleanup_failed = True

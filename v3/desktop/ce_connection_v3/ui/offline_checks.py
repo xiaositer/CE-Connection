@@ -243,8 +243,20 @@ class QrStateChecks(unittest.TestCase):
         self.assertEqual(self.view.manual.toPlainText(),'')
         self.assertIn('已过期',self.view.qr.text())
 
+    def test_missing_driver_after_switch_survives_stopped(self):
+        self.connect()
+        self.view.session.state='stopped'
+        self.view.handle_event(NS(kind='error',metadata={'code':'usb_driver_missing','operation':'usb_open'}))
+        self.view.handle_event(NS(kind='stopped',metadata={}))
+        self.view.update_controls()
+        self.assertIn('手机已进入 Android 配件模式，Windows 缺少 AOA 数据接口驱动。请断开后检查 Android Accessory Interface。',self.view.status.text())
+        self.assertIn('usb_driver_missing operation=usb_open',self.view.logs.toPlainText())
+        self.assertFalse(self.view.renew.isEnabled())
+        self.assertTrue(self.view.qr.pixmap().isNull())
+        self.assertEqual(self.view.manual.toPlainText(),'')
+
     def test_new_core_errors_and_operation_are_preserved_safely(self):
-        for code in ('identity_files','identity_permissions','identity_id','identity_certificate','tls_context','usb_hub','usb_internal'):
+        for code in ('identity_files','identity_permissions','identity_id','identity_certificate','tls_context','usb_hub','usb_internal','usb_control'):
             self.view.fail(code,'usb_open')
             self.assertEqual(self.view.last_error,code)
         self.view.fail('usb_internal','usb_open')

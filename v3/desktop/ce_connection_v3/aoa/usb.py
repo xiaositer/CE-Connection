@@ -1,5 +1,6 @@
 """Explicit-device PyUSB AOA bulk transport. No driver installation or discovery on import."""
 from dataclasses import dataclass
+import errno
 import socket
 import threading
 import time
@@ -79,7 +80,13 @@ class BulkTransport:
 
     def _find(self, accessory=False):
         try:
-            devices = [d for d in self.core.find(find_all=True)
+            inventory = tuple(self.core.find(find_all=True))
+            if accessory:
+                self._accessories = tuple(
+                    DeviceInfo(d.idVendor,d.idProduct,d.bus,tuple(d.port_numbers or ()),
+                               d.bDeviceClass,*descriptor_eligibility(d.bDeviceClass))
+                    for d in inventory if d.idVendor==0x18d1 and d.idProduct in (0x2d00,0x2d01))
+            devices = [d for d in inventory
                        if d.bus == self.selector.bus and tuple(d.port_numbers or ()) == self.selector.ports
                        and ((d.idVendor == 0x18d1 and d.idProduct in (0x2d00,0x2d01)) if accessory
                             else (d.idVendor == self.selector.vid and d.idProduct == self.selector.pid))]
@@ -97,7 +104,12 @@ class BulkTransport:
         except self.core.USBTimeoutError:
             raise NetworkError('usb_timeout') from None
         except self.core.USBError as exc:
-            raise NetworkError('usb_permission' if exc.errno in (1,13) else 'usb_disconnected') from None
+            backend = getattr(exc,'backend_error_code',None)
+            if backend == -4 or exc.errno == errno.ENODEV:
+                raise NetworkError('usb_disconnected') from None
+            if backend == -3 or exc.errno in (errno.EPERM,errno.EACCES):
+                raise NetworkError('usb_permission') from None
+            raise NetworkError('usb_control') from None
 
     def open(self, channel_id, allow_existing=False):
         self.device = self._find()
@@ -121,9 +133,20 @@ class BulkTransport:
                 data = value.encode('utf-8')+b'\0'
                 if len(data)>256 or self._ctrl(0x40,52,index=index,data=data)!=len(data):
                     raise NetworkError('usb_descriptor')
-            self._ctrl(0x40,53,data=b'')
-            self.util.dispose_resources(self.device)
-            self.device = None
+            lost_handle = False
+            try:
+                self._ctrl(0x40,53,data=b'')
+            except NetworkError as exc:
+                if str(exc) != 'usb_disconnected':
+                    raise
+                lost_handle = True
+            old, self.device = self.device, None
+            try:
+                self.util.dispose_resources(old)
+            except self.core.USBError as exc:
+                if getattr(exc,'backend_error_code',None) != -4 and exc.errno != errno.ENODEV:
+                    raise NetworkError('usb_control') from None
+                lost_handle = True
             deadline = time.monotonic()+10
             while not self.cancel.is_set() and time.monotonic()<deadline:
                 self.device = self._find(accessory=True)
@@ -131,7 +154,19 @@ class BulkTransport:
                     break
                 self.cancel.wait(.1)
             if self.device is None:
-                raise NetworkError('usb_cancelled' if self.cancel.is_set() else 'usb_timeout')
+                if self.cancel.is_set():
+                    raise NetworkError('usb_cancelled')
+                raise NetworkError('usb_disconnected' if lost_handle else 'usb_timeout')
+            eligible, reason = descriptor_eligibility(self.device.bDeviceClass)
+            if not eligible:
+                raise NetworkError(reason)
+            from .metadata import fresh_accessory_hints
+            hints = fresh_accessory_hints(self._accessories, self.cancel)
+            if self.cancel.is_set():
+                raise NetworkError('usb_cancelled')
+            if any(d.bus == self.selector.bus and d.ports == self.selector.ports
+                   and d.driver_status == 'missing' for d in hints):
+                raise NetworkError('usb_driver_missing')
         try:
             configuration = self.device.get_active_configuration()
             interface = configuration[(0,0)]

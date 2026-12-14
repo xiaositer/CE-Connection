@@ -21,6 +21,8 @@ ERRORS = {
     'identity_id':'本机身份标识无效。', 'identity_certificate':'本机证书或私钥预检失败。',
     'tls_context':'安全上下文预检失败，尚未开始手机TLS握手。',
     'usb_hub':'USB集线器不能作为手机连接；请选择手机物理路径。',
+    'usb_control':'USB 控制传输失败，请检查所选设备是否支持 Android 配件模式。',
+    'usb_driver_missing':'手机已进入 Android 配件模式，Windows 缺少 AOA 数据接口驱动。请断开后检查 Android Accessory Interface。',
     'usb_internal':'USB初始化阶段失败。',
     'usb_replug_required':'已有配件通道不能安全复用，请断开并按提示重新连接。',
     'usb_unavailable':'USB 后端不可用；请准备项目本地 libusb/依赖，不会自动安装驱动。',

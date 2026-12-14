@@ -68,3 +68,88 @@ class PreflightTests(unittest.TestCase):
 
 if __name__=='__main__':
     unittest.main()
+
+class FakeUsbError(Exception):
+    def __init__(self, code):
+        self.backend_error_code = code
+        self.errno = None
+
+
+class SwitchTests(unittest.TestCase):
+    def setUp(self):
+        self.core = Mock(USBError=FakeUsbError, USBTimeoutError=TimeoutError)
+        self.util = Mock()
+        with patch('ce_connection_v3.aoa.usb._library',return_value=(self.core,self.util)):
+            self.transport = BulkTransport(DeviceSelector(1,2,1,(3,)),threading.Event())
+        self.oem = Mock(idVendor=1,idProduct=2,bus=1,port_numbers=(3,),bDeviceClass=0)
+        self.aoa = Mock(idVendor=0x18d1,idProduct=0x2d01,bus=1,port_numbers=(3,),bDeviceClass=0)
+        self.core.find.side_effect = [[self.oem],[self.aoa]]
+        self.failure = -4
+        def control(direction,request,value,index,data,timeout):
+            if request == 51:
+                return bytes([2,0])
+            if request == 52:
+                return len(data)
+            self.assertEqual(request,53)
+            if self.failure:
+                raise FakeUsbError(self.failure)
+            return 0
+        self.oem.ctrl_transfer.side_effect = control
+        class Interface(list):
+            bInterfaceClass,bInterfaceSubClass,bInterfaceProtocol = 255,255,0
+        endpoints = Interface(SimpleNamespace(bEndpointAddress=a,bmAttributes=2) for a in (129,2))
+        self.aoa.get_active_configuration.return_value = {(0,0):endpoints}
+        self.aoa.ctrl_transfer.return_value = bytes([0])
+        self.reader = self.enterContext(patch('ce_connection_v3.aoa.metadata._collect',return_value=()))
+        for key,val in (('_running',False),('_status','ready'),('_due',float('inf')),('_rows',()),('_ready',threading.Event())):
+            self.enterContext(patch('ce_connection_v3.aoa.metadata.'+key,val))
+
+    def test_disconnect_on_start_then_verified_same_port(self):
+        self.transport.open('fixture')
+        self.assertEqual([c.args[1] for c in self.oem.ctrl_transfer.call_args_list],[51]+[52]*6+[53])
+        self.util.claim_interface.assert_called_once_with(self.aoa,0)
+        self.assertEqual((self.transport.ep_in,self.transport.ep_out),(129,2))
+
+    def test_other_control_error_is_not_disconnect_or_switch(self):
+        self.failure = -9
+        with self.assertRaisesRegex(NetworkError,'^usb_control$'):
+            self.transport.open('fixture')
+        self.assertEqual(self.core.find.call_count,1)
+
+    def test_no_device_on_probe_is_terminal(self):
+        self.oem.ctrl_transfer.side_effect = FakeUsbError(-4)
+        with self.assertRaisesRegex(NetworkError,'^usb_disconnected$'):
+            self.transport.open('fixture')
+        self.assertEqual(self.core.find.call_count,1)
+
+    def test_wrong_bus_cannot_replace_device(self):
+        self.aoa.bus = 2
+        with patch('ce_connection_v3.aoa.usb.time.monotonic',side_effect=[0,1,11]), patch.object(self.transport.cancel,'wait'):
+            with self.assertRaisesRegex(NetworkError,'^usb_disconnected$'):
+                self.transport.open('fixture')
+        self.util.claim_interface.assert_not_called()
+
+    def test_fresh_missing_mi00_overrides_warm_empty_cache(self):
+        self.failure = None
+        root = r'USB\VID_18D1&PID_2D01\Fake'
+        self.reader.return_value = [
+            dict(instance=root,paths=['PCIROOT(0)#USBROOT(0)#USB(3)']),
+            dict(instance=r'USB\VID_18D1&PID_2D01&MI_00\Fake',parent=root,problem=28,inf='',service=''),
+            dict(instance=r'USB\VID_18D1&PID_2D01&MI_01\Fake',parent=root,problem=0,inf='adb.inf',service='WinUSB')]
+        with patch('ce_connection_v3.aoa.metadata.os',name='os') as platform:
+            platform.name = 'nt'
+            with self.assertRaisesRegex(NetworkError,'^usb_driver_missing$'):
+                self.transport.open('fixture')
+        self.reader.assert_called_once()
+        self.aoa.get_active_configuration.assert_not_called()
+
+    def test_session_preserves_open_error_codes(self):
+        for code in ('usb_control','usb_driver_missing'):
+            session=AoaSession(SessionOptions(Path('unused.pem'),Path('unused.key'),DeviceSelector(1,2,1,(3,))))
+            session._channel_id='00000000-0000-4000-8000-000000000003'
+            with patch('ce_connection_v3.aoa.session.BulkTransport') as bulk:
+                bulk.return_value.open.side_effect=NetworkError(code)
+                session._run()
+                bulk.return_value.open.assert_called_once()
+            error=next(e for e in session.drain_events() if e.kind=='error')
+            self.assertEqual((error.metadata['code'],error.metadata['operation']),(code,'usb_open'))
