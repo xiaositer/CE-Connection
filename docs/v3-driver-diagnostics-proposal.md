@@ -1,0 +1,1 @@
+v3 只读驱动诊断提案。ce_connection_v3.aoa.driver_diagnostics.collect_driver_summary() -> tuple[str, ...] 由 UI 后台线程调用，复用 metadata._collect() 一次。纯函数 summarize_drivers(rows) 返回同类型。有效快照固定两行，依次为 22d9:2764、18d1:2d00 的在线根节点状态，多个同 ID 显示歧义，无匹配显示未发现。空快照与失败均仅返回一行快照不可用，因为现有采集器用空元组表示错误。仅显示固定中文文案，不输出设备字段，不查询离线驱动包，不推断 USB 可用性，不打开设备或更改驱动。

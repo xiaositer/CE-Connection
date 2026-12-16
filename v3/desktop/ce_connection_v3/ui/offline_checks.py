@@ -65,6 +65,41 @@ class QrStateChecks(unittest.TestCase):
             self.view.connect_device()
             self.wait(lambda:self.view.worker is None)
         self.assertFalse(self.view.qr.pixmap().isNull())
+    @patch('ce_connection_v3.aoa.driver_diagnostics.collect_driver_summary')
+    def test_driver_snapshot(self, collect):
+        view=self.view
+        status=view.status.text()
+        pairing=view.qr.text()
+        collect.return_value=('<b>22d9</b>','18d1')
+        view.driver_check.click()
+        self.assertFalse(view.driver_check.isEnabled())
+        view.check_drivers()
+        self.wait(lambda:view.worker is None)
+        collect.assert_called_once_with()
+        self.assertEqual(view.driver_result.textFormat(),Qt.TextFormat.PlainText)
+        self.assertEqual(view.driver_result.text(),'<b>22d9</b>\n18d1')
+        collect.side_effect=RuntimeError('FAKE-SECRET')
+        view.check_drivers()
+        self.wait(lambda:view.worker is None)
+        self.assertEqual(view.driver_result.text(),'驱动快照不可用')
+        self.assertEqual((view.status.text(),view.qr.text()),(status,pairing))
+        self.connect()
+        self.assertFalse(view.driver_result.text())
+        self.assertFalse(view.driver_check.isEnabled())
+        view.check_drivers()
+        self.assertEqual(collect.call_count,2)
+
+    @patch('ce_connection_v3.aoa.driver_diagnostics.collect_driver_summary')
+    def test_close_during_driver_snapshot(self, collect):
+        gate=threading.Event()
+        collect.side_effect=lambda: (gate.wait(2), ('late',))[1]
+        self.view.check_drivers()
+        self.view.close()
+        self.assertTrue(self.view.closing)
+        gate.set()
+        self.wait(lambda:self.view.close_ready)
+        self.assertNotIn('late',self.view.driver_result.text())
+
     def test_real_segno_qimage_pixels_no_serializer(self):
         payload=protocol.build_pairing_payload(DUMMY,expires_at_unix_ms=2000000000000)
         with patch.object(segno.QRCode,'save',side_effect=AssertionError('No serialization')):

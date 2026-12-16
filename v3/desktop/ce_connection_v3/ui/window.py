@@ -144,6 +144,12 @@ class AoaWindow(QMainWindow):
         self.show_other = QCheckBox('显示其他 USB 设备（未识别，谨慎选择）')
         self.show_other.toggled.connect(self.rebuild_devices)
         form.addRow(self.show_other)
+        self.driver_check = QPushButton('只读检查在线驱动')
+        self.driver_check.clicked.connect(self.check_drivers)
+        self.driver_result = QLabel()
+        self.driver_result.setTextFormat(Qt.TextFormat.PlainText)
+        self.driver_result.setWordWrap(True)
+        form.addRow(self.driver_check, self.driver_result)
         self.identity = QLineEdit(str(Path(__file__).resolve().parents[3] / '.runtime' / 'aoa-v3-identity'))
         form.addRow('专属身份目录',self.identity)
         self.manual = QPlainTextEdit();self.manual.setReadOnly(True);self.manual.setMaximumHeight(110)
@@ -198,6 +204,7 @@ class AoaWindow(QMainWindow):
     def update_controls(self,*_):
         idle=self.worker is None and not self.closing
         state=self.session.state if self.session else 'stopped'
+        self.driver_check.setEnabled(idle and self.session is None)
         self.refresh.setEnabled(idle and self.session is None)
         self.devices.setEnabled(idle and self.session is None)
         self.preset.setEnabled(idle and self.session is None)
@@ -214,8 +221,17 @@ class AoaWindow(QMainWindow):
         else:
             self.control.setText('启用 AOA2 HID 键鼠（默认关闭，需手机本次确认）')
 
+    def check_drivers(self):
+        if self.closing or self.session is not None or self.worker is not None:return
+        def collect():
+            from ..aoa.driver_diagnostics import collect_driver_summary
+            return '\n'.join(collect_driver_summary())
+        self.driver_result.setText('正在读取在线驱动快照…')
+        self.job('drivers',collect)
+
     def refresh_devices(self):
         if self.session or self.worker:return
+        self.driver_result.clear()
         self.clear_pairing();self.devices.clear();self.device_cache=()
         self.devices.addItem('正在识别手机/配件…',None)
         self.device_hint.setText('正在识别手机/配件，最多等待8秒；无需再次刷新。')
@@ -265,6 +281,7 @@ class AoaWindow(QMainWindow):
     def connect_device(self):
         device=self.devices.currentData()
         if device is None or self.session or self.worker:return
+        self.driver_result.clear()
         self.settings=self.preset.currentData().validate()
         directory=Path(self.identity.text())
         self.stop_pending=False;self.last_error=None;self.capture_queued=False
@@ -459,7 +476,10 @@ class AoaWindow(QMainWindow):
         if self.worker and not self.worker.is_alive():
             self.worker.join(0);self.worker=None
             kind,value,error=self.results.get_nowait()
-            if error:
+            if kind=='drivers':
+                if not self.closing:
+                    self.driver_result.setText('驱动快照不可用' if error or not value else value)
+            elif error:
                 self.fail(error)
                 if kind=='refresh':
                     self.devices.clear();self.devices.addItem('设备识别失败',None)
