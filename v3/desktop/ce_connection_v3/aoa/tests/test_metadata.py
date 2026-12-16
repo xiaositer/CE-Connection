@@ -51,6 +51,18 @@ class MetadataTests(unittest.TestCase):
         result=match_hints((device(),),rows())[0]
         self.assertEqual((result.display_name,result.device_kind,result.identification_confidence),('NE2210','portable_candidate','pnp_topology'))
 
+    def test_standalone_wpd_root_requires_unique_topology_and_class(self):
+        root=rows(instance=r'USB\VID_22D9&PID_2764\A')[0]
+        root.update(name='OnePlus 10 Pro')
+        phone=device(vid=0x22d9,pid=0x2764)
+        self.assertEqual(match_hints((phone,),[root])[0].device_kind,'unknown')
+        root['class']='WPD'
+        result=match_hints((phone,),[root])[0]
+        self.assertEqual((result.display_name,result.device_kind,result.identification_confidence),
+                         ('OnePlus 10 Pro','portable_candidate','pnp_topology'))
+        other=device(bus=2,vid=0x22d9,pid=0x2764)
+        self.assertTrue(all(d.device_kind=='unknown' for d in match_hints((phone,other),[root])))
+
     def test_same_ports_on_two_controllers_are_unknown(self):
         data=rows()+rows('PCIROOT(0)#PCI(1500)',r'USB\VID_1234&PID_5678\B')
         self.assertEqual(match_hints((device(),),data)[0].identification_confidence,'unknown')

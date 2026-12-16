@@ -220,6 +220,8 @@ def match_hints(devices, rows):
             output.append(d)
             continue
         candidates=[]
+        if root.get('class')=='WPD':
+            candidates.append((True,clean_name(root.get('name'))))
         for child in valid:
             current=child
             for _ in range(8):
