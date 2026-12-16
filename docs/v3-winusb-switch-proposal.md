@@ -1,0 +1,1 @@
+v3 临时诊断工具 winusb_switch_probe.py，仅 Windows。显式传入换绑前核实的 --serial，核验唯一 22d9:2764、WinUSB、PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(1)、bus 1 ports (1,) 和 USB 序号。默认只读 51，显式 --switch 再次核验 51 为版本 1/2 后按合同发 52、53，最多等 10 秒核对同口唯一 18d1:2d00。无驱动操作，无 Bulk，不向应用转交 lease，后续应用联测需重新插拔。不修改产品接口。
