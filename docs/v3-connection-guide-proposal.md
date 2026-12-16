@@ -1,0 +1,1 @@
+v3 首次连接引导提案。ui.connection_guide.connection_hint(*, ready: bool, has_candidates: bool, summary: tuple[str, ...] = ()) -> str 为纯函数。ready 代表已选可连接项，优先提示稳定档、连接、授权扫码。否则有候选时提示手选，无候选时提示高级配置只读检查。可选全局快照仅按 driver_diagnostics 共享固定文案逐行精确匹配，歧义和缺驱动优先，兼顾已有配件、MTP、WinUSB 和未知状态。摘要不代表所选目标，不回显输入、不探测或操作设备。保留原驱动摘要返回格式。

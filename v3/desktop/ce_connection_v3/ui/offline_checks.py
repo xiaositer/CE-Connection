@@ -100,6 +100,40 @@ class QrStateChecks(unittest.TestCase):
         self.wait(lambda:self.view.close_ready)
         self.assertNotIn('late',self.view.driver_result.text())
 
+    @patch('ce_connection_v3.aoa.driver_diagnostics.collect_driver_summary',return_value=('snapshot',))
+    def test_idle_guide(self, collect):
+        view=self.view
+        self.assertTrue(view.guide.text())
+        self.assertEqual(view.guide.textFormat(),Qt.TextFormat.PlainText)
+        view.refresh_devices()
+        self.wait(lambda:view.worker is None)
+        before=view.guide.text()
+        with patch('ce_connection_v3.ui.window.connection_hint',return_value='snapshot hint') as hint:
+            view.check_drivers()
+            self.wait(lambda:view.worker is None)
+            self.assertEqual(hint.call_args.kwargs['summary'],('snapshot',))
+            self.assertEqual(view.guide.text(),'snapshot hint')
+        view.devices.setCurrentIndex(0)
+        self.assertNotEqual(view.guide.text(),before)
+        self.assertFalse(view.driver_result.text())
+        self.assertFalse(view.driver_summary)
+        self.connect()
+        self.assertTrue(view.guide.isHidden())
+
+    def test_existing_accessory_guide(self):
+        for pid in (0x2d00,0x2d01):
+            self.view.device_cache=(DeviceInfo(0x18d1,pid,1,(1,),0,True,'ok',
+                'AOA','android_accessory','usb_descriptor'),)
+            self.view.rebuild_devices()
+            self.assertIn('重新插拔',self.view.guide.text())
+            self.assertNotIn('点击连接',self.view.device_hint.text())
+            from ..aoa import driver_diagnostics as d
+            for state, expected in ((d.MISSING,'缺驱动'),(d.AMBIGUOUS,'不唯一')):
+                self.view.driver_summary=(f'22d9:2764 · {d.ABSENT}',f'18d1:2d00 · {state}')
+                self.view.update_controls()
+                self.assertIn(expected,self.view.guide.text())
+                self.assertNotIn('重新插拔',self.view.guide.text())
+
     def test_real_segno_qimage_pixels_no_serializer(self):
         payload=protocol.build_pairing_payload(DUMMY,expires_at_unix_ms=2000000000000)
         with patch.object(segno.QRCode,'save',side_effect=AssertionError('No serialization')):
@@ -310,6 +344,7 @@ class QrStateChecks(unittest.TestCase):
         self.assertIn('驱动',self.view.device_hint.text())
         self.assertEqual(self.view.status.text(),self.view.device_hint.text())
         self.assertIn('连接已禁用',self.view.status.text())
+        self.assertNotIn('手动选择',self.view.guide.text())
         self.assertNotIn('点击连接',self.view.status.text())
         self.assertNotIn('管理流程',self.view.status.text())
         self.assertIsNone(self.view.session)

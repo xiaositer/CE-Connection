@@ -13,6 +13,7 @@ from .performance import StreamSettings, RateWindow, NetworkRateWindow
 from .qr_image import qr_image
 from .video_display import VideoDisplay
 from .devices import device_entries
+from .connection_guide import connection_hint, _global_hint
 
 
 ERRORS = {
@@ -100,8 +101,12 @@ class AoaWindow(QMainWindow):
         self.setWindowTitle('CE-Connection · AOA v3（开发版，未测试）')
         self.resize(820, 780)
         root = QWidget()
-        self.setCentralWidget(root)
+        from PySide6.QtWidgets import QScrollArea
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        self.setCentralWidget(scroll)
         layout = QVBoxLayout(root)
+        scroll.setWidget(root)
         intro = QLabel('AOA v3 · 无 IP / 无 ADB · 手机仍须允许配件访问与屏幕共享。\n需要可访问的兼容 USB 接口；本程序不会安装/替换驱动。')
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -114,6 +119,11 @@ class AoaWindow(QMainWindow):
         self.device_hint.setWordWrap(True)
         self.device_hint.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.device_hint)
+        self.driver_summary = ()
+        self.guide = QLabel()
+        self.guide.setWordWrap(True)
+        self.guide.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.guide)
         self.preset = QComboBox()
         self.preset.addItem('最长边1920 / 60fps / 8Mbps（请求目标）', StreamSettings(1920,60,8_000_000))
         self.preset.addItem('稳定回退：最长边1280 / 30fps / 4Mbps', StreamSettings(1280,30,4_000_000))
@@ -166,7 +176,7 @@ class AoaWindow(QMainWindow):
         self.display.input_error.connect(self.input_limit)
         self.display.release_requested.connect(self.disable_control)
         self.refresh.clicked.connect(self.refresh_devices)
-        self.devices.currentIndexChanged.connect(self.update_controls)
+        self.devices.currentIndexChanged.connect(self.selection_changed)
         self.connect_button.clicked.connect(self.connect_device)
         self.disconnect_button.clicked.connect(self.disconnect_session)
         self.renew.clicked.connect(self.renew_pairing)
@@ -201,10 +211,27 @@ class AoaWindow(QMainWindow):
         self.worker=threading.Thread(target=work,daemon=True,name='ce-aoa-ui')
         self.worker.start();self.update_controls()
 
+    def selection_changed(self,*_):
+        self.driver_summary=()
+        self.driver_result.clear()
+        self.update_controls()
+
     def update_controls(self,*_):
         idle=self.worker is None and not self.closing
         state=self.session.state if self.session else 'stopped'
-        self.driver_check.setEnabled(idle and self.session is None)
+        available=idle and self.session is None
+        self.guide.setVisible(available)
+        if available:
+            target=self.devices.currentData()
+            selectable=any(self.devices.itemData(i) is not None for i in range(self.devices.count()))
+            accessory=target and target.vid==0x18d1 and target.pid in (0x2d00,0x2d01)
+            if accessory and not (self.driver_summary and _global_hint(self.driver_summary)[0]):
+                hint='已选择配件模式设备。新会话请重新插拔，选择“传输文件”，刷新并核对原手机后再连接。'
+            else:
+                hint=connection_hint(ready=target is not None,has_candidates=selectable,
+                                     summary=self.driver_summary)
+            self.guide.setText(hint)
+        self.driver_check.setEnabled(available)
         self.refresh.setEnabled(idle and self.session is None)
         self.devices.setEnabled(idle and self.session is None)
         self.preset.setEnabled(idle and self.session is None)
@@ -225,12 +252,13 @@ class AoaWindow(QMainWindow):
         if self.closing or self.session is not None or self.worker is not None:return
         def collect():
             from ..aoa.driver_diagnostics import collect_driver_summary
-            return '\n'.join(collect_driver_summary())
+            return collect_driver_summary()
         self.driver_result.setText('正在读取在线驱动快照…')
         self.job('drivers',collect)
 
     def refresh_devices(self):
         if self.session or self.worker:return
+        self.driver_summary=()
         self.driver_result.clear()
         self.clear_pairing();self.devices.clear();self.device_cache=()
         self.devices.addItem('正在识别手机/配件…',None)
@@ -265,7 +293,7 @@ class AoaWindow(QMainWindow):
             if self.devices.itemData(trusted[0]) is None:
                 self.device_hint.setText('已识别手机/Android配件，但AOA数据接口驱动未准备或不可用，连接已禁用。请检查配件数据接口驱动；本程序不会自动安装或替换驱动。')
             else:
-                self.device_hint.setText('已找到并预选一个手机/Android配件候选；请核对名称后点击连接。名称不代替扫码配对。')
+                self.device_hint.setText('已预选手机或 Android 配件候选，请核对名称和端口。名称不代替扫码配对。')
         elif len(trusted)>1:
             self.device_hint.setText('找到多个手机/配件候选，请明确选择；同名项可在提示中核对物理路径，不会自动连接。')
         elif any('同 ID 设备不唯一' in entry.label for entry in entries):
@@ -281,6 +309,7 @@ class AoaWindow(QMainWindow):
     def connect_device(self):
         device=self.devices.currentData()
         if device is None or self.session or self.worker:return
+        self.driver_summary=()
         self.driver_result.clear()
         self.settings=self.preset.currentData().validate()
         directory=Path(self.identity.text())
@@ -478,7 +507,8 @@ class AoaWindow(QMainWindow):
             kind,value,error=self.results.get_nowait()
             if kind=='drivers':
                 if not self.closing:
-                    self.driver_result.setText('驱动快照不可用' if error or not value else value)
+                    self.driver_summary=() if error or not value else value
+                    self.driver_result.setText('\n'.join(self.driver_summary) or '驱动快照不可用')
             elif error:
                 self.fail(error)
                 if kind=='refresh':
