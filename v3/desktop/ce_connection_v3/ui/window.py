@@ -21,7 +21,7 @@ ERRORS = {
     'identity_id':'本机身份标识无效。', 'identity_certificate':'本机证书或私钥预检失败。',
     'tls_context':'安全上下文预检失败，尚未开始手机TLS握手。',
     'usb_hub':'USB集线器不能作为手机连接；请选择手机物理路径。',
-    'usb_control':'USB 控制传输失败，请检查所选设备是否支持 Android 配件模式。',
+    'usb_control':'USB 控制传输失败。请核对所选接口的驱动和占用情况，MTP 可用不代表能发送 AOA 请求。程序不会自动替换驱动。',
     'usb_driver_missing':'手机已进入 Android 配件模式，Windows 缺少 AOA 数据接口驱动。请断开后检查 Android Accessory Interface。',
     'usb_internal':'USB初始化阶段失败。',
     'usb_replug_required':'已有配件通道不能安全复用，请断开并按提示重新连接。',
@@ -29,9 +29,9 @@ ERRORS = {
     'usb_permission':'无法访问所选 USB 接口；请核对兼容驱动和占用，本程序不会替换驱动。',
     'usb_ambiguous':'设备拓扑不唯一，请断开无关设备后明确选择。',
     'usb_topology':'设备物理端口信息不足，拒绝自动猜选。',
-    'usb_disconnected':'所选 USB 设备已断开，请重新刷新和配对。',
+    'usb_disconnected':'所选 USB 连接已中断。若正在切换，请在设备管理器检查原端口的 Android 配件及其驱动，再刷新和配对。',
     'usb_descriptor':'USB 接口或端点描述不符合合同，已拒绝连接。',
-    'usb_timeout':'USB 切换或传输超时。', 'usb_cancelled':'USB 操作已取消。', 'tls':'TLS握手失败 [tls]；请核对手机扫码确认与安全连接状态。',
+    'usb_timeout':'USB 切换或传输超时。若正在切换，请在设备管理器检查原端口是否出现 Android 配件及其驱动状态。', 'usb_cancelled':'USB 操作已取消。', 'tls':'TLS握手失败 [tls]；请核对手机扫码确认与安全连接状态。',
     'qr_payload':'配对资料不符合二维码合同；请断开后重试。', 'qr_render':'本机二维码渲染失败；请检查界面组件后重试。',
     'auth':'配对未通过，请刷新当前二维码。', 'expired':'配对已过期，请刷新。',
     'version':'手机与电脑协议版本不匹配。', 'timeout':'会话超时，已停止输入。',
@@ -240,7 +240,8 @@ class AoaWindow(QMainWindow):
             self.devices.addItem(entry.label,entry.selector)
             index=self.devices.count()-1
             self.devices.setItemData(index,entry.tooltip,Qt.ItemDataRole.ToolTipRole)
-            if entry.selector is not None and entry.selector==previous:selected=index
+            if (entry.selector is not None and entry.selector==previous
+                    and (entry.selector.vid,entry.selector.pid)!=(0x22d9,0x2764)):selected=index
             if entry.trusted:trusted.append(index)
         if not selected and len(trusted)==1:selected=trusted[0]
         self.devices.setCurrentIndex(selected)
@@ -251,6 +252,10 @@ class AoaWindow(QMainWindow):
                 self.device_hint.setText('已找到并预选一个手机/Android配件候选；请核对名称后点击连接。名称不代替扫码配对。')
         elif len(trusted)>1:
             self.device_hint.setText('找到多个手机/配件候选，请明确选择；同名项可在提示中核对物理路径，不会自动连接。')
+        elif any('同 ID 设备不唯一' in entry.label for entry in entries):
+            self.device_hint.setText('检测到多个 22d9:2764，请只保留目标手机并刷新。')
+        elif any(entry.label.startswith('待核实手机候选') for entry in entries):
+            self.device_hint.setText('请核对 22d9:2764 的总线和端口后手动选择。尚未确认 AOA 支持或 WinUSB 可用性，程序不会自动替换驱动。')
         elif any('便携设备候选' in entry.label for entry in entries):
             self.device_hint.setText('发现便携设备候选（也可能是相机），尚未确认Android或AOA支持；请核对名称并明确选择。')
         else:

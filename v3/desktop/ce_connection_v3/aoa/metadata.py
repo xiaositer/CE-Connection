@@ -208,7 +208,21 @@ def match_hints(devices, rows):
             continue
         root=roots[0]
         if accessory:
-            # Only interface 00 is the AOA data path. ADB interface 01 proves nothing.
+            # Non-composite 2d00 exposes the data driver on the root itself.
+            if d.pid==0x2d00 and not any(
+                    isinstance(r.get('parent'),str) and r['parent'].upper()==root['instance'].upper()
+                    and '&MI_' in r['instance'].upper() for r in valid):
+                problem,service,inf=root.get('problem'),root.get('service'),root.get('inf')
+                if type(problem) is int and problem==28 and not service and not inf:
+                    driver='missing'
+                elif (type(problem) is int and problem==0 and isinstance(service,str)
+                      and service.upper()=='WINUSB' and isinstance(inf,str) and inf.strip()):
+                    driver='bound'
+                else:
+                    driver='unknown'
+                output.append(replace(d,identification_confidence='pnp_topology',driver_status=driver))
+                continue
+            # Composite data path is MI_00 only.
             data_rows=[r for r in valid if isinstance(r.get('parent'),str)
                        and r['parent'].upper()==root['instance'].upper()
                        and re.search(r'&MI_00(?:\\|&)',r['instance'].upper())]

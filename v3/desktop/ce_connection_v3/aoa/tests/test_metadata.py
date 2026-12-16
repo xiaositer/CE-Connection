@@ -83,6 +83,20 @@ class MetadataTests(unittest.TestCase):
             self.assertEqual(enrich_devices((device(),))[0].identification_confidence,'unknown')
             process.assert_not_called()
 
+    def test_direct_accessory_driver_requires_unique_root_and_winusb(self):
+        phone=device(vid=0x18d1,pid=0x2d00)
+        root=rows(instance=r'USB\VID_18D1&PID_2D00\X')[0]
+        for problem,service,inf,expected in (
+                (28,None,None,'missing'),(0,'WinUSB','oem7.inf','bound'),
+                (0,'usbccgp','usb.inf','unknown'),(28,'WinUSB',None,'unknown')):
+            root.update(problem=problem,service=service,inf=inf)
+            self.assertEqual(match_hints((phone,),[root])[0].driver_status,expected)
+        root.update(problem=28,service=None,inf=None)
+        self.assertEqual(match_hints((phone,),[root,root])[0].driver_status,'unknown')
+        root['instance']=r'USB\VID_18D1&PID_2D01\X'
+        composite=device(vid=0x18d1,pid=0x2d01)
+        self.assertEqual(match_hints((composite,),[root])[0].driver_status,'unknown')
+
     def test_accessory_missing_data_driver_is_not_hidden_by_adb_driver(self):
         root=r'USB\VID_18D1&PID_2D01\X'
         data=rows(instance=root)

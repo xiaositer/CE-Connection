@@ -88,6 +88,59 @@ class QrStateChecks(unittest.TestCase):
         self.assertIsNone(self.view.devices.currentData())
         self.assertFalse(self.view.connect_button.isEnabled())
 
+    def test_unverified_phone_requires_unique_target_and_manual_selection(self):
+        from dataclasses import replace
+        phone=DeviceInfo(0x22d9,0x2764,1,(1,3),0,True,'protocol_probe_required',
+                         'PRIVATE_SERIAL','unknown','pnp_topology')
+        self.view.device_cache=(phone,)
+        self.view.rebuild_devices()
+        box=self.view.devices
+        self.assertEqual(box.count(),2)
+        self.assertIsNone(box.currentData())
+        for text in ('待核实','22d9:2764','总线 1','端口 1.3'):
+            self.assertIn(text,box.itemText(1))
+        self.assertNotIn('PRIVATE_SERIAL',box.itemText(1)+box.itemData(1,Qt.ItemDataRole.ToolTipRole))
+        self.assertIn('WinUSB',self.view.device_hint.text())
+        box.setCurrentIndex(1)
+        self.assertTrue(self.view.connect_button.isEnabled())
+        self.view.rebuild_devices()
+        self.assertIsNone(box.currentData())
+        self.view.device_cache=(phone,replace(phone,bus=2))
+        self.view.show_other.setChecked(True)
+        for index in (1,2):
+            box.setCurrentIndex(index)
+            self.assertIsNone(box.currentData())
+            self.assertFalse(self.view.connect_button.isEnabled())
+        self.view.device_cache=(replace(phone,identification_confidence='unknown'),)
+        self.view.show_other.setChecked(False)
+        self.assertEqual(box.count(),1)
+
+    def test_identified_oem_never_inherits_name_or_preselection(self):
+        for kind in ('phone_candidate','portable_candidate','android_accessory'):
+            with self.subTest(kind=kind):
+                phone=DeviceInfo(0x22d9,0x2764,1,(1,),0,True,'protocol_probe_required',
+                                 'OnePlus_SN:PRIVATE',kind,'pnp_topology')
+                self.view.device_cache=(phone,)
+                self.view.rebuild_devices()
+                box=self.view.devices
+                self.assertEqual(box.count(),2)
+                self.assertIsNone(box.currentData())
+                self.assertIn('22d9:2764 · 总线 1 · 端口 1',box.itemText(1))
+                self.assertNotIn('PRIVATE',box.itemText(1)+box.itemData(1,Qt.ItemDataRole.ToolTipRole))
+                if kind=='portable_candidate':
+                    self.assertIn('便携设备候选',self.view.device_hint.text())
+                box.setCurrentIndex(1)
+                self.assertTrue(self.view.connect_button.isEnabled())
+                self.view.rebuild_devices()
+                self.assertIsNone(box.currentData())
+
+                from dataclasses import replace
+                self.view.device_cache=(phone,replace(phone,bus=2))
+                self.view.rebuild_devices()
+                for i in (1,2):
+                    self.assertNotIn('PRIVATE',box.itemText(i)+box.itemData(i,Qt.ItemDataRole.ToolTipRole))
+                    self.assertIsNone(box.itemData(i))
+
     def test_same_model_multiple_phones_require_explicit_choice(self):
         phones=(DeviceInfo(1,1,1,(1,),0,True,'protocol_probe_required','NE2210','phone_candidate','pnp_topology'),
                 DeviceInfo(1,1,1,(2,),0,True,'protocol_probe_required','NE2210','phone_candidate','pnp_topology'))
