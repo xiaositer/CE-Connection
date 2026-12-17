@@ -150,14 +150,31 @@ class AoaSession:
         self._out_sequence = 0
         self._config_count = 0
         self._failure_point = 'none'
+        self._stop_source = None
+        self._write_kind = 0
+        self._first_error = None
         self._end_reason = 'network'
         self._pending_bytes = self._buffered_bytes = 0
         self._rx_ping = self._rx_pong = self._tx_ping = self._tx_pong = 0
         self._last_complete_at = time.monotonic()
 
+    def diagnostics_snapshot(self) -> dict:
+        # Observational counters only. Never share the mutable worker state.
+        with self._lock:
+            return self._diagnostics()
+
+    def _record_error(self, code, **metadata):
+        # All callers validate code against a fixed enum before recording it.
+        if self._first_error is None:
+            self._first_error = (code, self._diagnostics())
+            if self._stop_source is None:
+                self._stop_source = 'local_error'
+                self._end_reason = 'error'
+            self._event('error', code=code, **metadata, **self._first_error[1])
+
     def _diagnostics(self):
         # Fixed metadata only: never include payloads, tokens, pins or frame bytes.
-        return dict(phase=self._phase, last_message_type=self._last_kind,
+        return dict(phase=self._phase, last_message_type=self._last_kind, write_kind=self._write_kind,
                     read_stage=self._read_stage, rx_messages=self._rx_messages,
                     tx_messages=self._out_sequence, rx_plain_bytes=self._rx_plain_bytes,
                     rx_polls_expired=self._rx_polls_expired,
@@ -286,7 +303,16 @@ class AoaSession:
 
     def _send(self, kind, payload, generation=0):
         self._socket.settimeout(2)
-        self._socket.sendall(encode(kind, self._out_sequence, payload, generation))
+        packet = encode(kind, self._out_sequence, payload, generation)
+        try:
+            self._socket.sendall(packet)
+        except Exception as exc:
+            if self._first_error is None:
+                self._write_kind = kind
+                usb_failure = isinstance(exc, NetworkError) and str(exc) in (
+                    'usb_timeout', 'usb_disconnected', 'usb_permission', 'usb_control')
+                self._failure_point = 'usb_write' if usb_failure else 'protocol_write'
+            raise
         if kind == 10:
             self._tx_ping += 1
         elif kind == 11:
@@ -436,7 +462,6 @@ class AoaSession:
             operation = 'protocol'
             self._serve('usb')
         except NetworkError as exc:
-            self._end_reason = 'user' if self._quit.is_set() else 'error'
             code = str(exc)
             allowed = {'version','auth','expired','busy','bad_frame','bad_state','limit','unsupported',
                        'codec','timeout','internal','usb_unavailable','usb_ambiguous','usb_topology',
@@ -445,28 +470,34 @@ class AoaSession:
             code = code if code in allowed else 'internal'
             if code=='hid_release_failed':
                 self._cleanup_failed = True
-            first_error = self._diagnostics()
-            if tls_ready and not self._quit.is_set():
+            if self._quit.is_set() and code == 'usb_cancelled':
+                if self._stop_source is None:
+                    self._end_reason = 'user'
+            else:
+                self._record_error(code, operation=operation)
+            # Unknown write progress: never send another record on this failed stream.
+            if tls_ready and not self._quit.is_set() and not self._write_kind:
                 try:
                     self._send(14,dict(code=code if code in ('version','auth','expired','busy','bad_frame',
                                'bad_state','limit','unsupported','codec','timeout','internal') else 'internal',fatal=True))
                 except Exception:
                     pass
-            if not self._quit.is_set():
-                self._event('error',code=code,operation=operation,**first_error)
         except (ValueError,KeyError,TypeError,struct.error):
-            self._end_reason = 'error'
-            self._event('error',code='bad_frame',origin='local_validation',**self._diagnostics())
+            self._record_error('bad_frame',origin='local_validation')
         except Exception:
-            self._end_reason = 'error'
-            self._event('error',code='tls' if operation=='tls_handshake' else 'usb_internal' if operation in ('usb_open','awaiting_app') else 'internal',
-                        operation=operation,**self._diagnostics())
+            self._record_error('tls' if operation=='tls_handshake' else 'usb_internal' if operation in ('usb_open','awaiting_app') else 'internal',
+                        operation=operation)
         finally:
-            if self._quit.is_set() and self._end_reason=='network':
+            if self._quit.is_set() and self._stop_source in (None,'local_stop') and self._end_reason=='network':
                 self._end_reason = 'user'
+            first_error, diagnostics = self._first_error or ('none', self._diagnostics())
+            source = self._stop_source or 'local_stop'
             self._tokens.revoke()
             if self._hid:
-                cleanup_ok = not bool(self._hid.disable())
+                try:
+                    cleanup_ok = not bool(self._hid.disable())
+                except Exception:
+                    cleanup_ok = False
             cleanup_ok = cleanup_ok and not self._cleanup_failed
             if self._socket:
                 try:
@@ -486,7 +517,8 @@ class AoaSession:
             self._clear_inputs()
             self._set_state('stopped')
             self._event('stopped',reason=self._end_reason,resources_released=cleanup_ok,
-                        peer_resources_released=self._peer_released,**self._diagnostics())
+                        peer_resources_released=self._peer_released,stop_source=source,
+                        first_error=first_error,operation=operation,**diagnostics)
 
     def _serve(self, remote):
         self._phase = 'hello'
@@ -548,6 +580,7 @@ class AoaSession:
                 chunk = self._socket.recv(65536)
                 if not chunk:
                     self._failure_point = 'peer_eof'
+                    self._stop_source = 'local_stop' if stop_deadline or self._quit.is_set() else 'peer_eof'
                     return
             except socket.timeout:
                 self._rx_polls_expired += 1
@@ -635,21 +668,22 @@ class AoaSession:
                             if obj.get('resources_released') is not True:
                                 raise NetworkError('bad_frame')
                             self._peer_released = True
+                        self._end_reason = obj['reason']
+                        self._stop_source = 'remote_stop' if kind == 12 else 'local_stop'
+                        self._phase = 'remote_stop'
                         self._disable_control('stopped')
                         with self._lock:
                             self._videos.clear()
                         if kind == 12:
                             self._send(13, dict(session_id=self._peer.session_id, reason=obj['reason'], resources_released=not self._cleanup_failed))
-                        self._end_reason = obj['reason']
-                        self._phase = 'remote_stop'
                         return
                     elif kind == 14:
                         if obj.get('code') not in ('version','auth','expired','busy','bad_frame','bad_state','limit','unsupported','codec','timeout','internal') or type(obj.get('fatal')) is not bool:
                             raise NetworkError('bad_frame')
                         self._failure_point = 'remote_error'
                         self._end_reason = 'error'
-                        self._event('error', code=obj['code'], origin='peer', fatal=obj['fatal'],
-                                    **self._diagnostics())
+                        self._stop_source = 'remote_error'
+                        self._record_error(obj['code'], origin='peer', fatal=obj['fatal'])
                         return
                     elif kind == 16:
                         if type(obj.get('enabled')) is not bool or obj.get('reason') not in ('user','denied','locked','stopped'):
@@ -676,6 +710,8 @@ class AoaSession:
                                 self._videos.clear()
                             self._config = None
                             if self._state == 'streaming':
+                                self._stop_source = 'remote_stop'
+                                self._phase = 'remote_stop'
                                 self._end_reason = 'projection_revoked'
                                 self._send(12, dict(session_id=self._peer.session_id, reason='projection_revoked'))
                                 return

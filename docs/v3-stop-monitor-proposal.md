@@ -1,0 +1,2 @@
+v3 停止诊断增量。仅 stopped.metadata 新增 stop_source（local_stop、remote_stop、remote_error、peer_eof、local_error）、first_error（原 error.code 白名单或 none）、operation（usb_open、awaiting_app、tls_handshake、protocol）、write_kind（失败的协议发送类型整数，0 表示无）。error 与 stopped 的 failure_point 新增 usb_write 和 protocol_write，保留 idr_deadline。stopped 冻结首错时的诊断，原 reason、资源释放字段与 wire 不变。仅记录固定枚举和计数，不记录异常文本、设备标识或载荷。
+窗口按秒调用 session.diagnostics_snapshot() -> dict，返回当前固定诊断字段副本，最终结果以 stopped 为准。

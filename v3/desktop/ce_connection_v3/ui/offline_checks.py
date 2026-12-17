@@ -399,6 +399,22 @@ class QrStateChecks(unittest.TestCase):
             self.assertNotIn('DO-NOT-LOG',text)
         self.assertFalse(self.view.capture.isEnabled())
 
+    def test_final_drain_preserves_first_failure(self):
+        self.connect()
+        v=self.view
+        v.metrics.setText('last sample')
+        v.session.drain_events=lambda:[
+            NS(kind='control',metadata=dict(enabled=True)),
+            NS(kind='error',metadata=dict(code='timeout',failure_point='usb_write')),
+            NS(kind='error',metadata=dict(code='internal')),
+            NS(kind='stopped',metadata=dict(reason='error',first_error='timeout'))]
+        v.disconnect_session()
+        self.wait(lambda:v.worker is None)
+        self.assertFalse(v.control_allowed)
+        self.assertEqual(v.last_error,'timeout')
+        self.assertIn('usb_write',v.status.text())
+        self.assertEqual(v.metrics.text(),'last sample')
+
     def test_diagnostic_fields_reject_untrusted_values(self):
         from .window import diagnostic_fields
         self.assertEqual(diagnostic_fields(dict(origin='DO-NOT-LOG',phase='x'*200,
@@ -424,7 +440,7 @@ class QrStateChecks(unittest.TestCase):
         self.view.handle_event(NS(kind='status',metadata={'state':'paired'}))
         self.assertFalse(self.view.capture.isEnabled())
         self.view.start_capture()
-        self.assertEqual(calls,[dict(max_size=1920,max_fps=60,bit_rate=8000000)])
+        self.assertEqual(calls,[dict(max_size=1280,max_fps=30,bit_rate=4000000)])
         self.assertIn('ui_start_queued',self.view.logs.toPlainText())
         self.assertIn('手机确认',self.view.status.text())
 

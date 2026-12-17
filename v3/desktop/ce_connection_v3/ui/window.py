@@ -46,31 +46,11 @@ ERRORS = {
 }
 
 
-DIAGNOSTIC_ENUMS = {
-    'read_stage': frozenset(('none','header','body')),
-    'failure_point': frozenset(('none','auth_deadline','read_deadline','idr_deadline','inbound_idle',
-        'peer_eof','remote_error','config_state','config_same_generation_changed','video_state',
-        'frame_flags','idr_flag_mismatch','pts_regression')),
-    'phase': frozenset(('tls_handshake','hello','auth','paired','awaiting_projection','remote_stop',
-        'video_config','video_frame','waiting_idr','streaming')),
-    'origin': frozenset(('local_validation','peer')),
-}
-DIAGNOSTIC_COUNTS = ('rx_messages','tx_messages','rx_plain_bytes','rx_polls_expired',
-    'last_message_type','configs','frames_received','frames_accepted',
-    'pending_bytes','buffered_bytes','rx_ping','rx_pong','tx_ping','tx_pong','last_complete_age_ms')
+from .monitor import Monitor, safe_fields
 
 
 def diagnostic_fields(data):
-    fields=[]
-    for key,allowed in DIAGNOSTIC_ENUMS.items():
-        value=data.get(key)
-        if type(value) is str and len(value)<=40 and value in allowed:
-            fields.append(f'{key}={value}')
-    for key in DIAGNOSTIC_COUNTS:
-        value=data.get(key)
-        if type(value) is int and 0<=value<=(255 if key=='last_message_type' else 2**63-1):
-            fields.append(f'{key}={value}')
-    return ' '.join(fields)
+    return ' '.join(f'{k}={v}' for k,v in safe_fields(data).items())
 
 
 class Notices(QObject):
@@ -78,8 +58,9 @@ class Notices(QObject):
 
 
 class AoaWindow(QMainWindow):
-    def __init__(self, backend=None, protocol=None):
+    def __init__(self, backend=None, protocol=None, monitor=None):
         super().__init__()
+        self.monitor = monitor
         self.api, self.protocol = backend, protocol
         self.session = self.decoder = self.worker = None
         self.results = queue.Queue(maxsize=1)
@@ -127,6 +108,7 @@ class AoaWindow(QMainWindow):
         self.preset = QComboBox()
         self.preset.addItem('最长边1920 / 60fps / 8Mbps（请求目标）', StreamSettings(1920,60,8_000_000))
         self.preset.addItem('稳定回退：最长边1280 / 30fps / 4Mbps', StreamSettings(1280,30,4_000_000))
+        self.preset.setCurrentIndex(1)
         layout.addWidget(self.preset)
         row = QHBoxLayout()
         self.connect_button = QPushButton('连接所选设备')
@@ -147,6 +129,10 @@ class AoaWindow(QMainWindow):
         layout.addWidget(self.status)
         self.metrics = QLabel('实际尺寸 — · 接收 — · 解码 — · 呈现调用 — fps')
         layout.addWidget(self.metrics)
+        self.log_location=QLabel('本机监控日志 · v3/.runtime/monitor/aoa.jsonl')
+        self.log_location.setWordWrap(True)
+        self.log_location.setVisible(monitor is not None)
+        layout.addWidget(self.log_location)
         toggle = QCheckBox('高级配置与安全诊断')
         advanced = QGroupBox('本机身份 / 手动配对兜底')
         advanced.setVisible(False);toggle.toggled.connect(advanced.setVisible)
@@ -193,6 +179,7 @@ class AoaWindow(QMainWindow):
 
     def fail(self, code, operation=None):
         safe = code if type(code) is str and code in ERRORS else 'internal'
+        if self.last_error and self.session is not None:return
         self.last_error = safe
         operations={'usb_open':'USB打开','awaiting_app':'等待手机配件应用','tls_handshake':'TLS握手','protocol':'协议会话'}
         operation=operation if type(operation) is str and operation in operations else None
@@ -411,7 +398,7 @@ class AoaWindow(QMainWindow):
         self.display.setPixmap(QPixmap.fromImage(picture[1]).scaled(self.display.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
         self.display.show();self.present_ns+=time.perf_counter_ns()-started;self.presented+=1
         self.actual_size=(picture[1].width(),picture[1].height())
-        self.status.setText('AOA 画面已解码 · 实际坐标精度与性能尚未验证')
+        if not self.last_error:self.status.setText('AOA 画面已解码 · 实际坐标精度与性能尚未验证')
 
     def show_pairing(self,info):
         self.clear_pairing()
@@ -450,12 +437,17 @@ class AoaWindow(QMainWindow):
                     self.generation=config.generation;self.display.clear()
                 self.accepting=True;self.frame_ready(self.token)
         elif event.kind in ('error','stopped'):
-            if event.kind=='error':self.fail(data.get('code'),data.get('operation'))
+            if self.monitor:self.monitor.record(event.kind,data)
+            code=data.get('code') if event.kind=='error' else data.get('first_error','none')
+            first=not self.last_error and code!='none'
+            if first:self.fail(code,data.get('operation'))
             details=diagnostic_fields(data)
             if details:
                 self.logs.appendPlainText(event.kind+' '+details)
-                if event.kind=='error':
+                if first:
                     self.status.setText(self.status.text()+'\n'+details)
+            if not self.last_error and event.kind=='stopped':
+                self.status.setText('会话已停止。'+details)
             self.stop_pending=True;self.token=None
             if self.decoder:self.decoder.suspend()
             self.disable_control(notify_core=False)
@@ -498,10 +490,24 @@ class AoaWindow(QMainWindow):
 
     def update_metrics(self):
         now=time.monotonic()
-        if now<self.metrics_due or not self.decoder or not self.session:return
+        if self.stop_pending or now<self.metrics_due or not self.decoder or not self.session:return
         self.metrics_due=now+1
         decoded=self.rates.sample(self.decoder.performance_snapshot(),self.presented,self.present_ns)
-        received=self.transport_rates.sample(self.session.metrics_snapshot())
+        network=self.session.metrics_snapshot()
+        received=self.transport_rates.sample(network)
+        sample=dict(vars(network),presented=self.presented)
+        if received:sample['received_mfps']=round(received[0]*1000)
+        if decoded:
+            sample.update(zip(('decoded_mfps','presented_mfps','decode_us','convert_us','present_us'),
+                              (round(v*1000) for v in decoded)))
+        timing=getattr(self.session,'video_timing_snapshot',None)
+        if timing:
+            queued,idr,peak=timing()
+            sample.update(queue_ms=queued,idr_ms=idr,peak_au=peak)
+        if self.monitor:
+            sample.update(self.session.diagnostics_snapshot())
+            self.monitor.record('sample',sample)
+            if self.monitor.failed:self.log_location.setText('本机监控日志写入失败，请检查 v3/.runtime/monitor 权限。')
         size=f'{self.actual_size[0]}×{self.actual_size[1]}' if self.actual_size else '—'
         rx=f'{received[0]:.1f}' if received else '—'
         output=f'{decoded[0]:.1f}' if decoded else '—'
@@ -509,9 +515,7 @@ class AoaWindow(QMainWindow):
         self.metrics.setText(f'实际尺寸 {size} · 接收 {rx} · 解码 {output} · 呈现调用 {shown} fps')
         if decoded:
             stages=f'本机平均解码 {decoded[2]:.2f} ms / 转换 {decoded[3]:.2f} ms / 呈现调用 {decoded[4]:.2f} ms'
-            timing=getattr(self.session,'video_timing_snapshot',None)
             if timing:
-                queued,idr,peak=timing()
                 queue_ms='—' if queued<0 else str(queued)
                 idr_ms='—' if idr<0 else str(idr)
                 stages+=f'\n本机出队最长等待 {queue_ms} ms · 队列峰值 {peak} 帧 · 最近请求至 IDR {idr_ms} ms'
@@ -540,6 +544,7 @@ class AoaWindow(QMainWindow):
                 else:
                     self.token=object();token=self.token
                     self.rates,self.transport_rates=RateWindow(),NetworkRateWindow()
+                    self.metrics.clear();self.stages.clear()
                     self.presented=self.present_ns=0;self.actual_size=None;self.metrics_due=0
                     self.decoder=Decoder(source=self.session.take_video,notify=lambda:self.notice.frame.emit(token))
                     if not self.show_pairing(value):self.disconnect_session()
@@ -550,6 +555,8 @@ class AoaWindow(QMainWindow):
             elif kind=='pairing':
                 if not self.show_pairing(value):self.disconnect_session()
             elif kind=='disconnect':
+                for event in self.session.drain_events():
+                    if event.kind in ('error','stopped'):self.handle_event(event)
                 self.session=self.decoder=None;self.capabilities=frozenset()
                 self.display.close()
                 if not self.last_error:self.status.setText('AOA 已断开。')
@@ -578,7 +585,9 @@ class AoaWindow(QMainWindow):
 def run_app() -> int:
     import sys
     app=QApplication.instance() or QApplication(sys.argv)
-    window=AoaWindow()
+    monitor=Monitor(ERRORS)
+    window=AoaWindow(monitor=monitor)
     app.applicationStateChanged.connect(window.application_state)
     window.show()
-    return app.exec()
+    try:return app.exec()
+    finally:monitor.close()

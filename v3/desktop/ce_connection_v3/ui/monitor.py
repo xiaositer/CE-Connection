@@ -1,0 +1,88 @@
+"""Bounded local numeric diagnostics. Only sanitized bytes enter the writer queue."""
+from pathlib import Path
+import json
+import queue
+import threading
+import time
+
+
+COUNTS = ('rx_messages tx_messages rx_plain_bytes rx_polls_expired last_message_type '
+          'configs frames_received frames_accepted pending_bytes buffered_bytes rx_ping '
+          'rx_pong tx_ping tx_pong last_complete_age_ms write_kind').split()
+METRICS = ('epoch generation video_bytes_received backpressure_events idr_requests '
+           'idr_received queued_au queued_bytes waiting_idr presented queue_ms idr_ms '
+           'peak_au decoded_mfps presented_mfps received_mfps decode_us convert_us present_us').split()
+ENUMS = {
+    'read_stage': ('none','header','body'),
+    'failure_point': ('none','auth_deadline','read_deadline','idr_deadline','inbound_idle',
+        'peer_eof','remote_error','config_state','config_same_generation_changed','video_state',
+        'frame_flags','idr_flag_mismatch','pts_regression','usb_write','protocol_write'),
+    'phase': ('tls_handshake','hello','auth','paired','awaiting_projection','remote_stop',
+        'video_config','video_frame','waiting_idr','streaming'),
+    'origin': ('local_validation','peer'),
+    'operation': ('usb_open','awaiting_app','tls_handshake','protocol'),
+    'reason': ('network','user','error','locked','projection_revoked'),
+    'stop_source': ('local_stop','remote_stop','remote_error','peer_eof','local_error'),
+}
+
+
+def safe_fields(data, codes=()):
+    allowed = dict(ENUMS, code=codes, first_error=(*codes,'none'))
+    fields = {key:data[key] for key, values in allowed.items()
+              if type(data.get(key)) is str and data[key] in values}
+    for key in COUNTS + METRICS:
+        value = data.get(key)
+        maximum = 255 if key in ('last_message_type','write_kind') else 2**63-1
+        if type(value) is int and 0 <= value <= maximum:
+            fields[key] = value
+    for key in ('resources_released', 'peer_resources_released'):
+        value = data.get(key)
+        if type(value) is bool:
+            fields[key] = int(value)
+    return fields
+
+
+class Monitor:
+    def __init__(self, codes, directory=None, limit=1024*1024):
+        self.path = (directory or Path(__file__).resolve().parents[3]/'.runtime'/'monitor')/'aoa.jsonl'
+        self.codes = frozenset(codes)
+        self.limit = limit
+        self.pending = queue.Queue(maxsize=64)
+        self.failed = False
+        self.thread = threading.Thread(target=self._write, daemon=True, name='aoa-monitor')
+        self.thread.start()
+
+    def _push(self, item):
+        try:
+            self.pending.put_nowait(item)
+        except queue.Full:
+            try:
+                self.pending.get_nowait()
+            except queue.Empty:
+                pass
+            self.pending.put_nowait(item)
+
+    def record(self, kind, data):
+        if type(kind) is not str or kind not in ('sample','error','stopped'):
+            return
+        row = dict(kind=kind,t_ms=time.monotonic_ns()//1_000_000,**safe_fields(data,self.codes))
+        self._push((json.dumps(row,separators=(',',':'))+'\n').encode('ascii'))
+
+    def close(self):
+        self._push(None)
+        self.thread.join(.5)
+
+    def _write(self):
+        path = self.path
+        try:
+            path.parent.mkdir(parents=True,exist_ok=True)
+            while (line := self.pending.get()) is not None:
+                if path.exists() and path.stat().st_size + len(line) > self.limit:
+                    backup = path.with_suffix('.jsonl.1')
+                    if backup.exists():
+                        backup.replace(path.with_suffix('.jsonl.2'))
+                    path.replace(backup)
+                with path.open('ab') as out:
+                    out.write(line)
+        except OSError:
+            self.failed = True
