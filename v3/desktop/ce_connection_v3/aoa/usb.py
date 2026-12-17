@@ -201,21 +201,28 @@ class BulkTransport:
 
     def write(self, data, deadline):
         offset = 0
+        deadline = min(deadline, time.monotonic()+2)
         while offset<len(data):
             if self.cancel.is_set():
                 raise NetworkError('usb_cancelled')
-            if time.monotonic()>=deadline:
+            # Unlike a read poll, an OUT timeout cannot safely be retried.
+            # Never pass 0 to libusb: that means an unbounded wait.
+            remaining_ms = int((deadline-time.monotonic())*1000)
+            if remaining_ms < 1:
                 raise NetworkError('usb_timeout')
+            chunk = data[offset:offset+16384]
             try:
-                n = self.device.write(self.ep_out,data[offset:offset+16384],timeout=100)
+                n = self.device.write(self.ep_out,chunk,timeout=remaining_ms)
             except self.core.USBTimeoutError:
                 # PyUSB does not expose a reliable partial transferred count here.
                 # Replaying the slice could duplicate TLS ciphertext. Fail closed.
                 raise NetworkError('usb_timeout') from None
             except self.core.USBError:
                 raise NetworkError('usb_disconnected') from None
-            if n<=0:
+            if type(n) is not int or not 0 < n <= len(chunk):
                 raise NetworkError('usb_disconnected')
+            if time.monotonic() >= deadline:
+                raise NetworkError('usb_timeout')
             offset += n
 
     def hid_request(self, request, hid_id, value=0, data=b'',cleanup=False):

@@ -246,7 +246,9 @@ class AoaWindow(QMainWindow):
         if self.session and state=='streaming' and not self.capabilities:
             self.control.setText('AOA2 HID 不可用（设备/手机未协商键鼠能力）')
         else:
-            self.control.setText('启用 AOA2 HID 键鼠（默认关闭，需手机本次确认）')
+            self.control.setText('键鼠已授权，投屏窗口失焦将关闭控制' if self.control_allowed else
+                                 '等待确认，请在手机前台的 v3 应用中允许本次控制' if self.control.isChecked() else
+                                 '启用 AOA2 HID 键鼠（默认关闭，请先将手机 v3 应用切到前台）')
 
     def check_drivers(self):
         if self.closing or self.session is not None or self.worker is not None:return
@@ -363,8 +365,11 @@ class AoaWindow(QMainWindow):
         if not self.session:return
         if not enabled:
             self.disable_control()
+            self.update_controls()
             return
-        try:self.session.set_control_enabled(bool(enabled))
+        try:
+            self.session.set_control_enabled(True)
+            self.update_controls()
         except Exception:
             self.disable_control();self.fail('unsupported')
 
@@ -460,7 +465,8 @@ class AoaWindow(QMainWindow):
             app=QApplication.instance()
             active=app is not None and app.applicationState()==Qt.ApplicationState.ApplicationActive
             permitted=(data.get('enabled') is True and self.control.isChecked()
-                       and self.session.state=='streaming' and active and self.display.isVisible())
+                       and self.session.state=='streaming' and active and self.display.isVisible()
+                       and self.capabilities and not self.stop_pending and not self.closing)
             if permitted:
                 self.control_allowed=True
                 self.display.enable_input(True)
@@ -469,7 +475,7 @@ class AoaWindow(QMainWindow):
                 self.display.activateWindow()
                 self.display.setFocus(Qt.FocusReason.OtherFocusReason)
             else:
-                self.disable_control(notify_core=False)
+                self.disable_control(notify_core=data.get('enabled') is True)
         elif event.kind=='status':
             caps=data.get('control_capabilities')
             if isinstance(caps,(list,tuple)):
@@ -485,7 +491,9 @@ class AoaWindow(QMainWindow):
             if data.get('projection_granted') is False:
                 stale=state in ('paired','awaiting_projection') and reason=='none' and self.session.state=='streaming'
                 if not stale:self.disable_control(notify_core=False);self.clear_frame()
-            if data.get('user_control_enabled') is False:self.disable_control(notify_core=False)
+            # Ordinary STATUS false can arrive while the phone is awaiting consent.
+            if data.get('user_control_enabled') is False and self.control_allowed:
+                self.disable_control(notify_core=False)
             if state in ('stopping','stopped'):self.disable_control(notify_core=False);self.clear_frame()
 
     def update_metrics(self):
@@ -499,7 +507,15 @@ class AoaWindow(QMainWindow):
         output=f'{decoded[0]:.1f}' if decoded else '—'
         shown=f'{decoded[1]:.1f}' if decoded else '—'
         self.metrics.setText(f'实际尺寸 {size} · 接收 {rx} · 解码 {output} · 呈现调用 {shown} fps')
-        if decoded:self.stages.setText(f'本机平均解码 {decoded[2]:.2f} ms / 转换 {decoded[3]:.2f} ms / 呈现调用 {decoded[4]:.2f} ms；不是屏幕实显FPS或跨端延迟')
+        if decoded:
+            stages=f'本机平均解码 {decoded[2]:.2f} ms / 转换 {decoded[3]:.2f} ms / 呈现调用 {decoded[4]:.2f} ms'
+            timing=getattr(self.session,'video_timing_snapshot',None)
+            if timing:
+                queued,idr,peak=timing()
+                queue_ms='—' if queued<0 else str(queued)
+                idr_ms='—' if idr<0 else str(idr)
+                stages+=f'\n本机出队最长等待 {queue_ms} ms · 队列峰值 {peak} 帧 · 最近请求至 IDR {idr_ms} ms'
+            self.stages.setText(stages+'；不是屏幕实显FPS或跨端延迟')
 
     def tick(self):
         if self.worker and not self.worker.is_alive():

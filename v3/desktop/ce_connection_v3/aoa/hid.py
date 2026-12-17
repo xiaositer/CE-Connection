@@ -41,8 +41,10 @@ class HidDevices:
                     continue
                 if hid_id in self.registered:
                     continue
-                self.bulk.hid_request(54,hid_id,len(descriptor))
+                result = self.bulk.hid_request(54,hid_id,len(descriptor))
                 self.registered.add(hid_id)
+                if result != 0:
+                    raise NetworkError("usb_descriptor")
                 if self.bulk.hid_request(56,hid_id,0,descriptor)!=len(descriptor):
                     raise NetworkError('usb_descriptor')
         except Exception:
@@ -73,7 +75,8 @@ class HidDevices:
             except Exception:
                 errors.append('hid_release_failed')
             try:
-                self.bulk.hid_request(55,hid_id,cleanup=True)
+                if self.bulk.hid_request(55,hid_id,cleanup=True) != 0:
+                    errors.append("hid_unregister_failed")
             except Exception:
                 errors.append('hid_unregister_failed')
             self.registered.discard(hid_id)

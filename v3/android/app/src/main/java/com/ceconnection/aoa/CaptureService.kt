@@ -116,6 +116,8 @@ class CaptureService : Service() {
             setInteger(MediaFormat.KEY_BIT_RATE, options.bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, options.fps)
             setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, options.fps.toFloat())
+            // Feed a pending sync request even when the projection surface goes idle.
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)

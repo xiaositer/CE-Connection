@@ -138,6 +138,8 @@ class AoaSession:
             self._frame_count = self._accepted_count = 0
             self._video_bytes_received = self._backpressure_events = 0
             self._idr_requests = self._idr_received = 0
+            self._max_queue_ms = self._last_idr_ms = -1
+            self._peak_au = 0
             self._generation = 0
             self._waiting_idr = False
             self._videos.clear()
@@ -198,7 +200,16 @@ class AoaSession:
 
     def take_video(self):
         with self._lock:
-            return self._videos.popleft() if self._videos else None
+            if not self._videos:
+                return None
+            queued_at, video = self._videos.popleft()
+            self._max_queue_ms = max(self._max_queue_ms, int((time.monotonic()-queued_at)*1000))
+            return video
+
+    def video_timing_snapshot(self) -> tuple[int, int, int]:
+        """Local dequeue peak ms, latest requested IDR wait ms (-1 if absent), peak queued AU."""
+        with self._lock:
+            return self._max_queue_ms, self._last_idr_ms, self._peak_au
 
     def metrics_snapshot(self):
         # At most three AUs: bounded work; no I/O, payload or identity exposed.
@@ -207,7 +218,7 @@ class AoaSession:
                                   self._generation, self._frame_count, self._accepted_count,
                                   self._video_bytes_received, self._backpressure_events,
                                   self._idr_requests, self._idr_received, len(self._videos),
-                                  sum(len(v.data) for v in self._videos), int(self._waiting_idr))
+                                  sum(len(v.data) for _,v in self._videos), int(self._waiting_idr))
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -747,7 +758,16 @@ class AoaSession:
         with self._lock:
             self._video_bytes_received += len(payload)-9
             self._idr_received += int(idr)
-            if len(self._videos) >= 3 or sum(len(v.data) for v in self._videos)+len(payload)-9 > 8*1024*1024:
+            now = time.monotonic()
+            if self._idr_deadline is not None and now >= self._idr_deadline:
+                self._failure_point = 'idr_deadline'
+                raise NetworkError('timeout')
+            if idr:
+                # Discard only pictures superseded by a validated random access point.
+                self._videos.clear()
+                if self._idr_deadline is not None:
+                    self._last_idr_ms = max(0, int((now - (self._idr_deadline - 2))*1000))
+            elif len(self._videos) >= 3 or sum(len(v.data) for _,v in self._videos)+len(payload)-9 > 8*1024*1024:
                 self._backpressure_events += 1
                 self._videos.clear()
                 self._waiting_idr = True
@@ -757,7 +777,8 @@ class AoaSession:
                 self._waiting_idr = False
                 self._idr_deadline = None
                 self._keyframe_pending = None
-                self._videos.append(EncodedVideo(generation, pts, idr, payload[9:], self._config))
+                self._videos.append((now, EncodedVideo(generation, pts, idr, payload[9:], self._config)))
+                self._peak_au = max(self._peak_au, len(self._videos))
                 self._accepted_count += 1
         if need_request and not accepted:
             self._request_keyframe('backpressure')

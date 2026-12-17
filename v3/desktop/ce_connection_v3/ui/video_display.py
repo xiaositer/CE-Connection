@@ -16,7 +16,7 @@ class VideoDisplay(QLabel):
         self.modifiers = 0
         self.usages = set()
         self.buttons = 0
-        self.last_pointer = None
+        self.wheel_delta = 0
         self.hid_position = (16384, 16384)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
@@ -36,7 +36,7 @@ class VideoDisplay(QLabel):
         self.modifiers = 0
         self.usages.clear()
         self.buttons = 0
-        self.last_pointer = None
+        self.wheel_delta = 0
         if had_keys:
             self.keyboard_report.emit(0, ())
         if had_mouse:
@@ -44,6 +44,11 @@ class VideoDisplay(QLabel):
 
     @staticmethod
     def usage(key):
+        # Qt may deliver punctuation as a shifted symbol on US layouts.
+        shifted = '!@#$%^&*()_+{}|:"~<>?'
+        if key in map(ord, shifted):
+            return (0x1e,0x1f,0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,
+                    0x2d,0x2e,0x2f,0x30,0x31,0x33,0x34,0x35,0x36,0x37,0x38)[shifted.index(chr(key))]
         if Qt.Key.Key_A.value <= key <= Qt.Key.Key_Z.value:
             return 4 + key - Qt.Key.Key_A.value
         if Qt.Key.Key_1.value <= key <= Qt.Key.Key_9.value:
@@ -52,7 +57,7 @@ class VideoDisplay(QLabel):
             return 0x3a + key - Qt.Key.Key_F1.value
         return {Qt.Key.Key_0.value:0x27, Qt.Key.Key_Return.value:0x28,
                 Qt.Key.Key_Enter.value:0x28, Qt.Key.Key_Escape.value:0x29,
-                Qt.Key.Key_Backspace.value:0x2a, Qt.Key.Key_Tab.value:0x2b,
+                Qt.Key.Key_Backspace.value:0x2a, Qt.Key.Key_Tab.value:0x2b, Qt.Key.Key_Backtab.value:0x2b,
                 Qt.Key.Key_Space.value:0x2c, Qt.Key.Key_Right.value:0x4f,
                 Qt.Key.Key_Left.value:0x50, Qt.Key.Key_Down.value:0x51,
                 Qt.Key.Key_Up.value:0x52, Qt.Key.Key_Delete.value:0x4c,
@@ -66,7 +71,7 @@ class VideoDisplay(QLabel):
                 Qt.Key.Key_PageUp.value:0x4b, Qt.Key.Key_PageDown.value:0x4e}.get(key)
 
     def key_event(self, event, pressed):
-        if not self.input_enabled:
+        if not self.input_enabled or not self.hasFocus():
             event.ignore()
             return
         if event.isAutoRepeat():
@@ -94,6 +99,9 @@ class VideoDisplay(QLabel):
         self.keyboard_report.emit(self.modifiers, tuple(sorted(self.usages)))
         event.accept()
 
+    def focusNextPrevChild(self, next):
+        return False if self.input_enabled else super().focusNextPrevChild(next)
+
     def keyPressEvent(self, event):
         self.key_event(event, True)
 
@@ -101,7 +109,7 @@ class VideoDisplay(QLabel):
         self.key_event(event, False)
 
     def mouse_button(self, event, pressed):
-        if not self.input_enabled:
+        if not self.input_enabled or not self.hasFocus():
             event.ignore()
             return
         point = self.mapped_point(event)
@@ -118,7 +126,9 @@ class VideoDisplay(QLabel):
 
     def mousePressEvent(self, event):
         self.setFocus()
-        self.last_pointer = (event.position().x(), event.position().y())
+        self.mouse_button(event, True)
+
+    def mouseDoubleClickEvent(self, event):
         self.mouse_button(event, True)
 
     def mouseReleaseEvent(self, event):
@@ -128,37 +138,51 @@ class VideoDisplay(QLabel):
         pixmap = self.pixmap()
         if pixmap.isNull():
             return None
+        size = pixmap.deviceIndependentSize()
         rect = self.contentsRect()
-        left = rect.x() + (rect.width() - pixmap.width()) / 2
-        top = rect.y() + (rect.height() - pixmap.height()) / 2
+        left = rect.x() + (rect.width() - size.width()) / 2
+        top = rect.y() + (rect.height() - size.height()) / 2
         x, y = event.position().x() - left, event.position().y() - top
-        if not (0 <= x < pixmap.width() and 0 <= y < pixmap.height()):
+        if not (0 <= x < size.width() and 0 <= y < size.height()):
             return None
-        return (min(32767, int(x * 32767 / max(1, pixmap.width() - 1))),
-                min(32767, int(y * 32767 / max(1, pixmap.height() - 1))))
+        return (min(32767, int(x * 32767 / max(1, size.width() - 1))),
+                min(32767, int(y * 32767 / max(1, size.height() - 1))))
 
     def mouseMoveEvent(self, event):
         point = self.mapped_point(event)
-        if self.input_enabled and self.hasFocus() and point is not None:
+        if self.input_enabled and point is None:
+            self.release_all()
+        elif self.input_enabled and self.hasFocus():
             self.hid_position = point
             self.mouse_report.emit(*point, self.buttons, 0)
         event.accept()
 
     def wheelEvent(self, event):
         if self.input_enabled and self.hasFocus():
-            wheel = max(-127, min(127, round(event.angleDelta().y() / 120)))
+            point = self.mapped_point(event)
+            if point is None:
+                self.release_all()
+                event.accept()
+                return
+            self.hid_position = point
+            self.wheel_delta += event.angleDelta().y()
+            steps = int(self.wheel_delta / 120)
+            self.wheel_delta -= steps * 120
+            wheel = max(-127, min(127, steps))
             if wheel:
                 self.mouse_report.emit(*self.hid_position, self.buttons, wheel)
             event.accept()
         else:
             event.ignore()
+
     def focusOutEvent(self, event):
-        self.release_requested.emit()
+        if self.input_enabled:
+            self.release_requested.emit()
         self.release_all()
         super().focusOutEvent(event)
 
     def leaveEvent(self, event):
-        self.release_requested.emit()
+        # Pointer exit releases held inputs. Actual focus loss revokes control.
         self.release_all()
         super().leaveEvent(event)
 

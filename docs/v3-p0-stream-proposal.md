@@ -1,0 +1,1 @@
+P0 视频提案。PC 的 AoaSession.video_timing_snapshot() -> tuple[int,int,int] 依次为当前会话出队 AU 最大等待毫秒、最近一次实际请求到合法 IDR 的毫秒（无样本为 -1）、接收队列峰值 AU。仅本机单调时钟，不代表端到端。NetworkMetrics 和 wire 不变。新 IDR 到达主动淘汰同代积压，保持 3 AU / 8 MiB、每秒一次请求、首请求后两秒硬期限。Android 静止画面配置有限间隔重复输入供同步帧，编码端同样用新 IDR 替换积压。PC USB 写按剩余预算分配单次超时，总限两秒，未知写量不重发。离线模拟和 Android 编译独立于实机验收。

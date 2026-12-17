@@ -1,0 +1,117 @@
+"""Offscreen only. No physical input, devices, identities or real sessions."""
+import os
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+from PySide6.QtCore import Qt, QPointF, QPoint, QEvent
+from PySide6.QtGui import QPixmap, QFocusEvent
+from PySide6.QtWidgets import QApplication
+
+from .window import AoaWindow
+from ..aoa.hid import HidDevices, NetworkError, mouse_bytes, keyboard_bytes
+
+
+class HidChecks(unittest.TestCase):
+    def test_registration_and_release(self):
+        bulk = Mock(protocol_version=2)
+        bulk.hid_request.side_effect = lambda req, hid, index=0, data=b'', **kw: len(data)
+        devices = HidDevices(bulk)
+        devices.enable(['aoa_keyboard', 'aoa_mouse'])
+        devices.keyboard(keyboard_bytes(2, (4,)))
+        devices.mouse(mouse_bytes(2, 3, 1))
+        self.assertEqual(devices.disable(), ())
+        calls = bulk.hid_request.call_args_list
+        self.assertEqual([c.args[0] for c in calls], [54,56,54,56,57,57,57,55,57,55])
+        self.assertIn(mouse_bytes(2, 3),[c.kwargs.get('data') for c in calls[-4:]])
+        self.assertFalse(devices.registered)
+
+    def test_failed_register_rolls_back(self):
+        bulk = Mock(protocol_version=2)
+        bulk.hid_request.side_effect = [1,8,0]
+        devices = HidDevices(bulk)
+        with self.assertRaises(NetworkError):
+            devices.enable(['aoa_keyboard'])
+        self.assertFalse(devices.registered)
+        self.assertEqual([c.args[0] for c in bulk.hid_request.call_args_list],[54,57,55])
+        from ..aoa.hid import KEYBOARD
+        bulk.hid_request.side_effect = [0,len(KEYBOARD),8,1]
+        devices.enable(['aoa_keyboard'])
+        self.assertEqual(devices.disable(), ('hid_unregister_failed',))
+
+
+class InputChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.view = AoaWindow()
+        self.view.timer.stop()
+        self.view.keepalive.stop()
+        self.view.session = Mock(state='streaming')
+        self.view.capabilities = {'aoa_mouse','aoa_keyboard'}
+        self.view.update_controls()
+        self.display = self.view.display
+        self.display.resize(200,100)
+        image = QPixmap(200, 200)
+        image.setDevicePixelRatio(2)
+        self.display.setPixmap(image)
+        self.display.hasFocus = lambda: True
+
+    def tearDown(self):
+        self.view.session = None
+        self.view.close_ready = True
+        self.view.close()
+
+    def event(self, x, y):
+        return NS(position=lambda:QPointF(x,y), button=lambda:Qt.MouseButton.LeftButton,
+                  angleDelta=lambda:QPoint(0,60),accept=lambda:None,ignore=lambda:None)
+
+    def test_pending_and_late_grant(self):
+        v = self.view
+        v.control.setChecked(True)
+        v.session.set_control_enabled.assert_called_once_with(True)
+        v.handle_event(NS(kind='status',metadata=dict(state='streaming',
+                       projection_granted=True,user_control_enabled=False)))
+        self.assertTrue(v.control.isChecked())
+        self.display.mouse_button(self.event(60,10),True)
+        v.session.mouse_report.assert_not_called()
+        v.control.setChecked(False)
+        v.session.release_inputs.reset_mock()
+        v.handle_event(NS(kind='control',metadata=dict(enabled=True)))
+        self.assertFalse(self.display.input_enabled)
+        v.session.release_inputs.assert_called_once()
+
+    def test_drag_letterbox_wheel_and_focus(self):
+        d = self.display
+        self.view.control_allowed = True
+        d.enable_input(True)
+        report = self.view.session.mouse_report
+        d.mouse_button(self.event(50,0),True)
+        report.assert_called_with(0,0,buttons=1,wheel=0)
+        d.mouseMoveEvent(self.event(149,99))
+        report.assert_called_with(32767,32767,buttons=1,wheel=0)
+        d.mouseMoveEvent(self.event(150,99))
+        report.assert_called_with(32767,32767,buttons=0,wheel=0)
+        d.wheelEvent(self.event(50,0))
+        d.wheelEvent(self.event(50,0))
+        report.assert_called_with(0,0,buttons=0,wheel=1)
+        d.mouseDoubleClickEvent(self.event(50,0))
+        d.leaveEvent(QEvent(QEvent.Type.Leave))
+        report.assert_called_with(0,0,buttons=0,wheel=0)
+        self.assertTrue(d.input_enabled)
+        d.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+        self.assertFalse(d.input_enabled)
+        self.view.session.release_inputs.assert_called_once()
+
+    def test_keyboard_and_leave(self):
+        d = self.display
+        self.view.control_allowed = True
+        d.enable_input(True)
+        report = self.view.session.keyboard_report
+        for key in (Qt.Key.Key_Shift.value, ord('!')):
+            d.key_event(NS(key=lambda:key,isAutoRepeat=lambda:False,accept=lambda:None),True)
+        report.assert_called_with(2,(30,))
+        d.leaveEvent(QEvent(QEvent.Type.Leave))
+        report.assert_called_with(0,())

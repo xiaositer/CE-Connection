@@ -39,6 +39,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     private var pingId = 0L
     private var syncPending = false
     private var syncDispatched = false
+    private var syncSatisfied = false
     private var syncLast = 0L
     private var syncDeadline = 0L
     @Volatile private var readPhase = "connect"
@@ -85,7 +86,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 if (closed) { tls.close(); return@Thread }
                 socket = tls
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.1-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.2-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
                 val hello = readMessage(2)
                 require(hello.getString("version") == "3.0-AOA-M1" && hello.getString("auth_method") == "one_time_token")
@@ -177,8 +178,11 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     fun frame(pts: Long, idr: Boolean, data: ByteArray) {
         if (closed || stopping) return
         require(pts >= 0 && data.isNotEmpty() && data.size <= 4194304 - 9)
-        synchronized(lock) {
-            if (config == null) return
+        val expired = synchronized(lock) {
+            if (closed || stopping || config == null) return
+            if (syncDeadline != 0L && System.nanoTime() >= syncDeadline) return@synchronized true
+            // A new IDR supersedes queued pictures, but never discard a pending CONFIG.
+            if (idr && video.removeAll { it.type == 8 }) queuedBytes = 0
             if (video.count { it.type == 8 } >= 3 || queuedBytes + data.size + 9 > 8 * 1024 * 1024) {
                 video.clear(); queuedBytes = 0; waitingIdr = true
                 video.add(config!!)
@@ -186,29 +190,39 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
             }
             if (waitingIdr && !idr) return
             waitingIdr = false
-            if (idr) { syncDeadline = 0L; syncPending = false }
+            if (idr) {
+                syncDeadline = 0L
+                syncPending = false
+                // A queued codec callback may still acknowledge an already fulfilled request.
+                if (syncDispatched) syncSatisfied = true
+            }
             val payload = ByteBuffer.allocate(data.size + 9).putLong(pts).put(if (idr) 1.toByte() else 0.toByte()).put(data).array()
             video.add(WireMessage(8, 1, payload)); queuedBytes += payload.size; lock.notifyAll()
+            false
         }
+        if (expired) fail("N_IDR_TIMEOUT")
     }
     private fun requestSync() { synchronized(lock) { syncPending = true } }
     private fun maintainSync(now: Long) {
         val expired = synchronized(lock) { syncDeadline != 0L && now >= syncDeadline }
         if (expired) { fail("N_IDR_TIMEOUT"); return }
         val dispatch = synchronized(lock) {
-            if (syncPending && !syncDispatched && onKeyframe != null && now - syncLast >= 1_000_000_000L) {
-                syncPending = false; syncDispatched = true; true
+            // At most one retry inside the original two-second window. No deadline extension.
+            val retry = syncDeadline != 0L && now < syncDeadline
+            if ((syncPending || retry) && !syncDispatched && onKeyframe != null && now - syncLast >= 1_000_000_000L) {
+                syncPending = false; syncDispatched = true; syncSatisfied = false; true
             } else false
         }
         if (dispatch) { onKeyframe?.invoke() ?: syncRequested(false) }
     }
     fun syncRequested(success: Boolean) {
         synchronized(lock) {
+            if (!syncDispatched) return
             syncDispatched = false
             if (success) {
                 syncLast = System.nanoTime()
                 // Limit starts on actual successful setParameters, never queueing or retry scheduling.
-                if (syncDeadline == 0L) syncDeadline = syncLast + 2_000_000_000L
+                if (!syncSatisfied && syncDeadline == 0L) syncDeadline = syncLast + 2_000_000_000L
             }
         }
         if (!success) fail("N_SYNC_REQUEST")
