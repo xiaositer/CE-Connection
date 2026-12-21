@@ -1,6 +1,6 @@
 # CE v3 AOA Android
 
-独立包 `com.ceconnection.aoa`，版本 `0.1.2-AOA` / code 3。v2并存。协议见 ../../docs/v3-contract.md，开发状态见 ../../docs/v3-android-notes.md。只含AOA+TLS投屏及本次HID许可，不含ADB/Root/网络地址、音频、Accessibility或中文输入。
+独立包 `com.ceconnection.aoa`，版本 `0.1.3-AOA` / code 4。v2并存。协议见 ../../docs/v3-contract.md，开发状态见 ../../docs/v3-android-notes.md。只含AOA+TLS投屏及本次HID许可，不含ADB/Root/网络地址、音频、Accessibility或中文输入。
 
 开发依赖与现有v2一致：JDK17、Gradle8.9、Android SDK34/build-tools34、AGP8.7.3、Kotlin2.0.21、JourneyApps4.3.0、ZXing3.5.3。没有复制工具/SDK/用户home/凭据。build-local.ps1引用 ../../android/.tools 的既有工具以及依赖cache；调试签名引用 ../../android/.user-home/debug.keystore。缺失时入口直接报错，不安装工具、不接受额外条款。
 

@@ -14,6 +14,7 @@ import java.util.UUID
 /** No saved credentials, network addresses, auto-shared screen or implicit control consent. */
 class MainActivity : Activity() {
     private lateinit var text: TextView
+    private lateinit var diagnostics: TextView
     private lateinit var usb: UsbManager
     private val main = Handler(Looper.getMainLooper())
     private var pairing: Pairing? = null
@@ -43,6 +44,7 @@ class MainActivity : Activity() {
     private val expiry = object : Runnable {
         override fun run() {
             val p = pairing
+            if (foreground) diagnostics.text = (client ?: ActiveConnection.client)?.summary().orEmpty()
             if (p != null && !p.validNow()) { dialog?.dismiss(); dialog = null; clearPairing(); show("二维码已过期，请在电脑刷新") }
             main.postDelayed(this, 1000)
         }
@@ -52,7 +54,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         usb = getSystemService(UsbManager::class.java)
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(28, 28, 28, 28) }
-        layout.addView(TextView(this).apply { text = "CE v3 AOA · 0.1.1\nUSB 配件连接，无需 IP。每次共享都需系统授权。" })
+        layout.addView(TextView(this).apply { text = "CE v3 AOA · ${packageManager.getPackageInfo(packageName, 0).versionName}\nUSB 配件连接，无需 IP。每次共享都需系统授权。" })
         text = TextView(this); layout.addView(text)
         fun button(label: String, action: () -> Unit) { layout.addView(Button(this).apply { text = label; setOnClickListener { action() } }) }
         button("扫码连接") {
@@ -72,7 +74,9 @@ class MainActivity : Activity() {
         button("关闭本次控制") { client?.control(false, "user"); show("已关闭本次控制") }
         button("停止并断开") { end("已停止，需重新配对") }
         layout.addView(TextView(this).apply { text = "扫码仅离线解析。相机拒绝时可粘贴电脑提供的配对 JSON；不打开其中的链接。反控还需手机明确许可，中文任意文本不支持。" })
-        setContentView(layout)
+        diagnostics = TextView(this)
+        layout.addView(diagnostics)
+        setContentView(ScrollView(this).apply { addView(layout) })
         registerReceiver(receiver, IntentFilter().apply { addAction(usbPermission); addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED) }, RECEIVER_NOT_EXPORTED)
         main.post(expiry)
         show("请在电脑选择 USB 设备并显示 AOA 配对码，然后扫码")

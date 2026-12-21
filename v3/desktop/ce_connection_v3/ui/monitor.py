@@ -12,7 +12,14 @@ COUNTS = ('rx_messages tx_messages rx_plain_bytes rx_polls_expired last_message_
 METRICS = ('epoch generation video_bytes_received backpressure_events idr_requests '
            'idr_received queued_au queued_bytes waiting_idr presented queue_ms idr_ms '
            'peak_au decoded_mfps presented_mfps received_mfps decode_us convert_us present_us').split()
+COUNTS += 'control_depth control_wait_ms ping_rtt_ms idr_bytes drop_superseded drop_overflow drop_wait_idr tls_in_bytes tls_out_bytes'.split()
+COUNTS += ['usb_'+direction+'_'+field for direction in ('read', 'write')
+           for field in ('last_us','peak_us','busy_ms','ok_age_ms')]
+COUNTS += ['cipher_bytes','cipher_peak_bytes','cipher_stalls']
+USB_STATUS = ('idle','busy','ok','poll','empty','timeout','error')
 ENUMS = {
+    'usb_read_status': USB_STATUS,
+    'usb_write_status': USB_STATUS,
     'read_stage': ('none','header','body'),
     'failure_point': ('none','auth_deadline','read_deadline','idr_deadline','inbound_idle',
         'peer_eof','remote_error','config_state','config_same_generation_changed','video_state',

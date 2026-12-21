@@ -37,6 +37,22 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     private var waitingIdr = true
     private var config: WireMessage? = null
     private var pingId = 0L
+    private val pingSent = java.util.concurrent.atomic.AtomicReference<Pair<Long, Long>?>(null)
+    @Volatile private var rttMs = -1L
+    @Volatile private var controlMs = -1L
+    @Volatile private var controlDepth = 0
+    @Volatile private var idrBytes = 0
+    @Volatile private var idrWait = -1L
+    @Volatile private var idrWrite = -1L
+    @Volatile private var superseded = 0L
+    @Volatile private var overflow = 0L
+    @Volatile private var skipped = 0L
+    @Volatile private var terminal: String? = null
+    fun summary() = (terminal ?: liveSummary()) + if (socket?.readerTimeout == true) "\n读线程退出超时" else ""
+    private fun liveSummary() = (socket?.summary() ?: "等待 TLS") +
+        "\nIDR ${idrBytes}B 请求等待/发送 $idrWait/$idrWrite ms" +
+        "\n心跳 RTT ${rttMs}ms 控制队列 $controlDepth 等待 ${controlMs}ms" +
+        "\n丢帧 替换/溢出/等待 $superseded/$overflow/$skipped"
     private var syncPending = false
     private var syncDispatched = false
     private var syncSatisfied = false
@@ -82,11 +98,11 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 if (closed) { usb.close(); return@Thread }
                 val tls = UsbTls(usb, pin)
                 socket = tls
+                if (closed) { tls.close(); return@Thread }
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
-                socket = tls
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.2-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.3-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
                 val hello = readMessage(2)
                 require(hello.getString("version") == "3.0-AOA-M1" && hello.getString("auth_method") == "one_time_token")
@@ -159,7 +175,9 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
         synchronized(lock) {
             if (closed) return
             if (controls.size >= 32) { fail("N_CONTROL_QUEUE_LIMIT"); return }
-            controls.add(WireMessage(type, 0, value.toString().toByteArray(Charsets.UTF_8)))
+            controls.add(WireMessage(type, 0, value.toString().toByteArray(Charsets.UTF_8),
+                if (type == 10) value.getLong("ping_id") else -1L))
+            controlDepth = controls.size
             lock.notifyAll()
         }
     }
@@ -182,15 +200,21 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
             if (closed || stopping || config == null) return
             if (syncDeadline != 0L && System.nanoTime() >= syncDeadline) return@synchronized true
             // A new IDR supersedes queued pictures, but never discard a pending CONFIG.
-            if (idr && video.removeAll { it.type == 8 }) queuedBytes = 0
+            if (idr) {
+                superseded += video.count { it.type == 8 }
+                if (video.removeAll { it.type == 8 }) queuedBytes = 0
+            }
             if (video.count { it.type == 8 } >= 3 || queuedBytes + data.size + 9 > 8 * 1024 * 1024) {
+                overflow += video.count { it.type == 8 }
                 video.clear(); queuedBytes = 0; waitingIdr = true
                 video.add(config!!)
                 requestSync()
             }
-            if (waitingIdr && !idr) return
+            if (waitingIdr && !idr) { skipped++; return }
             waitingIdr = false
             if (idr) {
+                idrBytes = data.size
+                if (syncDeadline != 0L) idrWait = (System.nanoTime() - syncDeadline + 2_000_000_000L) / 1_000_000
                 syncDeadline = 0L
                 syncPending = false
                 // A queued codec callback may still acknowledge an already fulfilled request.
@@ -233,11 +257,15 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 val message = synchronized(lock) {
                     while (!closed && controls.isEmpty() && video.isEmpty()) lock.wait()
                     if (closed) return
-                    if (controls.isNotEmpty()) controls.removeFirst() else video.removeFirst().also {
+                    if (controls.isNotEmpty()) controls.removeFirst().also {
+                        controlDepth = controls.size
+                        controlMs = (System.nanoTime() - it.queuedAt) / 1_000_000
+                    } else video.removeFirst().also {
                         if (it.type == 8) queuedBytes -= it.payload.size
                     }
                 }
                 writeStarted = System.nanoTime()
+                if (message.type == 10) pingSent.set(message.ping to writeStarted)
                 writerPhase = "get_stream"
                 val stream = socket!!
                 check(outSequence < Long.MAX_VALUE)
@@ -248,6 +276,8 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 writerPhase = "flush"
 
                 if (message.type == 10) pingTx++
+                if (message.type == 8 && message.payload[8].toInt() == 1)
+                    idrWrite = (System.nanoTime() - writeStarted) / 1_000_000
                 if (message.type == 11) pongTx++
                 if (message.type == 7) { sentConfigs++; diagnose("N_CONFIG_SENT") }
                 if (message.type == 8) { sentFrames++; if (sentFrames == 1L) diagnose("N_FIRST_FRAME_SENT") }
@@ -299,7 +329,13 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
             }
             9 -> { check(state == "streaming"); require(json.getString("reason") in setOf("startup", "backpressure", "decode_error")); requestSync() }
             10 -> { val id = json.get("ping_id"); require(id is Long && id in 0..0xffffffffL); pingRx++; sendJson(11, session().put("ping_id", id)) }
-            11 -> { val id = json.get("ping_id"); require(id is Long && id in 0..0xffffffffL); pongRx++ }
+            11 -> {
+                val id = json.get("ping_id"); require(id is Long && id in 0..0xffffffffL); pongRx++
+                pingSent.get()?.let {
+                    if (it.first == id && pingSent.compareAndSet(it, null))
+                        rttMs = (System.nanoTime() - it.second) / 1_000_000
+                }
+            }
             12 -> { require(json.getString("reason") in setOf("user", "projection_revoked", "locked", "network", "error")); control(false, "stopped"); stopping = true; clearVideo(); onStop?.invoke("user") ?: released("user", true) }
             13 -> {
                 check(stopping)
@@ -351,12 +387,17 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
         close(); onStop?.invoke("network"); notify("连接已结束（$code），请重新扫码配对")
     }
     fun close() {
-        if (closed) return
-        closed = true
+        synchronized(lock) {
+            if (closed) return
+            terminal = "停止时快照\n" + liveSummary()
+            closed = true
+            controls.clear()
+            video.clear()
+            lock.notifyAll()
+        }
         controlGranted = false; projectionGranted = false
         runCatching { socket?.close() }
         timer.shutdownNow()
-        synchronized(lock) { controls.clear(); video.clear(); lock.notifyAll() }
     }
 }
 

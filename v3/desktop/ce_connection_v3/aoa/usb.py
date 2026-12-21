@@ -70,8 +70,44 @@ def enumerate_devices(*, wait_for_metadata=False):
         raise NetworkError('usb_unavailable') from None
 
 
+class IoStats:
+    def __init__(self):
+        self.state = ('idle', 0, 0, None, None)
+
+    def measure(self, call, *args):
+        _, last, peak, ok, _ = self.state
+        start = time.monotonic_ns()
+        self.state = ('busy', last, peak, ok, start)
+        status = 'error'
+        try:
+            result = call(*args)
+            status = 'empty' if result == b'' else 'ok'
+            return result
+        except socket.timeout:
+            status = 'poll'
+            raise
+        except NetworkError as exc:
+            if str(exc) == 'usb_timeout':
+                status = 'timeout'
+            raise
+        finally:
+            end = time.monotonic_ns()
+            last = (end-start)//1000
+            self.state = (status, last, max(last, peak), end if status == 'ok' else ok, None)
+
+    def snapshot(self, prefix):
+        status, last, peak, ok, start = self.state
+        now = time.monotonic_ns()
+        fields = dict(status=status, last_us=last, peak_us=peak,
+                      busy_ms=0 if start is None else (now-start)//1000000)
+        if ok is not None:
+            fields['ok_age_ms'] = (now-ok)//1000000
+        return {prefix+k:v for k,v in fields.items()}
+
+
 class BulkTransport:
     def __init__(self, selector, cancel):
+        self.reads, self.writes = IoStats(), IoStats()
         self.selector,self.cancel = selector,cancel
         self.core,self.util = _library()
         self.device = None
@@ -190,6 +226,9 @@ class BulkTransport:
             raise NetworkError('usb_permission') from None
 
     def read(self, size=16384, timeout=.1):
+        return self.reads.measure(self._read, size, timeout)
+
+    def _read(self, size, timeout):
         if self.cancel.is_set() or self.device is None:
             raise NetworkError('usb_cancelled')
         try:
@@ -200,6 +239,9 @@ class BulkTransport:
             raise NetworkError('usb_disconnected') from None
 
     def write(self, data, deadline):
+        return self.writes.measure(self._write, data, deadline)
+
+    def _write(self, data, deadline):
         offset = 0
         deadline = min(deadline, time.monotonic()+2)
         while offset<len(data):

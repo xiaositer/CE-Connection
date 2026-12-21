@@ -13,31 +13,13 @@ import javax.net.ssl.*
 internal class UsbTls(private val usb: AccessoryIo, private val pin: String) : Closeable {
     private val engine: SSLEngine
     private val lock = Object()
-    // Accessory drivers can block in read even after poll. Never put that syscall
-    // on the SSLEngine owner. One outstanding read, one bounded handoff.
-    private var encrypted: ByteArray? = null
-    private var readRequested = false
-    private fun readUsb() {
-        val buffer = ByteArray(16384)
-        try {
-            while (!closed) {
-                synchronized(lock) {
-                    while (!readRequested && !closed) lock.wait()
-                    if (closed) return
-                }
-                val count = usb.read(buffer)
-                if (count == 0) continue
-                synchronized(lock) {
-                    if (closed) return
-                    encrypted = buffer.copyOf(count)
-                    readRequested = false
-                    lock.notifyAll()
-                }
-            }
-        } catch (_: Exception) { close() }
-    }
+    private val reader = CipherReader(lock, usb::read)
+    @Volatile private var pendingWrite = 0
+    @Volatile var readerTimeout = false
+        private set
+    fun summary() = "${reader.summary()}\nUSB 读 ${usb.reads.summary()}\n写 ${usb.writes.summary()}\nTLS 明文积压 收/发 $inboundBytes/$pendingWrite B"
     private val inbound = ArrayDeque<ByteArray>()
-    private var inboundBytes = 0
+    @Volatile private var inboundBytes = 0
     private var inputOffset = 0
     private var outbound: ByteBuffer? = null
     private var failure = false
@@ -61,7 +43,7 @@ internal class UsbTls(private val usb: AccessoryIo, private val pin: String) : C
         }
         require(android.net.ssl.SSLEngines.isSupportedEngine(engine))
         android.net.ssl.SSLEngines.setUseSessionTickets(engine, false)
-        Thread({ readUsb() }, "ce-v3-usb-reader").start()
+        reader.start()
         Thread({ pump() }, "ce-v3-tls-pump").start()
     }
     fun awaitReady() {
@@ -106,6 +88,7 @@ internal class UsbTls(private val usb: AccessoryIo, private val pin: String) : C
                 while (outbound != null && !closed) waitUntil(end)
                 check(!closed)
                 outbound = ByteBuffer.wrap(bytes.copyOfRange(offset, offset + n))
+                pendingWrite = n
                 lock.notifyAll()
                 while (outbound != null && !closed) waitUntil(end)
                 check(!closed)
@@ -132,19 +115,14 @@ internal class UsbTls(private val usb: AccessoryIo, private val pin: String) : C
         fun receiveInput() {
             require(netIn.remaining() >= 16384)
             synchronized(lock) {
-                if (encrypted == null && !closed) {
-                    readRequested = true
-                    lock.notifyAll()
-                    if (!ready || outbound == null) lock.wait(50)
-                }
-                encrypted?.let { netIn.put(it) }
-                encrypted = null
+                reader.transfer(netIn, !ready || outbound == null)
             }
         }
         fun unwrap(): Boolean {
             plain.clear(); netIn.flip()
             val result = engine.unwrap(netIn, plain)
             netIn.compact()
+            if (result.bytesConsumed() > 0) reader.consumed(result.bytesConsumed())
             when (result.status) {
                 SSLEngineResult.Status.CLOSED -> throw EOFException()
                 SSLEngineResult.Status.BUFFER_OVERFLOW -> error("TLS_PLAIN_LIMIT")
@@ -188,7 +166,7 @@ internal class UsbTls(private val usb: AccessoryIo, private val pin: String) : C
                         if (pending != null) {
                             netOut.clear(); val r = engine.wrap(pending, netOut)
                             check(r.status == SSLEngineResult.Status.OK); sendOutput()
-                            if (!pending.hasRemaining()) synchronized(lock) { outbound = null; lock.notifyAll() }
+                            if (!pending.hasRemaining()) synchronized(lock) { outbound = null; pendingWrite = 0; lock.notifyAll() }
                         }
                         val room = synchronized(lock) { inboundBytes <= 192 * 1024 }
                         if (room) {
@@ -199,11 +177,22 @@ internal class UsbTls(private val usb: AccessoryIo, private val pin: String) : C
             }
         } catch (_: Exception) {
             synchronized(lock) { failure = true }
-        } finally { close() }
+        } finally {
+            close()
+            // Only this background owner may wait. Activity callbacks just signal shutdown.
+            readerTimeout = !reader.awaitStop()
+        }
     }
     override fun close() {
-        closed = true
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            reader.stop()
+            inbound.clear()
+            inboundBytes = 0
+            outbound = null
+            lock.notifyAll()
+        }
         usb.close()
-        synchronized(lock) { inbound.clear(); inboundBytes = 0; outbound = null; lock.notifyAll() }
     }
 }

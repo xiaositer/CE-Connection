@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from ce_connection_v3.aoa.session import AoaSession, SessionOptions
-from ce_connection_v3.aoa.usb import BulkTransport, DeviceSelector
+from ce_connection_v3.aoa.usb import BulkTransport, DeviceSelector, IoStats
 from ce_connection_v3.protocol.wire import NetworkError
 
 
@@ -32,6 +32,8 @@ class VideoRecovery(unittest.TestCase):
         self.frame(2)
         self.frame(3, True)
         self.assertEqual(self.s.metrics_snapshot().queued_bytes, 4)
+        snapshot = self.s.diagnostics_snapshot()
+        self.assertEqual((snapshot['idr_bytes'], snapshot['drop_superseded']), (4, 2))
         self.now = .125
         self.assertEqual(self.s.take_video().presentation_time_us, 3)
         self.assertIsNone(self.s.take_video())
@@ -45,6 +47,8 @@ class VideoRecovery(unittest.TestCase):
         self.assertEqual(self.s._send.call_count, 1)
         self.assertEqual(self.s.metrics_snapshot().backpressure_events, 1)
         self.assertEqual(self.s.metrics_snapshot().frames_accepted, 3)
+        snapshot = self.s.diagnostics_snapshot()
+        self.assertEqual((snapshot['drop_overflow'], snapshot['drop_wait_idr']), (3, 8))
 
     def test_recovery_does_not_extend_deadline(self):
         self.overflow()
@@ -79,8 +83,10 @@ class VideoRecovery(unittest.TestCase):
 class WriteBudget(unittest.TestCase):
     def setUp(self):
         self.now = 0
-        self.enterContext(patch('ce_connection_v3.aoa.usb.time', monotonic=lambda: self.now))
+        self.enterContext(patch('ce_connection_v3.aoa.usb.time', monotonic=lambda: self.now,
+                                monotonic_ns=lambda: int(self.now * 1e9)))
         self.b = b = BulkTransport.__new__(BulkTransport)
+        b.writes = IoStats()
         b.core = SimpleNamespace(USBTimeoutError=TimeoutError, USBError=OSError)
         b.cancel = SimpleNamespace(is_set=lambda: False)
         b.ep_out = 1
@@ -92,6 +98,8 @@ class WriteBudget(unittest.TestCase):
             return min(2, len(data))
         self.b.device.write.side_effect = write
         self.b.write(b'abc', 5)
+        self.assertEqual(self.b.writes.snapshot(''), dict(status='ok', last_us=500000,
+                         peak_us=500000, busy_ms=0, ok_age_ms=0))
         self.assertEqual([(c.args[1], c.kwargs['timeout']) for c in self.b.device.write.call_args_list],
                          [(b'abc', 2000), (b'c', 1750)])
 

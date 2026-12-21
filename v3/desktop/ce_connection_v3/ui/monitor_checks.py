@@ -6,6 +6,12 @@ from .monitor import Monitor, safe_fields
 
 
 class MonitorTests(unittest.TestCase):
+    def test_io_fields(self):
+        metrics = dict(usb_read_status='busy', usb_read_busy_ms=10, usb_write_peak_us=123,
+                       tls_in_bytes=300, ping_rtt_ms=2, idr_bytes=400, drop_wait_idr=1)
+        self.assertEqual(safe_fields(dict(metrics, usb_write_status='SECRET',
+                                         control_depth=True, control_wait_ms=-1)), metrics)
+
     def test_release_flags(self):
         flags = dict(resources_released=True, peer_resources_released=False)
         fields = safe_fields(flags)

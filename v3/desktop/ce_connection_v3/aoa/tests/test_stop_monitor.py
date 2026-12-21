@@ -42,6 +42,24 @@ class StopMonitor(unittest.TestCase):
         self.assertNotIn('PRIVATE', str(stopped))
         return stopped
 
+    def test_deferred_release(self):
+        import threading
+        resume, released = threading.Event(), threading.Event()
+        reader = threading.Thread(target=resume.wait, args=(3,))
+        reader.start()
+        self.sock.reader.thread = reader
+        self.sock.close.side_effect = NetworkError('close_timeout')
+        self.bulk.close.side_effect = released.set
+        try:
+            stopped = self.finish()
+            self.assertFalse(stopped['resources_released'])
+            self.bulk.close.assert_not_called()
+        finally:
+            resume.set()
+        self.assertTrue(released.wait(1))
+        self.assertFalse(reader.is_alive())
+        self.bulk.close.assert_called_once()
+
     def test_peer_eof(self):
         d = self.finish()
         self.assertEqual((d['stop_source'],d['failure_point'],d['reason']),('peer_eof','peer_eof','network'))

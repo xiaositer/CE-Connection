@@ -1,4 +1,4 @@
-"""Isolated single-device AOA session; one owner for USB, TLS and HID I/O."""
+"""Isolated AOA session with a dedicated USB reader and one TLS owner."""
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +19,16 @@ from ..protocol.identity import prepare_context
 from .usb import BulkTransport, DeviceSelector
 from .tls import BioTLS
 from .hid import HidDevices, keyboard_bytes, mouse_bytes
+
+
+def _release_after_read(reader_thread, bulk):
+    """Own this connection's handle until its outstanding libusb call has returned."""
+    reader_thread.join()
+    try:
+        bulk.close()
+    except Exception:
+        # The terminal event already reports unconfirmed cleanup.
+        pass
 
 
 @dataclass(frozen=True)
@@ -153,6 +163,8 @@ class AoaSession:
         self._stop_source = None
         self._write_kind = 0
         self._first_error = None
+        self._ping_sent = None
+        self._io_metrics = dict(drop_superseded=0, drop_overflow=0, drop_wait_idr=0)
         self._end_reason = 'network'
         self._pending_bytes = self._buffered_bytes = 0
         self._rx_ping = self._rx_pong = self._tx_ping = self._tx_pong = 0
@@ -174,7 +186,19 @@ class AoaSession:
 
     def _diagnostics(self):
         # Fixed metadata only: never include payloads, tokens, pins or frame bytes.
-        return dict(phase=self._phase, last_message_type=self._last_kind, write_kind=self._write_kind,
+        extra = self._io_metrics.copy()
+        bulk = getattr(self, '_bulk', None)
+        for attr in ('reads', 'writes'):
+            stats = getattr(bulk, attr, None)
+            if stats is not None and hasattr(stats, 'snapshot'):
+                extra.update(stats.snapshot('usb_'+attr[:-1]+'_'))
+        stream = self._socket
+        if hasattr(stream, 'incoming') and hasattr(stream, 'outgoing'):
+            extra.update(tls_in_bytes=stream.incoming.pending, tls_out_bytes=stream.outgoing.pending)
+            if getattr(stream, 'reader', None):
+                extra.update(stream.reader.snapshot())
+        return dict(**extra, control_depth=self._input_commands.qsize(),
+                    phase=self._phase, last_message_type=self._last_kind, write_kind=self._write_kind,
                     read_stage=self._read_stage, rx_messages=self._rx_messages,
                     tx_messages=self._out_sequence, rx_plain_bytes=self._rx_plain_bytes,
                     rx_polls_expired=self._rx_polls_expired,
@@ -329,7 +353,7 @@ class AoaSession:
 
     def _queue_input(self, kind, data):
         try:
-            self._input_commands.put_nowait((kind,data))
+            self._input_commands.put_nowait((kind,data,time.monotonic_ns()))
         except queue.Full:
             self.release_inputs()
             raise NetworkError('busy') from None
@@ -409,7 +433,8 @@ class AoaSession:
                 self._send(15,dict(session_id=self._peer.session_id,enabled=False))
         for _ in range(8):
             try:
-                kind,data = self._input_commands.get_nowait()
+                kind,data,queued = self._input_commands.get_nowait()
+                self._io_metrics['control_wait_ms'] = (time.monotonic_ns()-queued)//1000000
             except queue.Empty:
                 break
             if kind=='enable':
@@ -457,6 +482,7 @@ class AoaSession:
             operation = 'tls_handshake'
             self._socket = BioTLS(self._context,self._bulk)
             self._socket.incoming.write(first)
+            self._socket.start_reader()
             self._socket.do_handshake()
             tls_ready = True
             operation = 'protocol'
@@ -476,7 +502,8 @@ class AoaSession:
             else:
                 self._record_error(code, operation=operation)
             # Unknown write progress: never send another record on this failed stream.
-            if tls_ready and not self._quit.is_set() and not self._write_kind:
+            if (tls_ready and not self._quit.is_set() and not self._write_kind
+                    and getattr(self._socket, 'write_failed', False) is not True):
                 try:
                     self._send(14,dict(code=code if code in ('version','auth','expired','busy','bad_frame',
                                'bad_state','limit','unsupported','codec','timeout','internal') else 'internal',fatal=True))
@@ -499,7 +526,9 @@ class AoaSession:
                 except Exception:
                     cleanup_ok = False
             cleanup_ok = cleanup_ok and not self._cleanup_failed
+            reader_thread = None
             if self._socket:
+                reader_thread = getattr(getattr(self._socket, 'reader', None), 'thread', None)
                 try:
                     self._socket.close()
                 except Exception:
@@ -507,7 +536,12 @@ class AoaSession:
                 self._socket = None
             if self._bulk:
                 try:
-                    self._bulk.close()
+                    if reader_thread is not None and reader_thread.is_alive() is True:
+                        cleanup_ok = False
+                        threading.Thread(target=_release_after_read, args=(reader_thread, self._bulk),
+                                         daemon=True, name='aoa-deferred-release').start()
+                    else:
+                        self._bulk.close()
                 except Exception:
                     cleanup_ok = False
             with self._lock:
@@ -564,7 +598,8 @@ class AoaSession:
                     self._send(12, {'session_id': sid, 'reason': 'user'})
                     stop_deadline = now + 3
                 if now - last_ping >= 2:
-                    self._send(10, {'session_id': sid, 'ping_id': int(now) & 0xffffffff})
+                    self._ping_sent = (int(now) & 0xffffffff, time.monotonic_ns())
+                    self._send(10, {'session_id': sid, 'ping_id': self._ping_sent[0]})
                     last_ping = now
                 try:
                     command, fields = self._commands.get_nowait()
@@ -659,6 +694,9 @@ class AoaSession:
                     elif kind == 11:
                         integer(obj, 'ping_id', 0, 0xffffffff)
                         self._rx_pong += 1
+                        if self._ping_sent and self._ping_sent[0] == obj['ping_id']:
+                            self._io_metrics['ping_rtt_ms'] = (time.monotonic_ns()-self._ping_sent[1])//1000000
+                            self._ping_sent = None
                     elif kind in (12, 13):
                         if obj.get('reason') not in ('user', 'projection_revoked', 'locked', 'network', 'error'):
                             raise NetworkError('bad_frame')
@@ -800,15 +838,21 @@ class AoaSession:
                 raise NetworkError('timeout')
             if idr:
                 # Discard only pictures superseded by a validated random access point.
+                self._io_metrics['idr_bytes'] = len(payload)-9
+                self._io_metrics['drop_superseded'] += len(self._videos)
                 self._videos.clear()
                 if self._idr_deadline is not None:
                     self._last_idr_ms = max(0, int((now - (self._idr_deadline - 2))*1000))
+                    self._io_metrics['idr_ms'] = self._last_idr_ms
             elif len(self._videos) >= 3 or sum(len(v.data) for _,v in self._videos)+len(payload)-9 > 8*1024*1024:
                 self._backpressure_events += 1
+                self._io_metrics['drop_overflow'] += len(self._videos)
                 self._videos.clear()
                 self._waiting_idr = True
                 need_request = True
             accepted = not self._waiting_idr or idr
+            if not accepted:
+                self._io_metrics['drop_wait_idr'] += 1
             if accepted:
                 self._waiting_idr = False
                 self._idr_deadline = None

@@ -2,8 +2,90 @@
 import socket
 import ssl
 import time
+import threading
+from collections import deque
 
 from ..protocol.wire import NetworkError
+
+
+class CipherReader:
+    """One producer. Reserve a full read, charge delivered bytes until BIO consumes them."""
+    def __init__(self, bulk, initial):
+        self.bulk = bulk
+        self.cv = threading.Condition()
+        self.queue = deque()
+        self.used = self.peak = self.delivered = initial
+        self.stalls = 0
+        self.error = None
+        self.closed = False
+        self.thread = threading.Thread(target=self._run, name='aoa-usb-reader', daemon=True)
+        self.thread.start()
+
+    def snapshot(self):
+        with self.cv:
+            return dict(cipher_bytes=self.used, cipher_peak_bytes=self.peak, cipher_stalls=self.stalls)
+
+    def _run(self):
+        try:
+            while True:
+                with self.cv:
+                    if self.used > 262144-16384 or len(self.queue) >= 64:
+                        self.stalls += 1
+                        self.cv.wait_for(lambda: self.closed or (
+                            self.used <= 262144-16384 and len(self.queue) < 64))
+                    if self.closed:
+                        return
+                try:
+                    chunk = self.bulk.read(timeout=.1)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    continue
+                if len(chunk) > 16384:
+                    raise NetworkError('limit')
+                with self.cv:
+                    if self.closed:
+                        return
+                    self.queue.append(chunk)
+                    self.used += len(chunk)
+                    self.peak = max(self.used, self.peak)
+                    self.cv.notify_all()
+        except Exception as exc:
+            with self.cv:
+                self.error = str(exc) if isinstance(exc, NetworkError) else 'usb_disconnected'
+                self.cv.notify_all()
+
+    def sync(self, pending):
+        with self.cv:
+            if pending != self.delivered:
+                self.used -= self.delivered-pending
+                self.delivered = pending
+                self.cv.notify_all()
+
+    def take(self, deadline):
+        with self.cv:
+            if self.delivered > 262144-16384:
+                raise NetworkError('limit')
+            if not self.cv.wait_for(lambda: self.closed or self.queue or self.error,
+                                    max(0, deadline-time.monotonic())):
+                raise socket.timeout()
+            if self.closed:
+                raise NetworkError('usb_cancelled')
+            if not self.queue:
+                raise NetworkError(self.error)
+            chunk = self.queue.popleft()
+            self.delivered += len(chunk)
+            self.cv.notify_all()
+            return chunk
+
+    def close(self):
+        with self.cv:
+            self.closed = True
+            self.queue.clear()
+            self.cv.notify_all()
+        self.thread.join(.5)
+        if self.thread.is_alive():
+            raise NetworkError('close_timeout')
 
 
 class BioTLS:
@@ -12,17 +94,33 @@ class BioTLS:
         self.incoming,self.outgoing = ssl.MemoryBIO(),ssl.MemoryBIO()
         self.ssl = context.wrap_bio(self.incoming,self.outgoing,server_side=True)
         self.timeout = .1
+        self.reader = None
+        self.write_failed = False
+
+    def start_reader(self):
+        self.reader = CipherReader(self.bulk, self.incoming.pending)
 
     def settimeout(self, seconds):
         self.timeout = seconds
 
     def _flush(self, deadline):
+        if self.write_failed:
+            raise NetworkError('usb_disconnected')
+        if self.reader:
+            self.reader.sync(self.incoming.pending)
         if self.outgoing.pending>262144:
             raise NetworkError('limit')
         while self.outgoing.pending:
-            self.bulk.write(self.outgoing.read(min(16384,self.outgoing.pending)),deadline)
+            try:
+                self.bulk.write(self.outgoing.read(min(16384,self.outgoing.pending)),deadline)
+            except Exception:
+                self.write_failed = True
+                raise
 
     def _feed(self, deadline):
+        if self.reader:
+            self.incoming.write(self.reader.take(deadline))
+            return
         while time.monotonic()<deadline:
             try:
                 data = self.bulk.read(timeout=min(.1,max(.001,deadline-time.monotonic())))
@@ -68,11 +166,14 @@ class BioTLS:
                 return b''
 
     def sendall(self, data):
+        if self.write_failed:
+            raise NetworkError('usb_disconnected')
         # Write complete protocol bytes without retaining an unbounded cipher buffer.
         deadline = time.monotonic()+min(self.timeout,2)
         offset = 0
         while offset<len(data):
             if time.monotonic()>=deadline:
+                self.write_failed = True
                 raise NetworkError('usb_timeout')
             try:
                 offset += self.ssl.write(memoryview(data)[offset:offset+16384])
@@ -84,13 +185,15 @@ class BioTLS:
                 self._flush(deadline)
 
     def close(self):
+        if self.reader:
+            self.reader.close()
         # No blocking peer shutdown negotiation; bulk close remains authoritative.
         try:
             self.ssl.unwrap()
         except ssl.SSLError:
             pass
         finally:
-            if not self.bulk.cancel.is_set():
+            if not self.write_failed and not self.bulk.cancel.is_set():
                 try:
                     self._flush(time.monotonic()+.5)
                 except Exception:

@@ -30,13 +30,19 @@ internal class AccessoryIo(manager: UsbManager, accessory: UsbAccessory, channel
         if (poll.revents.toInt() and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL) != 0) throw EOFException()
         return poll.revents.toInt() and events != 0
     }
-    fun read(buffer: ByteArray): Int {
+    val reads = IoStats()
+    val writes = IoStats()
+    fun read(buffer: ByteArray) = reads.measure { readOnce(buffer) }
+    private fun readOnce(buffer: ByteArray): Int {
         require(buffer.size == 16384)
         if (!ready(OsConstants.POLLIN, 10)) return 0
         return try { Os.read(descriptor.fileDescriptor, buffer, 0, buffer.size).also { if (it == 0) throw EOFException() } }
         catch (e: android.system.ErrnoException) { if (e.errno == OsConstants.EAGAIN) 0 else throw e }
     }
     fun write(bytes: ByteArray, length: Int) {
+        writes.measure { writeAll(bytes, length); length }
+    }
+    private fun writeAll(bytes: ByteArray, length: Int) {
         require(length in 1..bytes.size && length <= 16384)
         val deadline = System.nanoTime() + 2_000_000_000L
         var offset = 0
