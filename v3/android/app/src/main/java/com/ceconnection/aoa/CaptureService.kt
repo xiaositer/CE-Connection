@@ -13,6 +13,7 @@ import android.view.Surface
 import android.view.WindowManager
 import org.json.JSONObject
 import android.util.Base64
+import com.ceconnection.aoa.ExitHistory.Capture
 
 /** One explicit projection grant; encoder and projection resources have one worker owner. */
 class CaptureService : Service() {
@@ -38,7 +39,7 @@ class CaptureService : Service() {
         override fun onStop() { trace("S_PROJECTION_REVOKED"); stopReason = "projection_revoked"; end() }
         override fun onCapturedContentResize(width: Int, height: Int) {
             // A fresh grant is required for changed geometry; never silently stretch.
-            if (width != sourceWidth || height != sourceHeight) { trace("S_CAPTURE_SIZE_CHANGED"); end() }
+            if (width != sourceWidth || height != sourceHeight) { trace("S_CAPTURE_SIZE_CHANGED"); end(Capture.RESIZED) }
         }
     }
     private var sourceWidth = 0
@@ -68,6 +69,7 @@ class CaptureService : Service() {
     }
     private fun begin(intent: Intent?) {
         if (projection != null || ending) return
+        ExitHistory.record(this, Capture.ACTIVE)
         try {
             val data = intent?.getParcelableExtra("resultData", Intent::class.java)
             require(intent?.getIntExtra("resultCode", 0) == Activity.RESULT_OK && data != null)
@@ -158,7 +160,7 @@ class CaptureService : Service() {
                     try {
                         diagnosticStage = "au_partial_flag"
                         require(info.flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME == 0)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { handler.post { end() }; return }
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { handler.post { end(Capture.EOS) }; return }
                         if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                             diagnosticStage = "au_length_pts"
                             require(info.size <= 4194304 - 9 && info.presentationTimeUs >= lastPts)
@@ -192,9 +194,9 @@ class CaptureService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        handler.post { if (getSystemService(WindowManager::class.java).defaultDisplay.rotation != initialRotation) end() }
+        handler.post { if (getSystemService(WindowManager::class.java).defaultDisplay.rotation != initialRotation) end(Capture.ROTATION) }
     }
-    override fun onTaskRemoved(rootIntent: Intent?) { handler.post { end() } }
+    override fun onTaskRemoved(rootIntent: Intent?) { handler.post { end(Capture.TASK) } }
     /** Enqueue on the codec owner; acknowledgement means setParameters actually returned. */
     private fun requestKeyframe() {
         handler.post {
@@ -209,8 +211,16 @@ class CaptureService : Service() {
             }
         }
     }
-    private fun end() {
+    private fun end(local: Capture? = null) {
         if (ending) return
+        ExitHistory.record(this, local ?: when (stopReason) {
+            "projection_revoked" -> Capture.REVOKED
+            "locked" -> Capture.LOCKED
+            "network" -> Capture.NETWORK
+            "error" -> Capture.ERROR
+            "user" -> Capture.USER
+            else -> Capture.UNKNOWN
+        })
         trace("S_STOP_" + stopReason.uppercase(java.util.Locale.ROOT))
         ending = true
         connection?.status("stopping", false, if (stopReason in setOf("projection_revoked", "locked", "network", "user")) stopReason else "codec_error")
@@ -229,5 +239,5 @@ class CaptureService : Service() {
         stopSelf()
         worker.quitSafely()
     }
-    override fun onDestroy() { handler.post { end() }; super.onDestroy() }
+    override fun onDestroy() { handler.post { end(Capture.DESTROYED) }; super.onDestroy() }
 }

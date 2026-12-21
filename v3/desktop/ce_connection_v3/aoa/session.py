@@ -16,7 +16,7 @@ from ..protocol.security import OneTimeToken, certificate_sha256
 from ..protocol.wire import HEADER, NetworkError, decode_json, encode, integer, nal_types, validate_header
 from ..protocol.certificates import verify_private_permissions
 from ..protocol.identity import prepare_context
-from .usb import BulkTransport, DeviceSelector
+from .usb import AccessoryIdentity, BulkTransport, DeviceSelector
 from .tls import BioTLS
 from .hid import HidDevices, keyboard_bytes, mouse_bytes
 
@@ -31,11 +31,24 @@ def _release_after_read(reader_thread, bulk):
         pass
 
 
+@dataclass(frozen=True, repr=False)
+class Reconnect:
+    identity: AccessoryIdentity
+    channel: str
+    fingerprint: str
+    _claimed: object = field(default_factory=threading.Lock, init=False, compare=False)
+
+    def claim(self):
+        # A one-way latch. A failed validation also consumes the attempt.
+        return self._claimed.acquire(blocking=False)
+
+
 @dataclass(frozen=True)
 class SessionOptions:
     certificate: Path
     private_key: Path
     selector: DeviceSelector
+    reconnect: Reconnect | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -126,7 +139,9 @@ class AoaSession:
         self._control_caps = []
         self._input_deadline = 0.0
         self._pairing_deadline = 0.0
-        self._known_accessory = False
+        self.reconnect = None
+        self._resume = options.reconnect
+        self._expected = None
         self._cleanup_failed = False
         self._peer = None
         self._state = 'stopped'
@@ -268,7 +283,14 @@ class AoaSession:
             raise NetworkError('usb_topology')
         context,self._fingerprint,self._server_id = prepare_context(self.options.certificate,self.options.private_key)
         self._context = context
-        if not self._known_accessory:
+        resume, self._resume = self._resume, None
+        self.reconnect = self._expected = None
+        if resume is not None:
+            if (not resume.claim() or resume.identity.selector != self.options.selector
+                    or resume.fingerprint != self._fingerprint):
+                raise NetworkError('usb_replug_required')
+            self._expected, self._channel_id = resume.identity, resume.channel
+        else:
             self._channel_id = str(uuid.uuid4())
         self._cleanup_failed = False
         self._quit.clear()
@@ -459,8 +481,7 @@ class AoaSession:
         try:
             self._reset_diagnostics()
             self._bulk = BulkTransport(self.options.selector,self._quit)
-            self._bulk.open(self._channel_id,allow_existing=self._known_accessory)
-            self._known_accessory = True
+            self._bulk.open(self._channel_id, expected=self._expected)
             self._hid = HidDevices(self._bulk)
             self._set_state('awaiting_app')
             operation = 'awaiting_app'
@@ -545,6 +566,10 @@ class AoaSession:
                 except Exception:
                     cleanup_ok = False
             with self._lock:
+                identity = getattr(self._bulk, 'accessory_identity', None)
+                if (cleanup_ok and self._peer and isinstance(identity, AccessoryIdentity)
+                        and first_error not in ('usb_disconnected','usb_permission','auth','tls')):
+                    self.reconnect = Reconnect(identity, self._channel_id, self._fingerprint)
                 self._videos.clear()
                 self._peer = None
                 self._control_requested = self._remote_control = False

@@ -12,6 +12,35 @@ from ce_connection_v3.protocol.wire import NetworkError
 
 
 class PreflightTests(unittest.TestCase):
+    @patch('ce_connection_v3.aoa.session.threading.Thread')
+    @patch('ce_connection_v3.aoa.session.prepare_context')
+    def test_reconnect_checks_certificate_and_renews_token(self, prepare, thread):
+        from ce_connection_v3.aoa.session import Reconnect
+        from ce_connection_v3.aoa.usb import AccessoryIdentity
+        selector = DeviceSelector(0x18d1,0x2d00,1,(1,))
+        ticket = Reconnect(AccessoryIdentity(selector,3,b'digest',2),'channel','a'*64)
+        options = SessionOptions(Path('unused'),Path('unused'),selector,ticket)
+        prepare.return_value = (object(),'b'*64,'id')
+        with self.assertRaisesRegex(NetworkError,'usb_replug_required'):
+            AoaSession(options).start()
+        thread.assert_not_called()
+        prepare.return_value = (object(),'a'*64,'id')
+        with self.assertRaisesRegex(NetworkError,'usb_replug_required'):
+            AoaSession(options).start()
+        ticket = Reconnect(ticket.identity, ticket.channel, ticket.fingerprint)
+        options = SessionOptions(Path('unused'),Path('unused'),selector,ticket)
+        session = AoaSession(options)
+        first = session.start()
+        with self.assertRaisesRegex(NetworkError,'usb_replug_required'):
+            AoaSession(options).start()
+        thread.assert_called_once()
+        self.assertEqual(first.channel_id, ticket.channel)
+        second = session.renew_pairing()
+        self.assertNotEqual(first.token, second.token)
+        self.assertFalse(session._tokens.consume(first.token))
+        self.assertTrue(session._tokens.consume(second.token))
+        self.assertFalse(session._tokens.consume(second.token))
+
     def test_hub_cannot_reach_any_vendor_request(self):
         with patch('ce_connection_v3.aoa.usb._library',return_value=(Mock(),Mock())):
             transport=BulkTransport(DeviceSelector(0x05e3,0x0626,2,(2,)),threading.Event())
@@ -109,6 +138,29 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in self.oem.ctrl_transfer.call_args_list],[51]+[52]*6+[53])
         self.util.claim_interface.assert_called_once_with(self.aoa,0)
         self.assertEqual((self.transport.ep_in,self.transport.ep_out),(129,2))
+
+    def test_reconnect_no_vendor_requests(self):
+        self.aoa.serial_number, self.aoa.address = 'PRIVATE', 7
+        self.transport.open('fixture')
+        expected = self.transport.accessory_identity
+        self.assertNotIn('PRIVATE', repr(expected))
+        self.transport.close()
+        self.transport.selector = expected.selector
+        self.core.find.side_effect = None
+        self.core.find.return_value = [self.aoa]
+        self.aoa.ctrl_transfer.reset_mock()
+        for serial, address, channel, identity in [
+                ('PRIVATE',7,'fixture',None), ('OTHER',7,'fixture',expected),
+                ('PRIVATE',8,'fixture',expected), ('PRIVATE',7,'other',expected),
+                (None,7,'fixture',expected)]:
+            self.aoa.serial_number, self.aoa.address = serial, address
+            with self.assertRaisesRegex(NetworkError, 'usb_replug_required'):
+                self.transport.open(channel, expected=identity)
+            self.aoa.ctrl_transfer.assert_not_called()
+        self.aoa.serial_number = 'PRIVATE'
+        self.transport.open('fixture', expected=expected)
+        self.assertEqual(self.transport.protocol_version, 2)
+        self.assertEqual([call.args[1] for call in self.aoa.ctrl_transfer.call_args_list], [10])
 
     def test_other_control_error_is_not_disconnect_or_switch(self):
         self.failure = -9

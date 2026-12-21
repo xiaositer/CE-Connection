@@ -25,7 +25,7 @@ ERRORS = {
     'usb_control':'USB 控制传输失败。请核对所选接口的驱动和占用情况，MTP 可用不代表能发送 AOA 请求。程序不会自动替换驱动。',
     'usb_driver_missing':'手机已进入 Android 配件模式，Windows 缺少 AOA 数据接口驱动。请断开后检查 Android Accessory Interface。',
     'usb_internal':'USB初始化阶段失败。',
-    'usb_replug_required':'已有配件通道不能安全复用，请断开并按提示重新连接。',
+    'usb_replug_required':'无法核实旧配件。点击断开，重新插拔数据线，手机选“传输文件”，刷新后核对手机再连接。',
     'usb_unavailable':'USB 后端不可用；请准备项目本地 libusb/依赖，不会自动安装驱动。',
     'usb_permission':'无法访问所选 USB 接口；请核对兼容驱动和占用，本程序不会替换驱动。',
     'usb_ambiguous':'设备拓扑不唯一，请断开无关设备后明确选择。',
@@ -63,6 +63,7 @@ class AoaWindow(QMainWindow):
         self.monitor = monitor
         self.api, self.protocol = backend, protocol
         self.session = self.decoder = self.worker = None
+        self.reconnect = None
         self.results = queue.Queue(maxsize=1)
         self.closing = self.close_ready = self.stop_pending = False
         self.accepting = self.control_allowed = False
@@ -96,6 +97,9 @@ class AoaWindow(QMainWindow):
         self.refresh = QPushButton('刷新 USB 设备')
         row.addWidget(self.devices, 1); row.addWidget(self.refresh)
         layout.addLayout(row)
+        self.show_other = QCheckBox('显示其他 USB 设备（未识别，谨慎选择）')
+        self.show_other.toggled.connect(self.rebuild_devices)
+        layout.addWidget(self.show_other)
         self.device_hint = QLabel('请刷新手机列表；连接操作始终由你确认，不会自动发起。')
         self.device_hint.setWordWrap(True)
         self.device_hint.setTextFormat(Qt.TextFormat.PlainText)
@@ -137,9 +141,6 @@ class AoaWindow(QMainWindow):
         advanced = QGroupBox('本机身份 / 手动配对兜底')
         advanced.setVisible(False);toggle.toggled.connect(advanced.setVisible)
         form = QFormLayout(advanced)
-        self.show_other = QCheckBox('显示其他 USB 设备（未识别，谨慎选择）')
-        self.show_other.toggled.connect(self.rebuild_devices)
-        form.addRow(self.show_other)
         self.driver_check = QPushButton('只读检查在线驱动')
         self.driver_check.clicked.connect(self.check_drivers)
         self.driver_result = QLabel()
@@ -208,12 +209,14 @@ class AoaWindow(QMainWindow):
         state=self.session.state if self.session else 'stopped'
         available=idle and self.session is None
         self.guide.setVisible(available)
+        target=self.devices.currentData()
+        accessory=target and target.vid==0x18d1 and target.pid in (0x2d00,0x2d01)
+        known=self.reconnect is not None and target==self.reconnect.identity.selector
         if available:
-            target=self.devices.currentData()
             selectable=any(self.devices.itemData(i) is not None for i in range(self.devices.count()))
-            accessory=target and target.vid==0x18d1 and target.pid in (0x2d00,0x2d01)
             if accessory and not (self.driver_summary and _global_hint(self.driver_summary)[0]):
-                hint='已选择配件模式设备。新会话请重新插拔，选择“传输文件”，刷新并核对原手机后再连接。'
+                hint=('本窗口有配件记录。核对端口，点击连接后重新扫码并授权。核验失败请重新插拔。'
+                      if known else '无法核实旧配件。请重新插拔数据线，手机选“传输文件”，刷新并核对原手机后再连接。')
             else:
                 hint=connection_hint(ready=target is not None,has_candidates=selectable,
                                      summary=self.driver_summary)
@@ -224,7 +227,7 @@ class AoaWindow(QMainWindow):
         self.preset.setEnabled(idle and self.session is None)
         self.identity.setEnabled(idle and self.session is None)
         self.show_other.setEnabled(idle and self.session is None)
-        self.connect_button.setEnabled(idle and self.session is None and self.devices.currentData() is not None)
+        self.connect_button.setEnabled(idle and self.session is None and target is not None and (not accessory or known))
         self.disconnect_button.setEnabled(idle and self.session is not None)
         self.renew.setEnabled(idle and self.session is not None and not self.stop_pending and state in ('connecting','awaiting_app','awaiting_tls'))
         self.capture.setEnabled(idle and not self.capture_queued and not self.stop_pending and state=='paired')
@@ -292,12 +295,18 @@ class AoaWindow(QMainWindow):
         elif any('便携设备候选' in entry.label for entry in entries):
             self.device_hint.setText('发现便携设备候选（也可能是相机），尚未确认Android或AOA支持；请核对名称并明确选择。')
         else:
-            self.device_hint.setText('未能识别手机/Android配件，可在高级配置勾选显示其他USB设备；未识别设备不保证是手机或支持AOA。')
+            self.device_hint.setText('未能识别手机。解锁后选择“传输文件”并刷新，或勾选上方“显示其他 USB 设备”，仅选择已核实的手机。')
         self.update_controls()
 
     def connect_device(self):
         device=self.devices.currentData()
         if device is None or self.session or self.worker:return
+        resume = self.reconnect
+        if device.vid==0x18d1 and device.pid in (0x2d00,0x2d01):
+            if resume is None or device!=resume.identity.selector:return
+        else:
+            resume=None
+        self.reconnect=None
         self.driver_summary=()
         self.driver_result.clear()
         self.settings=self.preset.currentData().validate()
@@ -306,7 +315,7 @@ class AoaWindow(QMainWindow):
         def connect():
             from ce_connection_v3.protocol.certificates import ensure_identity
             cert,key,_=ensure_identity(directory)
-            options=self.api.SessionOptions(certificate=cert,private_key=key,selector=device)
+            options=self.api.SessionOptions(certificate=cert,private_key=key,selector=device,reconnect=resume)
             self.session=self.api.AoaSession(options)
             return self.session.start()
         self.job('connect',connect)
@@ -533,7 +542,7 @@ class AoaWindow(QMainWindow):
                 self.fail(error)
                 if kind=='refresh':
                     self.devices.clear();self.devices.addItem('设备识别失败',None)
-                    self.device_hint.setText('设备识别失败；请查看固定错误提示。高级配置可显示已取得的其他USB候选，不会自动连接或重试。')
+                    self.device_hint.setText('设备识别失败，请检查数据线和手机模式后重新刷新。')
                 if kind=='disconnect':self.closing=False
             elif kind=='refresh':
                 self.device_cache=tuple(value)
@@ -557,8 +566,12 @@ class AoaWindow(QMainWindow):
             elif kind=='disconnect':
                 for event in self.session.drain_events():
                     if event.kind in ('error','stopped'):self.handle_event(event)
+                self.reconnect=getattr(self.session,'reconnect',None)
                 self.session=self.decoder=None;self.capabilities=frozenset()
                 self.display.close()
+                self.device_cache=()
+                self.devices.clear()
+                self.device_hint.setText('已断开。点击“刷新 USB 设备”，核对手机或原配件，再连接并重新扫码。')
                 if not self.last_error:self.status.setText('AOA 已断开。')
             self.update_controls()
         if self.deadline and time.monotonic()>=self.deadline:

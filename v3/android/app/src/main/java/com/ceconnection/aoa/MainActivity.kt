@@ -15,6 +15,7 @@ import java.util.UUID
 class MainActivity : Activity() {
     private lateinit var text: TextView
     private lateinit var diagnostics: TextView
+    @Volatile private var previousExit = "查询中"
     private lateinit var usb: UsbManager
     private val main = Handler(Looper.getMainLooper())
     private var pairing: Pairing? = null
@@ -44,13 +45,16 @@ class MainActivity : Activity() {
     private val expiry = object : Runnable {
         override fun run() {
             val p = pairing
-            if (foreground) diagnostics.text = (client ?: ActiveConnection.client)?.summary().orEmpty()
+            if (foreground) diagnostics.text = "最近采集：${ExitHistory.latest(this@MainActivity)}\n" +
+                "上次进程退出：$previousExit（可能与采集无关）\n" +
+                (client ?: ActiveConnection.client)?.summary().orEmpty()
             if (p != null && !p.validNow()) { dialog?.dismiss(); dialog = null; clearPairing(); show("二维码已过期，请在电脑刷新") }
             main.postDelayed(this, 1000)
         }
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Thread({ previousExit = ExitHistory.previousProcess(applicationContext) }, "ce-exit-check").start()
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         usb = getSystemService(UsbManager::class.java)
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(28, 28, 28, 28) }
@@ -135,6 +139,10 @@ class MainActivity : Activity() {
     }
     private fun open(a: UsbAccessory) {
         val p = pairing ?: return
+        if (ActiveConnection.client?.isClosed == false) {
+            clearPairing(); show("请先停止当前连接"); return
+        }
+        captureStarting = false
         if (!p.validNow()) { clearPairing(); show("配对码已过期"); return }
         val c = AoaClient(UUID.randomUUID().toString(), { message -> show(message) })
         client = c; ActiveConnection.client = c; connected = a

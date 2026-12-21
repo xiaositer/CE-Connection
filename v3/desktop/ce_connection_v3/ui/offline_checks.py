@@ -126,6 +126,7 @@ class QrStateChecks(unittest.TestCase):
                 'AOA','android_accessory','usb_descriptor'),)
             self.view.rebuild_devices()
             self.assertIn('重新插拔',self.view.guide.text())
+            self.assertFalse(self.view.connect_button.isEnabled())
             self.assertNotIn('点击连接',self.view.device_hint.text())
             from ..aoa import driver_diagnostics as d
             for state, expected in ((d.MISSING,'缺驱动'),(d.AMBIGUOUS,'不唯一')):
@@ -133,6 +134,27 @@ class QrStateChecks(unittest.TestCase):
                 self.view.update_controls()
                 self.assertIn(expected,self.view.guide.text())
                 self.assertNotIn('重新插拔',self.view.guide.text())
+
+    def test_reconnect_once(self):
+        self.connect()
+        view=self.view
+        ticket=NS(identity=NS(selector=DeviceSelector(0x18d1,0x2d00,1,(1,))))
+        view.session.reconnect=ticket
+        view.disconnect_session()
+        self.wait(lambda:view.worker is None)
+        self.assertIsNone(view.devices.currentData())
+        self.assertFalse(view.show_other.isHidden())
+        view.device_cache=(DeviceInfo(0x18d1,0x2d00,1,(1,),0,True,'ok',
+                                      'AOA','android_accessory','usb_descriptor'),)
+        view.rebuild_devices()
+        self.assertTrue(view.connect_button.isEnabled())
+        self.assertIn('重新扫码',view.guide.text())
+        with patch('ce_connection_v3.protocol.certificates.ensure_identity',
+                   return_value=(Path('fake-cert'),Path('fake-key'),Path('fake-id'))):
+            view.connect_device()
+            self.wait(lambda:view.worker is None)
+        self.assertIs(view.session.options.reconnect,ticket)
+        self.assertIsNone(view.reconnect)
 
     def test_real_segno_qimage_pixels_no_serializer(self):
         payload=protocol.build_pairing_payload(DUMMY,expires_at_unix_ms=2000000000000)

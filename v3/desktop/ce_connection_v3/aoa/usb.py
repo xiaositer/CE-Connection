@@ -1,6 +1,7 @@
 """Explicit-device PyUSB AOA bulk transport. No driver installation or discovery on import."""
 from dataclasses import dataclass
 import errno
+import hashlib
 import socket
 import threading
 import time
@@ -21,6 +22,27 @@ class DeviceSelector:
                 or self.bus < 0 or not isinstance(self.ports,tuple) or not self.ports
                 or any(type(p) is not int or not 1 <= p <= 255 for p in self.ports)):
             raise NetworkError('usb_topology')
+
+
+@dataclass(frozen=True, repr=False)
+class AccessoryIdentity:
+    selector: DeviceSelector
+    address: int
+    digest: bytes
+    protocol_version: int
+
+    @classmethod
+    def read(cls, device, channel, protocol_version):
+        try:
+            serial, address = device.serial_number, device.address
+            if (type(serial) is not str or not serial.strip() or len(serial)>255
+                    or type(address) is not int or address <= 0):
+                return None
+            selector = DeviceSelector(device.idVendor, device.idProduct, device.bus, tuple(device.port_numbers))
+            digest = hashlib.sha256(channel.encode('ascii') + serial.encode('utf-8')).digest()
+            return cls(selector, address, digest, protocol_version)
+        except Exception:
+            return None
 
 
 @dataclass(frozen=True)
@@ -147,23 +169,27 @@ class BulkTransport:
                 raise NetworkError('usb_permission') from None
             raise NetworkError('usb_control') from None
 
-    def open(self, channel_id, allow_existing=False):
+    def open(self, channel_id, expected=None):
+        self.accessory_identity = None
         self.device = self._find()
-        if self.device is None and allow_existing:
-            self.device = self._find(accessory=True)
         if self.device is None:
-            raise NetworkError('usb_disconnected')
+            raise NetworkError('usb_replug_required' if expected is not None else 'usb_disconnected')
         eligible,reason = descriptor_eligibility(self.device.bDeviceClass)
         if not eligible:
             raise NetworkError(reason)
         already_accessory = self.device.idVendor==0x18d1 and self.device.idProduct in (0x2d00,0x2d01)
-        if already_accessory and not allow_existing:
-            raise NetworkError('usb_replug_required')
-        data = self._ctrl(0xc0,51,data=2)
-        if len(data)!=2 or int.from_bytes(bytes(data),'little') not in (1,2):
-            raise NetworkError('unsupported')
-        self.protocol_version = int.from_bytes(bytes(data),'little')
-        if not already_accessory:
+        if already_accessory or expected is not None:
+            if (not already_accessory or not isinstance(expected, AccessoryIdentity)
+                    or expected.selector != self.selector
+                    or expected.protocol_version not in (1,2)
+                    or AccessoryIdentity.read(self.device, channel_id, expected.protocol_version) != expected):
+                raise NetworkError('usb_replug_required')
+            self.protocol_version = expected.protocol_version
+        else:
+            data = self._ctrl(0xc0,51,data=2)
+            if len(data)!=2 or int.from_bytes(bytes(data),'little') not in (1,2):
+                raise NetworkError('unsupported')
+            self.protocol_version = int.from_bytes(bytes(data),'little')
             strings = ('CE-Connection','CE-Connection-v3','AOA screen sharing','3.0','',channel_id)
             for index,value in enumerate(strings):
                 data = value.encode('utf-8')+b'\0'
@@ -219,6 +245,7 @@ class BulkTransport:
             if bytes(alt)!=b'\0':
                 raise NetworkError('usb_descriptor')
             self.ep_in,self.ep_out = inputs[0],outputs[0]
+            self.accessory_identity = AccessoryIdentity.read(self.device, channel_id, self.protocol_version)
             return self
         except NetworkError:
             raise
