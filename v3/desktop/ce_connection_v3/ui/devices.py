@@ -20,7 +20,7 @@ def clean_name(value):
 
 def device_entries(devices, selector_type, include_unknown=False):
     devices=tuple(devices)
-    target_count=sum((d.vid,d.pid)==(0x22d9,0x2764) for d in devices)
+    counts_by_id=Counter((d.vid,d.pid) for d in devices)
     entries=[]
     for device in devices:
         not_hub=getattr(device,'device_class',None)!=9
@@ -30,9 +30,9 @@ def device_entries(devices, selector_type, include_unknown=False):
         eligible=getattr(device,'eligible',False) is True and not_hub and not driver_missing
         identified=not_hub and ((kind=='android_accessory' and confidence in ('usb_descriptor','pnp_topology'))
                              or (kind in ('phone_candidate','portable_candidate') and confidence=='pnp_topology'))
-        target=(device.vid,device.pid)==(0x22d9,0x2764)
-        tentative=target and eligible and kind=='unknown' and confidence=='pnp_topology'
-        ambiguous=target and target_count>1
+        target=device.vid==0x22d9 and device.pid in (0x2764,0x2765)
+        tentative=target and eligible and (device.pid==0x2765 or (kind=='unknown' and confidence=='pnp_topology'))
+        ambiguous=target and counts_by_id[(device.vid,device.pid)]>1
         if not identified and not tentative and not include_unknown:continue
         try:physical=selector_type(device.vid,device.pid,device.bus,tuple(device.ports))
         except Exception:physical=None
@@ -41,10 +41,14 @@ def device_entries(devices, selector_type, include_unknown=False):
         name=clean_name(getattr(device,'display_name','未知设备'))
         if target:
             if not not_hub:label='USB 集线器'
+            elif device.pid==0x2765:
+                label='待核实手机候选'
+                if confidence=='pnp_topology' and name!='未知设备':
+                    label+=' · '+name
             elif identified and kind=='portable_candidate':label='便携设备候选'
             elif tentative or identified:label='待核实手机候选'
             else:label='未识别 USB 设备（谨慎）'
-            label+=' · 22d9:2764'
+            label+=f' · 22d9:{device.pid:04x}'
             if physical is not None:
                 label+=f' · 总线 {physical.bus} · 端口 '+'.'.join(map(str,physical.ports))
             if selector is None and not ambiguous:label+='（不可连接）'

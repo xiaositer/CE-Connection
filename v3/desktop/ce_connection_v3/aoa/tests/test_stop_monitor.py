@@ -64,6 +64,78 @@ class StopMonitor(unittest.TestCase):
         d = self.finish()
         self.assertEqual((d['stop_source'],d['failure_point'],d['reason']),('peer_eof','peer_eof','network'))
 
+    def test_drain_before_tls(self):
+        self.s._expected = object()
+        self.bulk.read.side_effect = [b'x'*(4841+22),TimeoutError(),TimeoutError(),b'new handshake']
+        with patch.object(session,'time',wraps=session.time) as clock:
+            ticks = iter(i*.11 for i in range(200))
+            clock.monotonic.side_effect = lambda:next(ticks)
+            d = self.finish()
+        self.assertEqual((d['drain_bytes'],d['drain_quiet']),(4863,1))
+        self.sock.incoming.write.assert_called_once_with(b'new handshake')
+
+    def test_continuous_data_rejects_reconnect(self):
+        self.s._expected = object()
+        self.bulk.read.return_value = b'x'*16384
+        d = self.finish()
+        self.assertEqual((d['first_error'],d['operation']),('usb_replug_required','reconnect_drain'))
+        self.assertEqual((d['drain_bytes'],d['drain_quiet']),(262144,0))
+        self.sock.do_handshake.assert_not_called()
+
+    def test_drain_time_cap(self):
+        self.s._expected = object()
+        with patch.object(session,'time',wraps=session.time) as clock:
+            ticks = iter(i*.06 for i in range(200))
+            clock.monotonic.side_effect = lambda:next(ticks)
+            d = self.finish()
+        self.assertEqual(d['first_error'],'usb_replug_required')
+        self.assertLess(d['drain_bytes'],100)
+        self.assertEqual(d['drain_quiet'],0)
+        self.sock.do_handshake.assert_not_called()
+
+    def test_cancel_during_drain(self):
+        self.s._expected = object()
+        self.s._state = 'draining'
+        def cancel(timeout):
+            self.s.request_stop()
+            return b'x'
+        self.bulk.read.side_effect = cancel
+        d = self.finish()
+        self.assertEqual((d['first_error'],d['drain_quiet']),('none',0))
+        self.sock.do_handshake.assert_not_called()
+
+    def test_stop_priority_and_late_control(self):
+        def incoming(size):
+            if not self.s._peer:
+                return self.auth
+            sid = self.s._peer.session_id
+            if not self.s._stop_requested:
+                self.s._idr_deadline = 1
+                self.s.request_stop()
+                return encode(16,2,dict(session_id=sid,enabled=True,reason='user'))
+            return encode(13,3,dict(session_id=sid,reason='user',resources_released=True))
+        self.sock.recv.side_effect = incoming
+        self.s._run()
+        stopped, = [e.metadata for e in self.s.drain_events() if e.kind=='stopped']
+        self.assertEqual(stopped['first_error'],'none')
+        self.assertTrue(stopped['peer_resources_released'])
+        self.hid.enable.assert_not_called()
+        self.assertEqual(self.sock.sendall.call_count,3)
+
+    def test_close_waits_for_stop_before_cancelling_usb(self):
+        self.s._state = 'streaming'
+        self.s._peer = object()
+        self.s._thread = Mock()
+        self.s._thread.is_alive.side_effect = [True,False]
+        waits = []
+        def join(timeout):
+            waits.append((self.s._stop_requested, self.s._quit.is_set(), timeout))
+        self.s._thread.join.side_effect = join
+        self.s.close(timeout=3)
+        self.assertEqual(waits[0],(True,False,2))
+        self.assertEqual(waits[1][:2],(True,True))
+        self.assertLessEqual(waits[1][2],3)
+
     def test_remote_stop_reason_survives_failed_ack(self):
         self.sock.sendall.side_effect = [None,None,NetworkError('usb_disconnected')]
         d = self.finish(12,reason='locked')

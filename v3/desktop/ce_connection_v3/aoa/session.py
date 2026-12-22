@@ -297,8 +297,9 @@ class AoaSession:
         self._input_release.clear()
         self._clear_inputs()
         self._peer_released = False
-        self._state = 'connecting'
-        info = self.renew_pairing()
+        self._tokens.revoke()
+        self._state = 'draining' if resume else 'connecting'
+        info = None if resume else self.renew_pairing()
         self._thread = threading.Thread(target=self._run, name='ce-v3-aoa', daemon=True)
         self._thread.start()
         return info
@@ -330,16 +331,21 @@ class AoaSession:
             self._stop_requested = True
             self._videos.clear()
         self.release_inputs()
-        if self._state in ('connecting','awaiting_app','awaiting_tls'):
+        if self._state in ('draining','connecting','awaiting_app','awaiting_tls'):
             self._tokens.revoke()
             self._quit.set()
 
     def close(self, timeout=3.0):
+        budget = max(0, min(timeout, 3))
+        deadline = time.monotonic()+budget
+        if self._thread and self._thread.is_alive() and self._peer is not None:
+            self.request_stop()
+            self._thread.join(max(0, budget-1))
         self._quit.set()
         self._tokens.revoke()
         self.release_inputs()
         if self._thread:
-            self._thread.join(timeout=max(0, min(timeout, 3)))
+            self._thread.join(timeout=max(0, deadline-time.monotonic()))
             if self._thread.is_alive():
                 raise NetworkError('close_timeout')
         with self._lock:
@@ -474,6 +480,32 @@ class AoaSession:
                     self._hid.mouse(data)
                 self._input_deadline = time.monotonic()+2
 
+    def _drain_reconnect(self):
+        # Only before publishing pairing material. Never classify/discard TLS records.
+        start = quiet_since = time.monotonic()
+        deadline = start + 1
+        metrics = self._io_metrics
+        metrics.update(drain_bytes=0, drain_quiet=0)
+        try:
+            while not self._quit.is_set():
+                left = deadline-time.monotonic()
+                if left <= 0 or metrics['drain_bytes'] > 262144-16384:
+                    raise NetworkError('usb_replug_required')
+                try:
+                    chunk = self._bulk.read(timeout=min(.1,left))
+                except socket.timeout:
+                    chunk = None
+                now = time.monotonic()
+                if chunk:
+                    metrics['drain_bytes'] += len(chunk)
+                    quiet_since = now
+                elif now < deadline and now-quiet_since >= .2:
+                    metrics['drain_quiet'] = 1
+                    return
+            raise NetworkError('usb_cancelled')
+        finally:
+            metrics['drain_ms'] = int((time.monotonic()-start)*1000)
+
     def _run(self):
         tls_ready = False
         operation = 'usb_open'
@@ -482,6 +514,12 @@ class AoaSession:
             self._reset_diagnostics()
             self._bulk = BulkTransport(self.options.selector,self._quit)
             self._bulk.open(self._channel_id, expected=self._expected)
+            if self._expected is not None:
+                operation = 'reconnect_drain'
+                self._drain_reconnect()
+                if self._quit.is_set():
+                    return
+                self._pairing_deadline = time.monotonic()+120
             self._hid = HidDevices(self._bulk)
             self._set_state('awaiting_app')
             operation = 'awaiting_app'
@@ -609,7 +647,16 @@ class AoaSession:
                 raise NetworkError('timeout')
             if authenticated:
                 sid = self._peer.session_id
-                self._control_tick()
+                if self._stop_requested:
+                    self._idr_deadline = self._keyframe_pending = None
+                    if stop_deadline is None:
+                        self._end_reason = 'user'
+                        self._set_state('stopping')
+                        self._disable_control('stopped')
+                        self._send(12, {'session_id': sid, 'reason': 'user'})
+                        stop_deadline = now + 3
+                else:
+                    self._control_tick()
                 if now - last_rx >= 6 or (self._idr_deadline and now >= self._idr_deadline):
                     self._failure_point = 'idr_deadline' if self._idr_deadline and now >= self._idr_deadline else 'inbound_idle'
                     raise NetworkError('timeout')
@@ -617,12 +664,7 @@ class AoaSession:
                     self._request_keyframe(self._keyframe_pending or 'backpressure')
                 if stop_deadline and now >= stop_deadline:
                     return
-                if self._stop_requested and stop_deadline is None:
-                    self._end_reason = 'user'
-                    self._set_state('stopping')
-                    self._send(12, {'session_id': sid, 'reason': 'user'})
-                    stop_deadline = now + 3
-                if now - last_ping >= 2:
+                if not stop_deadline and now - last_ping >= 2:
                     self._ping_sent = (int(now) & 0xffffffff, time.monotonic_ns())
                     self._send(10, {'session_id': sid, 'ping_id': self._ping_sent[0]})
                     last_ping = now
@@ -751,6 +793,8 @@ class AoaSession:
                     elif kind == 16:
                         if type(obj.get('enabled')) is not bool or obj.get('reason') not in ('user','denied','locked','stopped'):
                             raise NetworkError('bad_frame')
+                        if self._stop_requested:
+                            continue
                         if obj['enabled']:
                             if obj['reason']!='user' or not self._granted or self._state!='streaming' or not self._control_requested:
                                 raise NetworkError('bad_state')

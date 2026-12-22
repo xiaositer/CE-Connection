@@ -30,7 +30,13 @@ class PreflightTests(unittest.TestCase):
         ticket = Reconnect(ticket.identity, ticket.channel, ticket.fingerprint)
         options = SessionOptions(Path('unused'),Path('unused'),selector,ticket)
         session = AoaSession(options)
-        first = session.start()
+        stale = session._tokens.issue().token
+        self.assertIsNone(session.start())
+        self.assertFalse(session._tokens.consume(stale))
+        with self.assertRaisesRegex(NetworkError,'busy'):
+            session.renew_pairing()
+        session._set_state('awaiting_app')
+        first = session.renew_pairing()
         with self.assertRaisesRegex(NetworkError,'usb_replug_required'):
             AoaSession(options).start()
         thread.assert_called_once()

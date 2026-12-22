@@ -15,7 +15,7 @@ METRICS = ('epoch generation video_bytes_received backpressure_events idr_reques
 COUNTS += 'control_depth control_wait_ms ping_rtt_ms idr_bytes drop_superseded drop_overflow drop_wait_idr tls_in_bytes tls_out_bytes'.split()
 COUNTS += ['usb_'+direction+'_'+field for direction in ('read', 'write')
            for field in ('last_us','peak_us','busy_ms','ok_age_ms')]
-COUNTS += ['cipher_bytes','cipher_peak_bytes','cipher_stalls']
+COUNTS += ['cipher_bytes','cipher_peak_bytes','cipher_stalls','drain_bytes','drain_ms','drain_quiet']
 USB_STATUS = ('idle','busy','ok','poll','empty','timeout','error')
 ENUMS = {
     'usb_read_status': USB_STATUS,
@@ -27,7 +27,7 @@ ENUMS = {
     'phase': ('tls_handshake','hello','auth','paired','awaiting_projection','remote_stop',
         'video_config','video_frame','waiting_idr','streaming'),
     'origin': ('local_validation','peer'),
-    'operation': ('usb_open','awaiting_app','tls_handshake','protocol'),
+    'operation': ('usb_open','reconnect_drain','awaiting_app','tls_handshake','protocol'),
     'reason': ('network','user','error','locked','projection_revoked'),
     'stop_source': ('local_stop','remote_stop','remote_error','peer_eof','local_error'),
 }

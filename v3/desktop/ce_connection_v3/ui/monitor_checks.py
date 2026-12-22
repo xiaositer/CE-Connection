@@ -6,6 +6,10 @@ from .monitor import Monitor, safe_fields
 
 
 class MonitorTests(unittest.TestCase):
+    def test_reconnect_counts_without_payload(self):
+        fields=dict(operation='reconnect_drain',drain_bytes=4863,drain_quiet=1,drain_ms=220)
+        self.assertEqual(safe_fields(dict(fields,drain_payload='PRIVATE')),fields)
+
     def test_io_fields(self):
         metrics = dict(usb_read_status='busy', usb_read_busy_ms=10, usb_write_peak_us=123,
                        tls_in_bytes=300, ping_rtt_ms=2, idr_bytes=400, drop_wait_idr=1)

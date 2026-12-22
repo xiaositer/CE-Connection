@@ -64,6 +64,7 @@ class AoaWindow(QMainWindow):
         self.api, self.protocol = backend, protocol
         self.session = self.decoder = self.worker = None
         self.reconnect = None
+        self.pending_reconnect_qr = False
         self.results = queue.Queue(maxsize=1)
         self.closing = self.close_ready = self.stop_pending = False
         self.accepting = self.control_allowed = False
@@ -182,7 +183,7 @@ class AoaWindow(QMainWindow):
         safe = code if type(code) is str and code in ERRORS else 'internal'
         if self.last_error and self.session is not None:return
         self.last_error = safe
-        operations={'usb_open':'USB打开','awaiting_app':'等待手机配件应用','tls_handshake':'TLS握手','protocol':'协议会话'}
+        operations={'usb_open':'USB打开','reconnect_drain':'清理旧配件数据','awaiting_app':'等待手机配件应用','tls_handshake':'TLS握手','protocol':'协议会话'}
         operation=operation if type(operation) is str and operation in operations else None
         self.logs.appendPlainText(safe + (f' operation={operation}' if operation else ''))
         self.status.setText(ERRORS[safe] + (f'（阶段：{operations[operation]}）' if operation else ''))
@@ -229,7 +230,7 @@ class AoaWindow(QMainWindow):
         self.show_other.setEnabled(idle and self.session is None)
         self.connect_button.setEnabled(idle and self.session is None and target is not None and (not accessory or known))
         self.disconnect_button.setEnabled(idle and self.session is not None)
-        self.renew.setEnabled(idle and self.session is not None and not self.stop_pending and state in ('connecting','awaiting_app','awaiting_tls'))
+        self.renew.setEnabled(idle and self.session is not None and not self.stop_pending and not self.pending_reconnect_qr and state in ('connecting','awaiting_app','awaiting_tls'))
         self.capture.setEnabled(idle and not self.capture_queued and not self.stop_pending and state=='paired')
         self.control.setEnabled(idle and state=='streaming' and bool(self.capabilities))
         self.control.setToolTip('仅支持已协商能力；AOA1或手机未授权时不可用。坐标精度未验证。')
@@ -255,14 +256,13 @@ class AoaWindow(QMainWindow):
         self.clear_pairing();self.devices.clear();self.device_cache=()
         self.devices.addItem('正在识别手机/配件…',None)
         self.device_hint.setText('正在识别手机/配件，最多等待8秒；无需再次刷新。')
-        self.status.setText('正在识别手机/配件…')
-        self.last_error=None
+        if not self.last_error:self.status.setText('正在识别手机/配件…')
         try:
             self.load_core()
             self.job('refresh',lambda:self.api.enumerate_devices(wait_for_metadata=True))
         except Exception:
             self.device_hint.setText('设备识别不可用；请查看下方固定错误提示，不会自动重试。')
-            self.fail('usb_unavailable')
+            if not self.last_error:self.fail('usb_unavailable')
 
     def rebuild_devices(self,*_):
         if self.session is not None:return
@@ -273,29 +273,36 @@ class AoaWindow(QMainWindow):
         selected=0
         trusted=[]
         for entry in entries:
-            self.devices.addItem(entry.label,entry.selector)
+            matched=self.reconnect is not None and entry.selector==self.reconnect.identity.selector
+            self.devices.addItem(('上次手机 · 可尝试重连 · ' if matched else '')+entry.label,entry.selector)
             index=self.devices.count()-1
             self.devices.setItemData(index,entry.tooltip,Qt.ItemDataRole.ToolTipRole)
             if (entry.selector is not None and entry.selector==previous
-                    and (entry.selector.vid,entry.selector.pid)!=(0x22d9,0x2764)):selected=index
+                    and (entry.selector.vid,entry.selector.pid) not in ((0x22d9,0x2764),(0x22d9,0x2765))):selected=index
             if entry.trusted:trusted.append(index)
-        if not selected and len(trusted)==1:selected=trusted[0]
+        if not selected and len(trusted)==1 and len(entries)==1:selected=trusted[0]
         self.devices.setCurrentIndex(selected)
-        if len(trusted)==1:
+        if self.reconnect and any(e.selector==self.reconnect.identity.selector for e in entries):
+            self.device_hint.setText('已找到上次手机对应的 Android 配件候选。核对端口后选择该配件并连接，等待新二维码，再扫码授权。')
+        elif any('同 ID 设备不唯一' in entry.label for entry in entries):
+            self.device_hint.setText('同 ID 设备不唯一，请只保留目标手机并刷新。')
+        elif any('22d9:2765' in entry.label for entry in entries):
+            self.device_hint.setText('请核对候选 22d9:2765 的总线和端口后手动选择。')
+        elif len(trusted)==1 and selected==trusted[0]:
             if self.devices.itemData(trusted[0]) is None:
                 self.device_hint.setText('已识别手机/Android配件，但AOA数据接口驱动未准备或不可用，连接已禁用。请检查配件数据接口驱动；本程序不会自动安装或替换驱动。')
             else:
                 self.device_hint.setText('已预选手机或 Android 配件候选，请核对名称和端口。名称不代替扫码配对。')
-        elif len(trusted)>1:
+        elif trusted:
             self.device_hint.setText('找到多个手机/配件候选，请明确选择；同名项可在提示中核对物理路径，不会自动连接。')
-        elif any('同 ID 设备不唯一' in entry.label for entry in entries):
-            self.device_hint.setText('检测到多个 22d9:2764，请只保留目标手机并刷新。')
         elif any(entry.label.startswith('待核实手机候选') for entry in entries):
             self.device_hint.setText('请核对 22d9:2764 的总线和端口后手动选择。尚未确认 AOA 支持或 WinUSB 可用性，程序不会自动替换驱动。')
         elif any('便携设备候选' in entry.label for entry in entries):
             self.device_hint.setText('发现便携设备候选（也可能是相机），尚未确认Android或AOA支持；请核对名称并明确选择。')
         else:
             self.device_hint.setText('未能识别手机。解锁后选择“传输文件”并刷新，或勾选上方“显示其他 USB 设备”，仅选择已核实的手机。')
+        if self.reconnect and not any(e.selector==self.reconnect.identity.selector for e in entries):
+            self.device_hint.setText(self.device_hint.text()+' 未找到上次配件，稍后请点击“刷新 USB 设备”重试。')
         self.update_controls()
 
     def connect_device(self):
@@ -307,6 +314,8 @@ class AoaWindow(QMainWindow):
         else:
             resume=None
         self.reconnect=None
+        self.pending_reconnect_qr=False
+        self.clear_pairing('正在核验旧配件并清理残留数据…' if resume else '正在连接…')
         self.driver_summary=()
         self.driver_result.clear()
         self.settings=self.preset.currentData().validate()
@@ -338,6 +347,7 @@ class AoaWindow(QMainWindow):
             except Exception:self.fail('usb_disconnected')
 
     def disconnect_session(self):
+        self.pending_reconnect_qr=False
         self.stop_pending=True;self.token=None
         self.disable_control();self.clear_pairing('连接已停止，配对二维码已失效');self.clear_frame()
         if self.decoder:self.decoder.suspend()
@@ -539,15 +549,15 @@ class AoaWindow(QMainWindow):
                     self.driver_summary=() if error or not value else value
                     self.driver_result.setText('\n'.join(self.driver_summary) or '驱动快照不可用')
             elif error:
-                self.fail(error)
-                if kind=='refresh':
+                if kind not in ('refresh','auto_refresh') or not self.last_error:self.fail(error)
+                if kind in ('refresh','auto_refresh'):
                     self.devices.clear();self.devices.addItem('设备识别失败',None)
                     self.device_hint.setText('设备识别失败，请检查数据线和手机模式后重新刷新。')
                 if kind=='disconnect':self.closing=False
-            elif kind=='refresh':
+            elif kind in ('refresh','auto_refresh'):
                 self.device_cache=tuple(value)
                 self.rebuild_devices()
-                self.status.setText(self.device_hint.text())
+                if kind=='refresh' and not self.last_error:self.status.setText(self.device_hint.text())
             elif kind=='connect':
                 if self.stop_pending or self.closing:self.disconnect_session()
                 else:
@@ -556,7 +566,10 @@ class AoaWindow(QMainWindow):
                     self.metrics.clear();self.stages.clear()
                     self.presented=self.present_ns=0;self.actual_size=None;self.metrics_due=0
                     self.decoder=Decoder(source=self.session.take_video,notify=lambda:self.notice.frame.emit(token))
-                    if not self.show_pairing(value):self.disconnect_session()
+                    if value is None:
+                        self.pending_reconnect_qr=True
+                        self.status.setText('核验旧配件并等待通道静默，请稍候再扫码。')
+                    elif not self.show_pairing(value):self.disconnect_session()
             elif kind=='capture':
                 self.capture_queued=True
                 self.logs.appendPlainText('ui_start_queued')
@@ -573,12 +586,19 @@ class AoaWindow(QMainWindow):
                 self.devices.clear()
                 self.device_hint.setText('已断开。点击“刷新 USB 设备”，核对手机或原配件，再连接并重新扫码。')
                 if not self.last_error:self.status.setText('AOA 已断开。')
+                if not self.closing:
+                    self.device_hint.setText('正在刷新手机和配件…')
+                    self.job('auto_refresh',lambda:self.api.enumerate_devices(wait_for_metadata=True))
             self.update_controls()
         if self.deadline and time.monotonic()>=self.deadline:
             self.clear_pairing('二维码已过期，请刷新')
         if self.session and self.worker is None and not self.closing:
             try:
                 for event in self.session.drain_events():self.handle_event(event)
+                if (self.pending_reconnect_qr and not self.stop_pending and
+                        self.session.state in ('awaiting_app','awaiting_tls')):
+                    self.pending_reconnect_qr=False
+                    self.job('pairing',self.session.renew_pairing)
                 self.update_metrics()
             except Exception:self.fail('internal');self.disconnect_session()
             self.update_controls()

@@ -41,7 +41,7 @@ class QrStateChecks(unittest.TestCase):
         self.api=NS(DeviceSelector=DeviceSelector,SessionOptions=lambda **kw:NS(**kw),
             AoaSession=FakeSession,enumerate_devices=lambda **kw:(
                 DeviceInfo(0x05e3,0x0626,2,(2,),9,False,'usb_hub','USB Hub','unknown','unknown'),
-                DeviceInfo(0x22d9,0x2765,1,(1,),0,True,'protocol_probe_required','NE2210','phone_candidate','pnp_topology'),
+                DeviceInfo(0x22d9,0x1234,1,(1,),0,True,'protocol_probe_required','NE2210','phone_candidate','pnp_topology'),
                 DeviceInfo(1,2,3,(3,),0,True,'protocol_probe_required','Network adapter','unknown','unknown'),
                 DeviceInfo(3,4,3,(4,),0,True,'protocol_probe_required','Bluetooth','unknown','unknown')))
         self.view=AoaWindow(self.api,protocol)
@@ -140,13 +140,12 @@ class QrStateChecks(unittest.TestCase):
         view=self.view
         ticket=NS(identity=NS(selector=DeviceSelector(0x18d1,0x2d00,1,(1,))))
         view.session.reconnect=ticket
+        self.api.enumerate_devices=lambda **kw:(DeviceInfo(0x18d1,0x2d00,1,(1,),0,True,'ok',
+                                      'AOA','android_accessory','usb_descriptor'),)
         view.disconnect_session()
         self.wait(lambda:view.worker is None)
-        self.assertIsNone(view.devices.currentData())
+        self.assertIn('上次手机',view.devices.currentText())
         self.assertFalse(view.show_other.isHidden())
-        view.device_cache=(DeviceInfo(0x18d1,0x2d00,1,(1,),0,True,'ok',
-                                      'AOA','android_accessory','usb_descriptor'),)
-        view.rebuild_devices()
         self.assertTrue(view.connect_button.isEnabled())
         self.assertIn('重新扫码',view.guide.text())
         with patch('ce_connection_v3.protocol.certificates.ensure_identity',
@@ -155,6 +154,25 @@ class QrStateChecks(unittest.TestCase):
             self.wait(lambda:view.worker is None)
         self.assertIs(view.session.options.reconnect,ticket)
         self.assertIsNone(view.reconnect)
+
+    def test_pending_drain_hides_material(self):
+        def start(session):
+            session.state='draining'
+        with patch.object(FakeSession,'start',start), patch(
+                'ce_connection_v3.protocol.certificates.ensure_identity',return_value=('cert','key','id')):
+            v=self.view
+            v.refresh_devices()
+            self.wait(lambda:v.worker is None)
+            v.connect_device()
+            self.wait(lambda:v.worker is None)
+            v.renew_pairing()
+            self.assertFalse(v.renew.isEnabled())
+            self.assertFalse(v.manual.toPlainText())
+            self.assertTrue(v.qr.pixmap().isNull())
+            self.assertEqual(v.session.renewals,0)
+            v.session.state='awaiting_app'
+            self.wait(lambda:v.worker is None and v.session.renewals==1)
+            self.assertTrue(v.manual.toPlainText())
 
     def test_real_segno_qimage_pixels_no_serializer(self):
         payload=protocol.build_pairing_payload(DUMMY,expires_at_unix_ms=2000000000000)
@@ -248,13 +266,13 @@ class QrStateChecks(unittest.TestCase):
         self.assertEqual(self.view.devices.currentData().ports,(2,))
         self.assertIsNone(self.view.session)
 
-    def test_no_metadata_and_untrusted_names_do_not_become_phone_identity(self):
+    def test_2765_requires_selection_and_hides_untrusted_name(self):
         unknown=DeviceInfo(0x22d9,0x2765,1,(1,),0,True,'protocol_probe_required',
                            '<b>NE2210</b>\u202e\n','unknown','unknown')
         self.api.enumerate_devices=lambda **kw:(unknown,)
         self.view.refresh_devices();self.wait(lambda:self.view.worker is None)
-        self.assertEqual(self.view.devices.count(),1)
-        self.assertIn('未能识别',self.view.device_hint.text())
+        self.assertEqual(self.view.devices.count(),2)
+        self.assertIn('手动选择',self.view.device_hint.text())
         self.assertEqual(self.view.status.text(),self.view.device_hint.text())
         self.assertNotIn('点击连接',self.view.status.text())
         self.assertNotIn('稍后',self.view.device_hint.text())
@@ -264,11 +282,21 @@ class QrStateChecks(unittest.TestCase):
         self.assertIsNone(self.view.devices.currentData())
         label=self.view.devices.itemText(1)
         self.assertNotIn('<',label);self.assertNotIn('\u202e',label);self.assertNotIn('\n',label)
-        self.assertIn('未识别',label)
+        self.assertNotIn('OnePlus',label)
+        self.assertIn('22d9:2765',label)
         self.view.devices.setCurrentIndex(1)
         self.assertEqual(self.view.devices.currentData(),DeviceSelector(unknown.vid,unknown.pid,unknown.bus,unknown.ports))
         self.assertTrue(self.view.connect_button.isEnabled())
         self.assertIsNone(self.view.session)
+        from dataclasses import replace
+        named=replace(unknown, identification_confidence='pnp_topology',display_name='OnePlus 10 Pro')
+        self.view.device_cache=(named,)
+        self.view.rebuild_devices()
+        self.assertIsNone(self.view.devices.currentData())
+        self.assertIn('OnePlus 10 Pro',self.view.devices.itemText(1))
+        self.view.device_cache=(named,replace(named,bus=2))
+        self.view.rebuild_devices()
+        self.assertTrue(all(self.view.devices.itemData(i) is None for i in (1,2)))
 
     def test_cold_identification_waits_only_in_worker_and_populates_once(self):
         entered=threading.Event();release=threading.Event();calls=[]
@@ -436,6 +464,9 @@ class QrStateChecks(unittest.TestCase):
         self.assertEqual(v.last_error,'timeout')
         self.assertIn('usb_write',v.status.text())
         self.assertEqual(v.metrics.text(),'last sample')
+        v.refresh_devices()
+        self.wait(lambda:v.worker is None)
+        self.assertIn('usb_write',v.status.text())
 
     def test_diagnostic_fields_reject_untrusted_values(self):
         from .window import diagnostic_fields
