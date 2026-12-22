@@ -73,6 +73,8 @@ class CaptureService : Service() {
         try {
             val data = intent?.getParcelableExtra("resultData", Intent::class.java)
             require(intent?.getIntExtra("resultCode", 0) == Activity.RESULT_OK && data != null)
+            val owner = checkNotNull(ActiveConnection.client)
+            check(owner.canAuthorize && owner.sessionId == intent.getStringExtra("owner"))
             val keyguard = getSystemService(KeyguardManager::class.java)
             check(!keyguard.isKeyguardLocked && getSystemService(PowerManager::class.java).isInteractive)
             registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
@@ -82,7 +84,8 @@ class CaptureService : Service() {
             diagnosticStage = "projection_grant"
             projection = manager.getMediaProjection(Activity.RESULT_OK, data)
             projection!!.registerCallback(projectionCallback, handler)
-            connection = ActiveConnection.client ?: error("No paired connection")
+            check(ActiveConnection.client === owner && owner.canAuthorize)
+            connection = owner
             diagnosticStage = "connection_owner"
             check(connection!!.canAuthorize)
             connection!!.onStop = { reason -> handler.post { stopReason = reason; remoteStop = true; end() } }

@@ -77,6 +77,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     val isClosed: Boolean get() = closed
     val canAuthorize: Boolean get() = !closed && !stopping && state == "awaiting_projection"
     @Volatile var onStop: ((String) -> Unit)? = null
+    @Volatile var onProjectionRequest: (() -> Unit)? = null
     @Volatile var onKeyframe: (() -> Unit)? = null
     private fun notify(text: String) { post { event(text) } }
 
@@ -102,7 +103,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.4-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.5-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
                 val hello = readMessage(2)
                 require(hello.getString("version") == "3.0-AOA-M1" && hello.getString("auth_method") == "one_time_token")
@@ -325,7 +326,8 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 V3Wire.falseValue(json, "audio"); V3Wire.emptyArray(json, "requested_controls")
                 options = CaptureOptions(V3Wire.integer(json, "max_size", 256, 1920), V3Wire.integer(json, "max_fps", 1, 60), V3Wire.integer(json, "bit_rate", 100000, 20000000))
                 status("awaiting_projection", false, "none")
-                notify("电脑已请求投屏，请点击屏幕授权")
+                notify("电脑已请求投屏，请在系统弹窗中确认；未弹出时可手动申请。")
+                post { if (canAuthorize) onProjectionRequest?.invoke() }
             }
             9 -> { check(state == "streaming"); require(json.getString("reason") in setOf("startup", "backpressure", "decode_error")); requestSync() }
             10 -> { val id = json.get("ping_id"); require(id is Long && id in 0..0xffffffffL); pingRx++; sendJson(11, session().put("ping_id", id)) }

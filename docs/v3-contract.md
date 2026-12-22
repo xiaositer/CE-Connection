@@ -22,7 +22,7 @@ UTF8 JSON，1..1024 bytes，**恰好**6字段，重复/未知/缺失、BOM、非
 {"type":"ce-connection-aoa-pairing","version":3,"channel_id":"00000000-0000-4000-8000-000000000003","certificate_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","token":"AAAAAAAAAAAAAAAAAAAAAAAAAA","expires_at_unix_ms":1796947200000}
 ```
 
-固定假样例，不用于运行。channel_id为规范小写UUID，新物理配件lease生成，同一AoaSession已知lease重开/刷新保留；每次认证另有新session_id，不混为同一标识。pin64小写hex；token26大写Base32（128随机位）；expiry整数1..2^53-1，仅显示提示。无host/port。PC monotonic120秒、5次错误锁定、单次消费为权威；刷新旧码立即失效，已认证时拒绝刷新；过期清除显示，停止/失败/后台清除secret，不持久化QR/正文/剪贴板/日志/截图。用户扫码后核对本电脑并确认；手机核对UsbAccessory serial==channel_id后才开始TLS，不能仅凭配件manufacturer信任主机。
+固定假样例，不用于运行。channel_id为规范小写UUID，新物理配件lease生成，同一AoaSession已知lease重开/刷新保留；每次认证另有新session_id，不混为同一标识。pin64小写hex；token26大写Base32（128随机位）；expiry整数1..2^53-1，仅显示提示。无host/port。PC monotonic120秒、5次错误锁定、单次消费为权威；刷新旧码立即失效，已认证时拒绝刷新；过期清除显示，停止/失败/后台清除secret，不持久化QR/正文/剪贴板/日志/截图。内置扫码即确认本次连接，手动粘贴须确认。手机核对UsbAccessory serial==channel_id后才开始TLS，不能仅凭配件manufacturer信任主机。
 
 ## 二进制与消息（两端必须完全一致）
 

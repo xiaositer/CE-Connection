@@ -479,16 +479,13 @@ class QrStateChecks(unittest.TestCase):
         self.assertEqual(diagnostic_fields(dict(read_stage='SECRET',rx_messages=True,
             tx_messages=-1,rx_plain_bytes=2**64,rx_polls_expired='42')), '')
 
-    def test_pairing_requires_explicit_start_and_blocks_duplicate(self):
+    def test_pairing_auto_start_and_blocks_duplicate(self):
         self.connect()
         calls=[]
         self.view.session.request_start=lambda **settings:calls.append(settings)
         self.view.session.state='paired'
-        self.view.handle_event(NS(kind='paired',metadata={}))
-        self.view.update_controls()
-        self.assertTrue(self.view.capture.isEnabled())
-        self.assertEqual(calls,[])
-        self.view.capture.click()
+        self.view.session.drain_events=lambda:[NS(kind='paired',metadata={})]*2
+        self.view.tick()
         self.wait(lambda:self.view.worker is None)
         self.view.handle_event(NS(kind='status',metadata={'state':'paired'}))
         self.assertFalse(self.view.capture.isEnabled())
@@ -496,6 +493,46 @@ class QrStateChecks(unittest.TestCase):
         self.assertEqual(calls,[dict(max_size=1280,max_fps=30,bit_rate=4000000)])
         self.assertIn('ui_start_queued',self.view.logs.toPlainText())
         self.assertIn('手机确认',self.view.status.text())
+        self.view.session.state='awaiting_projection'
+        self.view.session.drain_events=lambda:[NS(kind='status',metadata=dict(
+            state='awaiting_projection',reason='permission_denied',projection_granted=False))]
+        self.view.tick()
+        self.assertIn('手动申请',self.view.status.text())
+        self.assertEqual(len(calls),1)
+
+    def test_paired_and_stopped_same_batch_never_starts(self):
+        self.connect()
+        calls=[]
+        self.view.session.request_start=lambda **settings:calls.append(settings)
+        self.view.session.state='paired'
+        self.view.session.drain_events=lambda:[NS(kind='paired',metadata={}),NS(kind='stopped',metadata={})]
+        self.view.tick()
+        self.assertEqual(calls,[])
+        self.assertIsNone(self.view.worker)
+
+    def test_start_failure_only_retries_manually(self):
+        self.connect()
+        calls=[]
+        def send(**settings):
+            calls.append(settings)
+            if len(calls)==1:raise NetworkError('busy')
+        v=self.view
+        v.session.request_start=send
+        v.session.state='paired'
+        v.tick()
+        self.wait(lambda:v.worker is None)
+        v.tick()
+        self.assertEqual(len(calls),1)
+        self.assertTrue(v.capture.isEnabled())
+        v.handle_event(NS(kind='paired',metadata={}))
+        self.assertIn('手动重试',v.status.text())
+        v.capture.click()
+        self.wait(lambda:v.worker is None)
+        self.assertEqual(len(calls),2)
+        self.assertTrue(v.capture_queued)
+        v.handle_event(NS(kind='status',metadata=dict(state='awaiting_projection',reason='permission_denied')))
+        self.assertIn('手动申请',v.status.text())
+        self.assertIsNone(v.last_error)
 
     def test_new_core_errors_and_operation_are_preserved_safely(self):
         for code in ('identity_files','identity_permissions','identity_id','identity_certificate','tls_context','usb_hub','usb_internal','usb_control'):

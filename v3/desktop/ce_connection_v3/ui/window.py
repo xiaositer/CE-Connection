@@ -70,6 +70,8 @@ class AoaWindow(QMainWindow):
         self.accepting = self.control_allowed = False
         self.capabilities = frozenset()
         self.capture_queued = False
+        self.auto_start_attempted = False
+        self.capture_retry = False
         self.device_cache = ()
         self.generation = None
         self.token = None
@@ -119,7 +121,7 @@ class AoaWindow(QMainWindow):
         self.connect_button = QPushButton('连接所选设备')
         self.disconnect_button = QPushButton('断开')
         self.renew = QPushButton('刷新配对二维码')
-        self.capture = QPushButton('请求手机屏幕授权')
+        self.capture = QPushButton('手动重试投屏请求')
         for button in (self.connect_button,self.disconnect_button,self.renew,self.capture):row.addWidget(button)
         layout.addLayout(row)
         self.qr = QLabel('连接设备后在本机内存生成配对二维码')
@@ -321,6 +323,8 @@ class AoaWindow(QMainWindow):
         self.settings=self.preset.currentData().validate()
         directory=Path(self.identity.text())
         self.stop_pending=False;self.last_error=None;self.capture_queued=False
+        self.auto_start_attempted=False
+        self.capture_retry=False
         def connect():
             from ce_connection_v3.protocol.certificates import ensure_identity
             cert,key,_=ensure_identity(directory)
@@ -363,7 +367,8 @@ class AoaWindow(QMainWindow):
         self.clear_pairing('正在刷新二维码，旧码已失效');self.job('pairing',self.session.renew_pairing)
 
     def start_capture(self):
-        if not self.session or self.worker or self.capture_queued or self.stop_pending or self.session.state!='paired':return
+        if self.closing or not self.session or self.worker or self.capture_queued or self.stop_pending or self.session.state!='paired':return
+        self.auto_start_attempted=True
         settings=self.settings.validate()
         self.job('capture',lambda:self.session.request_start(max_size=settings.max_size,max_fps=settings.max_fps,bit_rate=settings.bit_rate))
 
@@ -440,15 +445,15 @@ class AoaWindow(QMainWindow):
         self.deadline=time.monotonic()+info.expires_in_seconds
         self.qr.setPixmap(pixmap)
         self.manual.setPlainText(payload)
-        self.status.setText('二维码已生成，等待手机扫码；请确认所选物理路径属于手机。')
+        self.status.setText('请核对所选手机后扫码。配对成功将自动请求投屏，请在手机系统弹窗中确认。')
         return True
     def handle_event(self,event):
         data=event.metadata
         if event.kind=='paired':
             self.clear_pairing('已配对，二维码已消费')
             self.logs.appendPlainText('paired')
-            if not self.last_error and not self.capture_queued:
-                self.status.setText('已配对，请点击“请求手机屏幕授权”。')
+            if not self.last_error and not self.capture_queued and not self.capture_retry:
+                self.status.setText('已配对，正在请求手机屏幕授权。')
         elif event.kind=='video_config':
             config=data.get('config')
             if config is not None:
@@ -494,11 +499,13 @@ class AoaWindow(QMainWindow):
                 if not self.capabilities:self.disable_control(notify_core=False)
             state=data.get('state');reason=data.get('reason')
             messages={'connecting':'正在连接所选 USB 设备…','awaiting_app':'请在手机允许配件访问，并扫描本机二维码。',
-                'awaiting_tls':'等待手机扫码确认并建立安全连接…','paired':'已配对，请请求屏幕共享授权。',
+                'awaiting_tls':'等待手机扫码并建立安全连接…','paired':'已配对，正在请求手机屏幕授权。',
                 'awaiting_projection':'请在手机确认本次屏幕共享。','starting':'等待首个真实视频帧…',
                 'streaming':'正在接收 AOA 视频。','stopping':'正在释放会话资源…','stopped':'会话已停止。'}
-            if type(state) is str and state in messages and not self.last_error:
-                if state!='paired' or not self.capture_queued:self.status.setText(messages[state])
+            if type(state) is str and state in messages and not self.last_error and not self.capture_retry:
+                if state=='awaiting_projection' and reason=='permission_denied':
+                    self.status.setText('手机未授权。可在手机点击“手动申请屏幕共享”重试，或断开。')
+                elif state!='paired' or not self.capture_queued:self.status.setText(messages[state])
             if data.get('projection_granted') is False:
                 stale=state in ('paired','awaiting_projection') and reason=='none' and self.session.state=='streaming'
                 if not stale:self.disable_control(notify_core=False);self.clear_frame()
@@ -548,6 +555,10 @@ class AoaWindow(QMainWindow):
                 if not self.closing:
                     self.driver_summary=() if error or not value else value
                     self.driver_result.setText('\n'.join(self.driver_summary) or '驱动快照不可用')
+            elif kind=='capture' and error and not self.last_error and self.session and self.session.state=='paired':
+                self.capture_retry=True
+                self.logs.appendPlainText('ui_start_failed '+error)
+                self.status.setText('投屏请求未发出，请点击“手动重试投屏请求”。')
             elif error:
                 if kind not in ('refresh','auto_refresh') or not self.last_error:self.fail(error)
                 if kind in ('refresh','auto_refresh'):
@@ -571,9 +582,10 @@ class AoaWindow(QMainWindow):
                         self.status.setText('核验旧配件并等待通道静默，请稍候再扫码。')
                     elif not self.show_pairing(value):self.disconnect_session()
             elif kind=='capture':
+                self.capture_retry=False
                 self.capture_queued=True
                 self.logs.appendPlainText('ui_start_queued')
-                self.status.setText('已请求屏幕共享，请在手机确认授权。')
+                if not self.last_error:self.status.setText('已请求屏幕共享，请在手机确认授权。')
             elif kind=='pairing':
                 if not self.show_pairing(value):self.disconnect_session()
             elif kind=='disconnect':
@@ -595,6 +607,9 @@ class AoaWindow(QMainWindow):
         if self.session and self.worker is None and not self.closing:
             try:
                 for event in self.session.drain_events():self.handle_event(event)
+                if (not self.auto_start_attempted and not self.last_error and
+                        not self.stop_pending and self.session.state=='paired'):
+                    self.start_capture()
                 if (self.pending_reconnect_qr and not self.stop_pending and
                         self.session.state in ('awaiting_app','awaiting_tls')):
                     self.pending_reconnect_qr=False
