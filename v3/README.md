@@ -6,6 +6,8 @@ v3 是独立的 Android App + Windows 桌面程序，通过 Android Open Accesso
 
 [整体开发计划（2026-12-23）](../docs/v3-next-development-2026-12-23.md)将清晰度、流畅度与延迟列为下一阶段同级优先事项，后续覆盖长稳、反控和兼容性验收。
 
+第二阶段 2.1 已进入桌面监控与基线采集。参见[测试步骤与记录表](../docs/v3-quality-baseline.md)、[指标定义](../docs/v3-quality-monitor-proposal.md)和[独立 QA](../docs/qa-v3-quality-monitor.md)。
+
 **本阶段优化完成（连接、重连与设备名称）。** 已完成扫码后自动申请投屏、同窗口未扫码取消后重连、换机刷新和下拉名称简化。设备核验和系统共享授权保留。详见[阶段进度](../docs/v3-stage-review-2026-12-21.md)及[设备名称 QA](../docs/qa-v3-device-name.md)。
 
 一加 10 Pro 已在开发者选项与 USB 调试关闭时完成 AOA 切换、扫码配对、屏幕授权和视频解码。稳定档一次采样为 572 × 1280，接收 30.0 fps，解码和呈现调用均为 29.8 fps。高画质档曾发生关键帧超时。长期稳定性、端到端延迟和 HID 尚未验收。详见[阶段报告](../docs/v3-stage-review-2026-12-16.md)和[独立 QA 记录](../docs/qa-v3-aoa-stage-2026-12-16.md)。
@@ -71,6 +73,19 @@ py -3.12 -m venv .\v3\.venv
 排查同窗口重连时，对照上一次停止的 `peer_resources_released` 和下一次连接的 `drain_bytes`（清理字节数）、`drain_ms`（清理耗时）、`drain_quiet`（1 表示已观察到静默期）。原模式新连接不经过该步骤。静默期只能降低迟到数据干扰新握手的风险。
 
 ## 断联复测与本机日志
+
+### 画质与帧间隔
+
+连接前将“测试场景”选为预热。投屏后按实际操作切换场景，选择本身不会改变画面或编码。主窗口可查看接收码率、可见绘制尺寸、屏幕像素倍率及间隔统计。静止画面可能长时间没有新帧，超过 100 ms 的呈现间隔应结合场景解释。
+
+在仓库根目录查看最近的分段与终态摘要：
+
+```powershell
+Get-Content .\v3\.runtime\monitor\quality.jsonl -Tail 8 | ConvertFrom-Json |
+    Format-Table kind,scene,scene_ms,scene_gap_p95_ms,scene_gap_p99_ms,scene_stalls,scene_process_p95_ms
+```
+
+切换场景写入 `segment`，停止写入 `stopped`。最后一段看停止记录的 `scene_*`，整轮看同一行的 `run_*`。摘要文件上限 256 KiB，另留一份轮转备份。按秒的详细数据仍在 `aoa.jsonl`。未成功落盘、强制退出和持续过载可能造成缺失。
 
 等旧会话结束后重启桌面端。先用默认稳定档，再换高清档，在同一端口重复相同操作。分别记下档位、持续时间和断开前的操作。断开后先查看窗口首错和最后有效统计，再重新连接。
 

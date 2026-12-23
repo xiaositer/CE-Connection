@@ -4,6 +4,7 @@ import json
 import queue
 import threading
 import time
+from .quality import BUILD, FIELDS, SCENES
 
 
 COUNTS = ('rx_messages tx_messages rx_plain_bytes rx_polls_expired last_message_type '
@@ -40,7 +41,11 @@ def safe_fields(data, codes=()):
     allowed = dict(ENUMS, code=codes, first_error=(*codes,'none'))
     fields = {key:data[key] for key, values in allowed.items()
               if type(data.get(key)) is str and data[key] in values}
-    for key in COUNTS + METRICS:
+    if type(data.get('quality_build')) is int and data['quality_build']==BUILD:
+        fields['quality_build']=BUILD
+    if type(data.get('scene')) is int and 0<=data['scene']<len(SCENES):
+        fields['scene']=data['scene']
+    for key in COUNTS + METRICS + FIELDS:
         value = data.get(key)
         maximum = 255 if key in ('last_message_type','write_kind') else 2**63-1
         if type(value) is int and 0 <= value <= maximum:
@@ -74,10 +79,11 @@ class Monitor:
             self.pending.put_nowait(item)
 
     def record(self, kind, data):
-        if type(kind) is not str or kind not in ('sample','error','stopped'):
+        if type(kind) is not str or kind not in ('sample','error','stopped','segment'):
             return
         row = dict(kind=kind,t_ms=time.monotonic_ns()//1_000_000,**safe_fields(data,self.codes))
-        self._push((json.dumps(row,separators=(',',':'))+'\n').encode('ascii'))
+        line=(json.dumps(row,separators=(',',':'))+'\n').encode('ascii')
+        self._push((line,kind in ('stopped','segment') and 'quality_build' in row))
 
     def close(self):
         self._push(None)
@@ -87,7 +93,17 @@ class Monitor:
         path = self.path
         try:
             path.parent.mkdir(parents=True,exist_ok=True)
-            while (line := self.pending.get()) is not None:
+            while (item := self.pending.get()) is not None:
+                line,summary=item
+                if summary:
+                    archive=path.with_name('quality.jsonl')
+                    try:
+                        if archive.exists() and archive.stat().st_size+len(line)>256*1024:
+                            archive.replace(archive.with_suffix('.jsonl.1'))
+                        with archive.open('ab') as out:
+                            out.write(line)
+                    except OSError:
+                        self.failed=True
                 if path.exists() and path.stat().st_size + len(line) > self.limit:
                     backup = path.with_suffix('.jsonl.1')
                     if backup.exists():

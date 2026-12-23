@@ -623,6 +623,37 @@ class QrStateChecks(unittest.TestCase):
         v.rebuild_devices()
         self.assertEqual(v.devices.itemText(1),'Android 手机')
 
+    def test_quality_geometry_bitrate_and_stop(self):
+        from PySide6.QtGui import QImage
+        self.connect()
+        v=self.view
+        v.session.state='streaming'
+        v.session.diagnostics_snapshot=lambda:{}
+        logged=[]
+        v.monitor=NS(failed=False,record=lambda kind,data:logged.append((kind,data)))
+        config=NS(generation=1,width=1280,height=720,display_width=2400,display_height=1080)
+        image=QImage(1200,700,QImage.Format.Format_RGB888)
+        image.fill(0)
+        v.decoder.take_timed=lambda:((1,image,time.perf_counter_ns()-5_000_000,1280,720),None)
+        v.handle_event(NS(kind='video_config',metadata={'config':config}))
+        v.transport_rates.previous=None
+        for i in (1,2):
+            network=NetworkMetrics(i*1_000_000_000,1,1,i,i,i*500_000,3,4,5,0,0,0)
+            v.session.metrics_snapshot=lambda:network
+            v.metrics_due=0
+            v.update_metrics()
+        sample=logged[-1][1]
+        self.assertEqual((sample['source_w'],sample['config_w'],sample['decoded_w'],sample['content_w']),(2400,1280,1280,1200))
+        self.assertEqual((sample['request_max_size'],sample['rx_video_bps']),(1280,4_000_000))
+        self.assertLess(sample['draw_h'],sample['physical_h'])
+        v.scene.setCurrentIndex(2)
+        self.assertEqual(logged[-1][0],'segment')
+        for key,n in (('backpressure_events',3),('idr_requests',4),('idr_received',5)):
+            self.assertEqual(logged[-1][1][key],n)
+        v.handle_event(NS(kind='stopped',metadata={'reason':'user'}))
+        self.assertEqual(logged[-1][1]['run_process_count'],1)
+        self.assertEqual(logged[-1][1]['scene'],2)
+
     def test_new_core_errors_and_operation_are_preserved_safely(self):
         for code in ('identity_files','identity_permissions','identity_id','identity_certificate','tls_context','usb_hub','usb_internal','usb_control'):
             self.view.fail(code,'usb_open')

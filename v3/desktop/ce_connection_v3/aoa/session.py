@@ -88,6 +88,7 @@ class EncodedVideo:
     is_idr: bool
     data: bytes
     config: VideoConfig
+    received_ns: int | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -958,6 +959,7 @@ class AoaSession:
         self._phase = 'waiting_idr'
 
     def _video_frame(self, payload, generation):
+        received_ns = time.perf_counter_ns()
         if not self._granted or not self._config or generation != self._generation or len(payload) < 10:
             self._failure_point = 'video_state'
             raise NetworkError('bad_state')
@@ -1003,7 +1005,7 @@ class AoaSession:
                 self._waiting_idr = False
                 self._idr_deadline = None
                 self._keyframe_pending = None
-                self._videos.append((now, EncodedVideo(generation, pts, idr, payload[9:], self._config)))
+                self._videos.append((now, EncodedVideo(generation, pts, idr, payload[9:], self._config, received_ns)))
                 self._peak_au = max(self._peak_au, len(self._videos))
                 self._accepted_count += 1
         if need_request and not accepted:

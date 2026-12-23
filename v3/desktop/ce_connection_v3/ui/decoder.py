@@ -58,6 +58,10 @@ class Decoder:
         self.wake.set()
 
     def take(self):
+        image,error=self.take_timed()
+        return (image[:2] if image else None),error
+
+    def take_timed(self):
         with self.lock:
             image, error = self.image, self.error
             self.image, self.error = None, None
@@ -140,7 +144,11 @@ class Decoder:
                 else:
                     csd = b""
                 started = time.perf_counter_ns()
-                frames = codec.decode(av.Packet(csd + video.data))
+                packet = av.Packet(csd + video.data)
+                received_ns = getattr(video,'received_ns',None)
+                if type(received_ns) is int:
+                    packet.pts = received_ns
+                frames = codec.decode(packet)
                 elapsed = time.perf_counter_ns() - started
                 with self.lock:
                     self.decode_calls += 1
@@ -162,7 +170,7 @@ class Decoder:
                             self.convert_ns += elapsed
                             if self.image is not None:
                                 self.overwritten_images += 1
-                            self.image = (video.generation, image)
+                            self.image = (video.generation, image, frame.pts, frame.width, frame.height)
                             self.decoded += 1
                     self._notify()
         except Exception:

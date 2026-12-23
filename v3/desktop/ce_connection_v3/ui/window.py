@@ -48,6 +48,7 @@ ERRORS = {
 
 
 from .monitor import Monitor, safe_fields
+from .quality import Quality, SCENES, geometry
 
 
 def diagnostic_fields(data):
@@ -62,6 +63,7 @@ class AoaWindow(QMainWindow):
     def __init__(self, backend=None, protocol=None, monitor=None):
         super().__init__()
         self.monitor = monitor
+        self.quality = None
         self.api, self.protocol = backend, protocol
         self.session = self.decoder = self.worker = None
         self.reconnect = None
@@ -142,6 +144,13 @@ class AoaWindow(QMainWindow):
         layout.addWidget(self.status)
         self.metrics = QLabel('实际尺寸 — · 接收 — · 解码 — · 呈现调用 — fps')
         layout.addWidget(self.metrics)
+        self.quality_text=QLabel()
+        self.quality_text.setWordWrap(True)
+        layout.addWidget(self.quality_text)
+        self.scene=QComboBox()
+        self.scene.addItems(['测试场景 · '+name for name in SCENES])
+        self.scene.currentIndexChanged.connect(self.change_scene)
+        layout.addWidget(self.scene)
         self.log_location=QLabel('本机监控日志 · v3/.runtime/monitor/aoa.jsonl')
         self.log_location.setWordWrap(True)
         self.log_location.setVisible(monitor is not None)
@@ -393,6 +402,7 @@ class AoaWindow(QMainWindow):
         self.manual.clear();self.deadline=0
 
     def clear_frame(self, reset=True):
+        self.sample_geometry()
         self.accepting=False;self.generation=None
         self.display.clear();self.display.setText('无有效画面' if not self.last_error else ERRORS[self.last_error])
         if reset and self.decoder:self.decoder.reset()
@@ -472,7 +482,8 @@ class AoaWindow(QMainWindow):
         if not self.accepting:
             with self.decoder.lock:
                 if self.decoder.error is None:return
-        picture,error=self.decoder.take()
+        timed=getattr(self.decoder,'take_timed',None)
+        picture,error=timed() if timed else self.decoder.take()
         if error:
             self.fail(error);self.disconnect_session();return
         if not (picture and self.session and self.session.state=='streaming' and self.accepting and not self.stop_pending and not self.closing):return
@@ -482,6 +493,11 @@ class AoaWindow(QMainWindow):
         self.display.setPixmap(QPixmap.fromImage(picture[1]).scaled(self.display.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
         self.display.show();self.present_ns+=time.perf_counter_ns()-started;self.presented+=1
         self.actual_size=(picture[1].width(),picture[1].height())
+        if self.quality:
+            self.quality.present(time.perf_counter_ns(),picture[2] if len(picture)>2 else None)
+            if len(picture)>=5:
+                self.quality.latest.update(decoded_w=picture[3],decoded_h=picture[4])
+            self.quality.latest.update(content_w=self.actual_size[0],content_h=self.actual_size[1])
         if not self.last_error:self.status.setText('AOA 画面已解码 · 实际坐标精度与性能尚未验证')
 
     def show_pairing(self,info):
@@ -517,11 +533,17 @@ class AoaWindow(QMainWindow):
         elif event.kind=='video_config':
             config=data.get('config')
             if config is not None:
+                if self.quality:
+                    self.quality.latest.update(config_w=config.width,config_h=config.height,
+                                               source_w=config.display_width,source_h=config.display_height)
                 if self.generation is None or config.generation>self.generation:
                     self.generation=config.generation;self.display.clear()
                 self.accepting=True;self.frame_ready(self.token)
         elif event.kind in ('error','stopped'):
-            if self.monitor:self.monitor.record(event.kind,data)
+            if self.monitor:
+                final=self.quality_snapshot()
+                self.monitor.record(event.kind,{**final,**data})
+            if event.kind=='stopped':self.quality=None
             code=data.get('code') if event.kind=='error' else data.get('first_error','none')
             first=not self.last_error and code!='none'
             if first:self.fail(code,data.get('operation'))
@@ -574,6 +596,36 @@ class AoaWindow(QMainWindow):
                 self.disable_control(notify_core=False)
             if state in ('stopping','stopped'):self.disable_control(notify_core=False);self.clear_frame()
 
+    def sample_geometry(self):
+        if not self.quality or not self.actual_size:return
+        pixmap=self.display.pixmap()
+        if pixmap is None or pixmap.isNull():return
+        rect=self.display.contentsRect()
+        size=pixmap.deviceIndependentSize()
+        self.quality.latest.update(geometry((rect.width(),rect.height()),(size.width(),size.height()),
+                                            self.actual_size,self.display.devicePixelRatioF()))
+
+    def quality_snapshot(self,reset=False):
+        if not self.quality:return {}
+        self.sample_geometry()
+        result=self.quality.snapshot(time.perf_counter_ns(),reset)
+        if self.decoder:
+            result.update(overwritten_images=self.decoder.performance_snapshot().overwritten_images,
+                          presented=self.presented)
+        if not reset and self.session:
+            network=self.session.metrics_snapshot()
+            result.update(video_bytes_received=network.video_bytes_received,frames_received=network.frames_received,
+                          frames_accepted=network.frames_accepted,backpressure_events=network.backpressure_events,
+                          idr_requests=network.idr_requests,idr_received=network.idr_received)
+        return result
+
+    def change_scene(self,index):
+        if not self.quality or self.stop_pending:return
+        if self.monitor:self.monitor.record('segment',self.quality_snapshot())
+        self.quality.begin_scene(time.perf_counter_ns(),index)
+        self.rates,self.transport_rates=RateWindow(),NetworkRateWindow()
+        self.metrics_due=0
+
     def update_metrics(self):
         now=time.monotonic()
         if self.stop_pending or now<self.metrics_due or not self.decoder or not self.session:return
@@ -582,7 +634,9 @@ class AoaWindow(QMainWindow):
         network=self.session.metrics_snapshot()
         received=self.transport_rates.sample(network)
         sample=dict(vars(network),presented=self.presented)
-        if received:sample['received_mfps']=round(received[0]*1000)
+        sample.update(self.quality_snapshot(reset=True))
+        if received:
+            sample.update(received_mfps=round(received[0]*1000),rx_video_bps=round(received[2]*1_000_000))
         if decoded:
             sample.update(zip(('decoded_mfps','presented_mfps','decode_us','convert_us','present_us'),
                               (round(v*1000) for v in decoded)))
@@ -599,6 +653,17 @@ class AoaWindow(QMainWindow):
         output=f'{decoded[0]:.1f}' if decoded else '—'
         shown=f'{decoded[1]:.1f}' if decoded else '—'
         self.metrics.setText(f'实际尺寸 {size} · 接收 {rx} · 解码 {output} · 呈现调用 {shown} fps')
+        if 'draw_w' in sample:
+            rate=f'{received[2]:.2f}' if received else '—'
+            def percentile(key):
+                n=sample.get(key)
+                return '>2000' if n==2001 else str(n if n is not None else '—')
+            self.quality_text.setText(
+                f"接收 {rate} Mbps · 绘制 {sample['draw_w']}×{sample['draw_h']} 物理像素 · "
+                f"DPR {sample['dpr_milli']/1000:g} · 横向缩放 {sample['scale_x_milli']/1000:.2f} 倍\n"
+                f"整轮呈现间隔 P95/P99 {percentile('run_gap_p95_ms')}/{percentile('run_gap_p99_ms')} ms · "
+                f"超过 100 ms 共 {sample['run_stalls']} 次 · "
+                f"本机收帧至呈现 P95 {percentile('run_process_p95_ms')} ms")
         if decoded:
             stages=f'本机平均解码 {decoded[2]:.2f} ms / 转换 {decoded[3]:.2f} ms / 呈现调用 {decoded[4]:.2f} ms'
             if timing:
@@ -641,6 +706,8 @@ class AoaWindow(QMainWindow):
                     self.token=object();token=self.token
                     self.rates,self.transport_rates=RateWindow(),NetworkRateWindow()
                     self.metrics.clear();self.stages.clear()
+                    self.quality_text.clear()
+                    self.quality=Quality(self.settings,time.perf_counter_ns(),self.scene.currentIndex())
                     self.presented=self.present_ns=0;self.actual_size=None;self.metrics_due=0
                     self.decoder=Decoder(source=self.session.take_video,notify=lambda:self.notice.frame.emit(token))
                     if value is None:
