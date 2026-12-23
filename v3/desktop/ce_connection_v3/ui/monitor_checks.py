@@ -30,6 +30,22 @@ class MonitorTests(unittest.TestCase):
             tx_ping=2**63,idr_requests=3,stop_source='local_error'))
         self.assertEqual(fields,{'idr_requests':3,'stop_source':'local_error'})
 
+    def test_reconnect_diagnostic_fields_are_strict_whitelist(self):
+        data = dict(accessory_verified=True, authenticated=False, reconnect_eligible=True,
+                    reconnect_reason='none', stop_stage='awaiting_scan')
+        self.assertEqual(safe_fields(data), dict(accessory_verified=1, authenticated=0,
+            reconnect_eligible=1, reconnect_reason='none', stop_stage='awaiting_scan'))
+        for key in ('accessory_verified','authenticated','reconnect_eligible'):
+            for invalid in (0, 1, 'True', None, []):
+                self.assertEqual(safe_fields({key:invalid}), {})
+        for invalid in ('PRIVATE','eligible','',1,None):
+            self.assertEqual(safe_fields(dict(reconnect_reason=invalid,
+                stop_stage=invalid)), {})
+        fields = safe_fields(dict(reconnect_reason='cleanup_failed',
+            stop_stage='protocol', reconnect_payload='PRIVATE', channel_id='PRIVATE'))
+        self.assertEqual(fields, dict(reconnect_reason='cleanup_failed',
+            stop_stage='protocol'))
+
     def test_rotate(self):
         with tempfile.TemporaryDirectory() as tmp:
             m=Monitor({'timeout'},Path(tmp),limit=100)

@@ -1,10 +1,11 @@
 """Synthetic worker lifecycle. No physical transport or local credentials."""
 from pathlib import Path
+import socket
 import unittest
 from unittest.mock import Mock, patch
 
 from ce_connection_v3.aoa import session
-from ce_connection_v3.aoa.usb import DeviceSelector
+from ce_connection_v3.aoa.usb import AccessoryIdentity, DeviceSelector
 from ce_connection_v3.protocol.wire import encode, NetworkError
 
 
@@ -158,9 +159,12 @@ class StopMonitor(unittest.TestCase):
         self.assertEqual((d['stop_source'],d['first_error']),('remote_error','codec'))
 
     def test_local_stop(self):
-        self.s._quit.set()
+        self.s._state = 'connecting'
+        self.s.request_stop()
         d = self.finish()
         self.assertEqual((d['stop_source'],d['reason']),('local_stop','user'))
+        self.assertFalse(d['reconnect_eligible'])
+        self.assertIsNone(self.s.reconnect)
 
     def test_pong_write_failure_survives_cleanup(self):
         self.sock.sendall.side_effect = [None,None,NetworkError('usb_timeout')]
@@ -184,3 +188,285 @@ class StopMonitor(unittest.TestCase):
         self.assertEqual((d['first_error'],d['failure_point'],d['write_kind']),('timeout','idr_deadline',0))
         self.s.diagnostics_snapshot()['failure_point'] = 'PRIVATE'
         self.assertEqual(self.s.diagnostics_snapshot()['failure_point'],'idr_deadline')
+
+    def fresh_scan_session(self):
+        s = session.AoaSession(session.SessionOptions(
+            Path('unused'), Path('unused'), DeviceSelector(1,2,1,(1,))))
+        s._channel_id = s._server_id = '00000000-0000-4000-8000-000000000003'
+        s._context = object()
+        s._fingerprint = 'c'*64
+        s._pairing_deadline = float('inf')
+        bulk = self.enterContext(patch.object(session,'BulkTransport')).return_value
+        bulk.protocol_version = 2
+        hid = self.enterContext(patch.object(session,'HidDevices')).return_value
+        hid.disable.return_value = None
+        sock = self.enterContext(patch.object(session,'BioTLS')).return_value
+        return s, bulk, hid, sock
+
+    def stopped_of(self, s):
+        events = s.drain_events()
+        errors = [e.metadata for e in events if e.kind=='error']
+        stopped, = [e.metadata for e in events if e.kind=='stopped']
+        return stopped, errors
+
+    def cancel_waiting_scan(self, s, bulk):
+        def cancel(timeout=None):
+            s.request_stop()
+            return b''
+        bulk.read.side_effect = cancel
+        s._run()
+        return self.stopped_of(s)
+
+    def test_first_scan_cancel_keeps_single_use_reconnect(self):
+        s, bulk, _, _ = self.fresh_scan_session()
+        selector = DeviceSelector(1,2,1,(1,))
+        identity = AccessoryIdentity(selector, 3, b'digest', 2)
+        bulk.accessory_identity = identity
+        stale = s._tokens.issue().token
+        stopped, errors = self.cancel_waiting_scan(s, bulk)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['first_error'],stopped['reason'],stopped['stop_source']),
+                         ('none','user','local_stop'))
+        self.assertEqual((stopped['accessory_verified'],stopped['authenticated'],
+                          stopped['reconnect_eligible'],stopped['reconnect_reason'],
+                          stopped['stop_stage']),
+                         (True,False,True,'none','awaiting_scan'))
+        self.assertTrue(stopped['resources_released'])
+        self.assertFalse(s._tokens.consume(stale))
+        ticket = s.reconnect
+        self.assertIsNotNone(ticket)
+        self.assertEqual((ticket.identity,ticket.channel,ticket.fingerprint),
+                         (identity,s._channel_id,'c'*64))
+        self.assertTrue(ticket.claim())
+        self.assertFalse(ticket.claim())
+        self.assertNotIn('digest',repr(stopped))
+
+    def test_repeat_reconnect_cancel_keeps_same_channel_once(self):
+        selector = DeviceSelector(1,2,1,(1,))
+        identity = AccessoryIdentity(selector, 3, b'digest', 2)
+        fingerprint = 'd'*64
+        channel = '00000000-0000-4000-8000-000000000004'
+        ticket = session.Reconnect(identity, channel, fingerprint)
+        s = session.AoaSession(session.SessionOptions(
+            Path('unused'), Path('unused'), selector, ticket))
+        s._context = object()
+        bulk = self.enterContext(patch.object(session,'BulkTransport')).return_value
+        bulk.protocol_version = 2
+        bulk.accessory_identity = identity
+        hid = self.enterContext(patch.object(session,'HidDevices')).return_value
+        hid.disable.return_value = None
+        self.enterContext(patch.object(session,'BioTLS'))
+        class SyncThread:
+            def __init__(self, target, **kwargs): self.target = target
+            def start(self): self.target()
+            def is_alive(self): return False
+        s._drain_reconnect = Mock()
+        def cancel(timeout=None):
+            s.request_stop()
+            return b''
+        bulk.read.side_effect = cancel
+        with patch.object(session,'prepare_context',return_value=(object(),fingerprint,'server')), \
+             patch.object(session.threading,'Thread',SyncThread):
+            self.assertIsNone(s.start())
+        bulk.open.assert_called_once_with(channel, expected=identity)
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['reconnect_eligible'],stopped['reconnect_reason'],
+                          stopped['stop_stage']),
+                         (True,'none','awaiting_scan'))
+        self.assertFalse(ticket.claim())
+        issued = s.reconnect
+        self.assertIsNotNone(issued)
+        self.assertIsNot(issued, ticket)
+        self.assertEqual((issued.identity,issued.channel,issued.fingerprint),
+                         (identity,channel,fingerprint))
+        self.assertTrue(issued.claim())
+        self.assertFalse(issued.claim())
+
+    def test_scan_cancel_without_identity_no_reconnect(self):
+        s, bulk, _, _ = self.fresh_scan_session()
+        bulk.accessory_identity = None
+        stopped, errors = self.cancel_waiting_scan(s, bulk)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['accessory_verified'],stopped['reconnect_eligible'],
+                          stopped['reconnect_reason']),
+                         (False,False,'no_identity'))
+        self.assertIsNone(s.reconnect)
+
+    def test_scan_cancel_cleanup_failure_no_reconnect(self):
+        s, bulk, hid, _ = self.fresh_scan_session()
+        bulk.accessory_identity = AccessoryIdentity(DeviceSelector(1,2,1,(1,)),3,b'digest',2)
+        hid.disable.return_value = ['PRIVATE']
+        stopped, errors = self.cancel_waiting_scan(s, bulk)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['accessory_verified'],stopped['reconnect_eligible'],
+                          stopped['reconnect_reason'],stopped['resources_released']),
+                         (True,False,'cleanup_failed',False))
+        self.assertIsNone(s.reconnect)
+
+    def test_scan_expiry_no_reconnect(self):
+        s, bulk, _, _ = self.fresh_scan_session()
+        bulk.accessory_identity = AccessoryIdentity(DeviceSelector(1,2,1,(1,)),3,b'digest',2)
+        s._pairing_deadline = 0
+        bulk.read.return_value = b''
+        s._run()
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual([e['code'] for e in errors], ['expired'])
+        self.assertEqual((stopped['first_error'],stopped['reconnect_eligible'],
+                          stopped['reconnect_reason']),
+                         ('expired',False,'error'))
+        self.assertIsNone(s.reconnect)
+
+    def test_cancel_after_tls_data_no_reconnect(self):
+        s, bulk, _, sock = self.fresh_scan_session()
+        bulk.accessory_identity = AccessoryIdentity(DeviceSelector(1,2,1,(1,)),3,b'digest',2)
+        bulk.read.return_value = b'first-tls-bytes'
+        def stop_handshake():
+            s.request_stop()
+            raise NetworkError('usb_cancelled')
+        sock.do_handshake.side_effect = stop_handshake
+        s._run()
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['first_error'],stopped['reconnect_eligible'],
+                          stopped['reconnect_reason'],stopped['stop_stage']),
+                         ('none',False,'tls_received','tls_handshake'))
+        self.assertIsNone(s.reconnect)
+        sock.incoming.write.assert_called_once_with(b'first-tls-bytes')
+
+    def test_cancel_during_drain_no_reconnect(self):
+        s, bulk, _, _ = self.fresh_scan_session()
+        identity = AccessoryIdentity(DeviceSelector(1,2,1,(1,)),3,b'digest',2)
+        bulk.accessory_identity = identity
+        s._expected = identity
+        s._state = 'draining'
+        def cancel(timeout):
+            s.request_stop()
+            return b'x'
+        bulk.read.side_effect = cancel
+        s._run()
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['first_error'],stopped['reconnect_eligible'],
+                          stopped['reconnect_reason'],stopped['stop_stage']),
+                         ('none',False,'not_scan_cancel','reconnect_drain'))
+        self.assertIsNone(s.reconnect)
+
+    def test_expired_deadline_then_close_during_read_no_reconnect(self):
+        s, bulk, _, _ = self.fresh_scan_session()
+        identity = AccessoryIdentity(DeviceSelector(1,2,1,(1,)),3,b'digest',2)
+        bulk.accessory_identity = identity
+        def expire_and_close(timeout=None):
+            s._pairing_deadline = 0
+            s.close(timeout=0)
+            raise socket.timeout()
+        bulk.read.side_effect = expire_and_close
+        s._run()
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['first_error'],stopped['reconnect_eligible'],
+                          stopped['reconnect_reason'],stopped['stop_stage']),
+                         ('none',False,'not_scan_cancel','awaiting_scan'))
+        self.assertIsNone(s.reconnect)
+
+    def test_cancel_before_open_complete_no_reconnect(self):
+        s, bulk, _, _ = self.fresh_scan_session()
+        identity = AccessoryIdentity(DeviceSelector(1,2,1,(1,)),3,b'digest',2)
+        bulk.accessory_identity = identity
+        s._state = 'connecting'
+        def cancel_during_open(channel, expected=None):
+            s.request_stop()
+        bulk.open.side_effect = cancel_during_open
+        s._run()
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['first_error'],stopped['reconnect_eligible'],
+                          stopped['reconnect_reason'],stopped['stop_stage']),
+                         ('none',False,'not_scan_cancel','awaiting_scan'))
+        self.assertIsNone(s.reconnect)
+
+    def test_close_during_waiting_scan_keeps_reconnect(self):
+        s, bulk, _, _ = self.fresh_scan_session()
+        selector = DeviceSelector(1,2,1,(1,))
+        identity = AccessoryIdentity(selector, 3, b'digest', 2)
+        bulk.accessory_identity = identity
+        def close_waiting(timeout=None):
+            s.close(timeout=0)
+            return b''
+        bulk.read.side_effect = close_waiting
+        s._run()
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['first_error'],stopped['reconnect_eligible'],
+                          stopped['reconnect_reason'],stopped['stop_stage']),
+                         ('none',True,'none','awaiting_scan'))
+        ticket = s.reconnect
+        self.assertIsNotNone(ticket)
+        self.assertEqual((ticket.identity,ticket.channel,ticket.fingerprint),
+                         (identity,s._channel_id,'c'*64))
+
+    def test_repeated_cancel_keeps_first_latch(self):
+        s, bulk, _, _ = self.fresh_scan_session()
+        identity = AccessoryIdentity(DeviceSelector(1,2,1,(1,)),3,b'digest',2)
+        bulk.accessory_identity = identity
+        def cancel_twice(timeout=None):
+            s.request_stop()
+            s._pairing_deadline = 0
+            s.request_stop()
+            return b''
+        bulk.read.side_effect = cancel_twice
+        s._run()
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['reconnect_eligible'],stopped['reconnect_reason']),
+                         (True,'none'))
+        self.assertIsNotNone(s.reconnect)
+
+    def test_repeated_cancel_does_not_override_first_non_scan_cancel(self):
+        s, bulk, _, _ = self.fresh_scan_session()
+        identity = AccessoryIdentity(DeviceSelector(1,2,1,(1,)),3,b'digest',2)
+        bulk.accessory_identity = identity
+        s._state = 'connecting'
+        s.request_stop()
+        s._state = 'awaiting_app'
+        s._pairing_deadline = float('inf')
+        s.request_stop()
+        bulk.read.return_value = b''
+        s._run()
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['reconnect_eligible'],stopped['reconnect_reason']),
+                         (False,'not_scan_cancel'))
+        self.assertIsNone(s.reconnect)
+
+    def test_restart_resets_cancel_latch(self):
+        s, bulk, _, _ = self.fresh_scan_session()
+        identity = AccessoryIdentity(DeviceSelector(1,2,1,(1,)),3,b'digest',2)
+        bulk.accessory_identity = identity
+        s._state = 'connecting'
+        def cancel_during_open(channel, expected=None):
+            s.request_stop()
+        bulk.open.side_effect = cancel_during_open
+        s._run()
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['reconnect_eligible'],stopped['reconnect_reason']),
+                         (False,'not_scan_cancel'))
+        self.assertIsNone(s.reconnect)
+        bulk.open.side_effect = None
+        def cancel_waiting(timeout=None):
+            s.request_stop()
+            return b''
+        bulk.read.side_effect = cancel_waiting
+        class SyncThread:
+            def __init__(self, target, **kwargs): self.target = target
+            def start(self): self.target()
+            def is_alive(self): return False
+        with patch.object(session,'prepare_context',return_value=(object(),'c'*64,'server')), \
+             patch.object(session.threading,'Thread',SyncThread):
+            s.start()
+        stopped, errors = self.stopped_of(s)
+        self.assertEqual(errors, [])
+        self.assertEqual((stopped['reconnect_eligible'],stopped['reconnect_reason']),
+                         (True,'none'))
+        self.assertIsNotNone(s.reconnect)

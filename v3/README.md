@@ -51,6 +51,10 @@ py -3.12 -m venv .\v3\.venv
 
 ### 断开后只看到 Android Accessory · Android 配件
 
+如果已经进入等待扫码阶段，在二维码有效期内点断开，即使未扫码，也可在原窗口尝试再次连接。前提是程序取得了配件身份、尚未收到 TLS 数据且清理成功。每次取消都会撤销旧码。重新连接仍需核验设备、扫描新码和批准系统共享。切换 USB 模式或清理旧数据期间取消不在此范围内。
+
+排查时查看监控的 `stopped` 行。正常未扫码取消应见 `stop_stage=awaiting_scan`、`accessory_verified=1`、`authenticated=0`、`reconnect_eligible=1`。若无法重连，结合 `reconnect_reason` 和 `first_error` 判断。字段含义见[未扫码取消提案](../docs/v3-unpaired-proposal.md)。
+
 断开时请保留原窗口，等程序完成停止和自动刷新。若列表还未更新，点击“刷新 USB 设备”。
 
 - 出现“原端口手机（待核验）”时，原端口上检测到了 AOA 配件。鼠标悬停可查看端口信息。点击连接后，程序会核验配件并限时清理旧数据，看到新二维码后再扫码和授权。原端口可能已换机，因此不会沿用旧的投屏和控制授权。

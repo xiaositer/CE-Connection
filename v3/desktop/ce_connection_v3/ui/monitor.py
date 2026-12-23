@@ -30,6 +30,9 @@ ENUMS = {
     'operation': ('usb_open','reconnect_drain','awaiting_app','tls_handshake','protocol'),
     'reason': ('network','user','error','locked','projection_revoked'),
     'stop_source': ('local_stop','remote_stop','remote_error','peer_eof','local_error'),
+    'reconnect_reason': ('not_evaluated','none','not_opened','no_identity','cleanup_failed',
+        'error','tls_received','not_scan_cancel'),
+    'stop_stage': ('usb_open','reconnect_drain','awaiting_scan','tls_handshake','protocol'),
 }
 
 
@@ -42,7 +45,8 @@ def safe_fields(data, codes=()):
         maximum = 255 if key in ('last_message_type','write_kind') else 2**63-1
         if type(value) is int and 0 <= value <= maximum:
             fields[key] = value
-    for key in ('resources_released', 'peer_resources_released'):
+    for key in ('resources_released', 'peer_resources_released',
+                'accessory_verified', 'authenticated', 'reconnect_eligible'):
         value = data.get(key)
         if type(value) is bool:
             fields[key] = int(value)

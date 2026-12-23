@@ -155,6 +155,12 @@ class AoaSession:
         self._last_request = -10.0
         self._metrics_epoch = 0
         self._waiting_idr = False
+        self._accessory_verified = False
+        self._authenticated = False
+        self._reconnect_eligible = False
+        self._reconnect_reason = 'not_evaluated'
+        self._stop_stage = 'usb_open'
+        self._scan_cancel_latched = None
         self._reset_diagnostics()
 
     def _reset_diagnostics(self):
@@ -184,6 +190,11 @@ class AoaSession:
         self._pending_bytes = self._buffered_bytes = 0
         self._rx_ping = self._rx_pong = self._tx_ping = self._tx_pong = 0
         self._last_complete_at = time.monotonic()
+        self._accessory_verified = False
+        self._authenticated = False
+        self._reconnect_eligible = False
+        self._reconnect_reason = 'not_evaluated'
+        self._stop_stage = 'usb_open'
 
     def diagnostics_snapshot(self) -> dict:
         # Observational counters only. Never share the mutable worker state.
@@ -222,6 +233,11 @@ class AoaSession:
                     pending_bytes=self._pending_bytes, buffered_bytes=self._buffered_bytes,
                     rx_ping=self._rx_ping, rx_pong=self._rx_pong,
                     tx_ping=self._tx_ping, tx_pong=self._tx_pong,
+                    accessory_verified=self._accessory_verified,
+                    authenticated=self._authenticated,
+                    reconnect_eligible=self._reconnect_eligible,
+                    reconnect_reason=self._reconnect_reason,
+                    stop_stage=self._stop_stage,
                     last_complete_age_ms=max(0,int((time.monotonic()-self._last_complete_at)*1000)))
 
     @property
@@ -293,6 +309,8 @@ class AoaSession:
         else:
             self._channel_id = str(uuid.uuid4())
         self._cleanup_failed = False
+        with self._lock:
+            self._scan_cancel_latched = None
         self._quit.clear()
         self._input_release.clear()
         self._clear_inputs()
@@ -330,8 +348,11 @@ class AoaSession:
         with self._lock:
             self._stop_requested = True
             self._videos.clear()
+            cancelling = self._state in ('draining','connecting','awaiting_app','awaiting_tls')
+            if cancelling:
+                self._latch_cancel_locked()
         self.release_inputs()
-        if self._state in ('draining','connecting','awaiting_app','awaiting_tls'):
+        if cancelling:
             self._tokens.revoke()
             self._quit.set()
 
@@ -341,6 +362,8 @@ class AoaSession:
         if self._thread and self._thread.is_alive() and self._peer is not None:
             self.request_stop()
             self._thread.join(max(0, budget-1))
+        with self._lock:
+            self._latch_cancel_locked()
         self._quit.set()
         self._tokens.revoke()
         self.release_inputs()
@@ -352,6 +375,14 @@ class AoaSession:
             self._videos.clear()
             self._peer = None
         self._set_state('stopped')
+
+    def _latch_cancel_locked(self):
+        # Only the first cancellation decision counts. A repeated stop or close
+        # must not turn a non-scan cancel into a reconnect-eligible one.
+        if self._scan_cancel_latched is None:
+            self._scan_cancel_latched = (
+                self._state == 'awaiting_app'
+                and time.monotonic() < self._pairing_deadline)
 
     def _send(self, kind, payload, generation=0):
         self._socket.settimeout(2)
@@ -506,16 +537,43 @@ class AoaSession:
         finally:
             metrics['drain_ms'] = int((time.monotonic()-start)*1000)
 
+    def _reconnect_decision(self, opened, identity, cleanup_ok, first_error,
+                            tls_received, operation, authenticated):
+        if not opened:
+            return False, 'not_opened'
+        if not isinstance(identity, AccessoryIdentity):
+            return False, 'no_identity'
+        if not cleanup_ok:
+            return False, 'cleanup_failed'
+        if authenticated:
+            if first_error not in ('usb_disconnected','usb_permission','auth','tls'):
+                return True, 'none'
+            return False, 'error'
+        if first_error != 'none':
+            return False, 'error'
+        if tls_received:
+            return False, 'tls_received'
+        # Only a user-cancelled wait for the first QR scan, before any TLS byte.
+        if operation == 'awaiting_app' and self._scan_cancel_latched is True:
+            return True, 'none'
+        return False, 'not_scan_cancel'
+
     def _run(self):
         tls_ready = False
+        opened = False
+        tls_received = False
         operation = 'usb_open'
         cleanup_ok = True
         try:
             self._reset_diagnostics()
             self._bulk = BulkTransport(self.options.selector,self._quit)
             self._bulk.open(self._channel_id, expected=self._expected)
+            opened = True
+            self._accessory_verified = isinstance(
+                getattr(self._bulk, 'accessory_identity', None), AccessoryIdentity)
             if self._expected is not None:
                 operation = 'reconnect_drain'
+                self._stop_stage = 'reconnect_drain'
                 self._drain_reconnect()
                 if self._quit.is_set():
                     return
@@ -523,6 +581,7 @@ class AoaSession:
             self._hid = HidDevices(self._bulk)
             self._set_state('awaiting_app')
             operation = 'awaiting_app'
+            self._stop_stage = 'awaiting_scan'
             # User permissions/scanning do not consume the five-second TLS window.
             while not self._quit.is_set():
                 with self._lock:
@@ -534,17 +593,20 @@ class AoaSession:
                 except socket.timeout:
                     continue
                 if first:
+                    tls_received = True
                     break
             else:
                 return
             self._set_state('awaiting_tls')
             operation = 'tls_handshake'
+            self._stop_stage = 'tls_handshake'
             self._socket = BioTLS(self._context,self._bulk)
             self._socket.incoming.write(first)
             self._socket.start_reader()
             self._socket.do_handshake()
             tls_ready = True
             operation = 'protocol'
+            self._stop_stage = 'protocol'
             self._serve('usb')
         except NetworkError as exc:
             code = str(exc)
@@ -605,13 +667,27 @@ class AoaSession:
                     cleanup_ok = False
             with self._lock:
                 identity = getattr(self._bulk, 'accessory_identity', None)
-                if (cleanup_ok and self._peer and isinstance(identity, AccessoryIdentity)
-                        and first_error not in ('usb_disconnected','usb_permission','auth','tls')):
+                authenticated = self._peer is not None
+                verified = opened and isinstance(identity, AccessoryIdentity)
+                eligible, reason = self._reconnect_decision(
+                    opened, identity, cleanup_ok, first_error, tls_received,
+                    operation, authenticated)
+                if eligible:
                     self.reconnect = Reconnect(identity, self._channel_id, self._fingerprint)
+                self._accessory_verified = verified
+                self._authenticated = authenticated
+                self._reconnect_eligible = eligible
+                self._reconnect_reason = reason
+                self._stop_stage = {'usb_open':'usb_open','reconnect_drain':'reconnect_drain',
+                    'awaiting_app':'awaiting_scan','tls_handshake':'tls_handshake',
+                    'protocol':'protocol'}.get(operation,'usb_open')
                 self._videos.clear()
                 self._peer = None
                 self._control_requested = self._remote_control = False
             self._clear_inputs()
+            diagnostics = dict(diagnostics, accessory_verified=verified,
+                authenticated=authenticated, reconnect_eligible=eligible,
+                reconnect_reason=reason, stop_stage=self._stop_stage)
             self._set_state('stopped')
             self._event('stopped',reason=self._end_reason,resources_released=cleanup_ok,
                         peer_resources_released=self._peer_released,stop_source=source,
@@ -746,6 +822,7 @@ class AoaSession:
                         raise NetworkError('auth')
                     with self._lock:
                         self._peer = NetworkPeer(instance, str(uuid.uuid4()), app_version, remote)
+                    self._authenticated = True
                     self._send(4, dict(session_id=self._peer.session_id, control_capabilities=self._control_caps))
                     self._set_state('paired')
                     self._event('paired',control_capabilities=tuple(self._control_caps))
