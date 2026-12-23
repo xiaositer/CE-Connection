@@ -127,6 +127,7 @@ class AoaSession:
         self._events = deque(maxlen=126)
         self._critical = {}
         self._videos = deque()
+        self.video_ready = threading.Event()
         self._commands = queue.Queue(maxsize=8)
         self._tokens = OneTimeToken()
         self._quit = threading.Event()
@@ -976,7 +977,7 @@ class AoaSession:
             self._failure_point = 'pts_regression'
             raise NetworkError('bad_frame')
         self._pts = pts
-        need_request = False
+        request_now = False
         with self._lock:
             self._video_bytes_received += len(payload)-9
             self._idr_received += int(idr)
@@ -997,7 +998,9 @@ class AoaSession:
                 self._io_metrics['drop_overflow'] += len(self._videos)
                 self._videos.clear()
                 self._waiting_idr = True
-                need_request = True
+                # Finish parsing this read first. A following IDR cancels the request.
+                self._keyframe_pending = 'backpressure'
+                request_now = self._buffered_bytes < HEADER.size
             accepted = not self._waiting_idr or idr
             if not accepted:
                 self._io_metrics['drop_wait_idr'] += 1
@@ -1008,8 +1011,9 @@ class AoaSession:
                 self._videos.append((now, EncodedVideo(generation, pts, idr, payload[9:], self._config, received_ns)))
                 self._peak_au = max(self._peak_au, len(self._videos))
                 self._accepted_count += 1
-        if need_request and not accepted:
+        if request_now:
             self._request_keyframe('backpressure')
         if accepted:
+            self.video_ready.set()
             self._set_state('streaming')
             self._phase = 'streaming'

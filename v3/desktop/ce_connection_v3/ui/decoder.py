@@ -7,7 +7,7 @@ from .performance import DecoderPerformance
 
 
 class Decoder:
-    def __init__(self, source=None, notify=None):
+    def __init__(self, source=None, notify=None, source_ready=None):
         self.paused = False
         self.source = source
         self.notify = notify
@@ -17,7 +17,8 @@ class Decoder:
         self.decode_ns = self.convert_ns = self.overwritten_images = 0
         self.last_pts = self.last_generation = 0
         self.lock = threading.Lock()
-        self.wake = threading.Event()
+        self.wake = source_ready if source_ready is not None else threading.Event()
+        self.idle_wait = .005 if source is not None and source_ready is None else .1
         self.queue = deque()
         self.byte_count = 0
         self.epoch = 0
@@ -118,7 +119,7 @@ class Decoder:
                     if video is not None:
                         item = epoch, video
                 if item is None:
-                    self.wake.wait(.005 if self.source is not None else .1)
+                    self.wake.wait(self.idle_wait)
                     self.wake.clear()
                     continue
                 epoch, video = item
@@ -160,10 +161,10 @@ class Decoder:
                         raise ValueError("Decoded dimensions differ from config")
                     started = time.perf_counter_ns()
                     rgb = frame.reformat(format="rgb24")
-                    image = QImage(bytes(rgb.planes[0]), rgb.width, rgb.height,
-                                   rgb.planes[0].line_size, QImage.Format.Format_RGB888).copy()
-                    rect = video.config.content_rect
-                    image = image.copy(*rect)
+                    plane = rgb.planes[0]
+                    # Borrow only while rgb is live; the cropped copy owns its pixels.
+                    image = QImage(memoryview(plane),rgb.width,rgb.height,plane.line_size,
+                                   QImage.Format.Format_RGB888).copy(*video.config.content_rect)
                     elapsed = time.perf_counter_ns() - started
                     with self.lock:
                         if epoch == self.epoch and not self.closed:

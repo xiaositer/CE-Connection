@@ -490,7 +490,7 @@ class AoaWindow(QMainWindow):
         if self.generation is not None and picture[0]<self.generation:return
         self.generation=picture[0]
         started=time.perf_counter_ns()
-        self.display.setPixmap(QPixmap.fromImage(picture[1]).scaled(self.display.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+        self.display.present(picture[1])
         self.display.show();self.present_ns+=time.perf_counter_ns()-started;self.presented+=1
         self.actual_size=(picture[1].width(),picture[1].height())
         if self.quality:
@@ -709,7 +709,8 @@ class AoaWindow(QMainWindow):
                     self.quality_text.clear()
                     self.quality=Quality(self.settings,time.perf_counter_ns(),self.scene.currentIndex())
                     self.presented=self.present_ns=0;self.actual_size=None;self.metrics_due=0
-                    self.decoder=Decoder(source=self.session.take_video,notify=lambda:self.notice.frame.emit(token))
+                    self.decoder=Decoder(source=self.session.take_video,notify=lambda:self.notice.frame.emit(token),
+                                         source_ready=getattr(self.session,'video_ready',None))
                     if value is None:
                         self.pending_reconnect_qr=True
                         self.status.setText('核验旧配件并等待通道静默，请稍候再扫码。')

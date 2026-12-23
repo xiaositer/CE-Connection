@@ -40,6 +40,34 @@ class VideoRecovery(unittest.TestCase):
         self.assertEqual(self.s.video_timing_snapshot(), (125, -1, 2))
         self.s._send.assert_not_called()
 
+    def test_full_queue_accepts_idr_and_wakes(self):
+        self.frame(1,True)
+        self.frame(2)
+        self.frame(3)
+        self.s.video_ready.clear()
+        self.frame(4,True)
+        self.assertTrue(self.s.video_ready.is_set())
+        self.assertEqual(self.s.take_video().presentation_time_us,4)
+        self.assertIsNone(self.s.take_video())
+        self.assertEqual(self.s.metrics_snapshot().backpressure_events,0)
+        self.s._send.assert_not_called()
+
+    def test_buffered_idr_cancels_overflow_request(self):
+        self.frame(1,True)
+        self.frame(2)
+        self.frame(3)
+        self.s._buffered_bytes=48
+        self.frame(4)
+        self.assertEqual(self.s._keyframe_pending,'backpressure')
+        self.assertIsNone(self.s.take_video())
+        self.frame(5)
+        self.assertIsNone(self.s.take_video())
+        self.s._buffered_bytes=0
+        self.frame(6,True)
+        self.assertIsNone(self.s._keyframe_pending)
+        self.assertTrue(self.s.take_video().is_idr)
+        self.s._send.assert_not_called()
+
     def overflow(self):
         for i in range(11):
             self.frame(i, i == 0)

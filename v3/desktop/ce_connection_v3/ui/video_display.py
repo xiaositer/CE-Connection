@@ -1,5 +1,6 @@
 """Qt input intent collection. USB HID report encoding belongs to the core."""
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QEvent, QPointF, QSize
+from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QLabel
 
 
@@ -12,6 +13,7 @@ class VideoDisplay(QLabel):
 
     def __init__(self):
         super().__init__('等待已认证的手机屏幕画面')
+        self._source = self._rendered = None
         self.input_enabled = False
         self.modifiers = 0
         self.usages = set()
@@ -23,6 +25,59 @@ class VideoDisplay(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setWindowTitle('CE-Connection AOA v3 · 只投屏')
         self.resize(600, 800)
+
+    def present(self, image):
+        self._source = image
+        self._rescale()
+
+    def _rescale(self):
+        if self._source is None:return
+        rect = self.contentsRect()
+        dpr = self.devicePixelRatioF()
+        physical = QSize(max(1,round(rect.width()*dpr)),max(1,round(rect.height()*dpr)))
+        target = self._source.size().scaled(physical,Qt.AspectRatioMode.KeepAspectRatio)
+        target = target.expandedTo(QSize(1,1))
+        image = self._source
+        if image.size()!=target:
+            image = image.scaled(target,Qt.AspectRatioMode.IgnoreAspectRatio,Qt.TransformationMode.SmoothTransformation)
+        self._rendered = QPixmap.fromImage(image)
+        self._rendered.setDevicePixelRatio(dpr)
+        self.update()
+
+    def clear(self):
+        self._source = self._rendered = None
+        super().clear()
+        self.update()
+
+    def pixmap(self):
+        return self._rendered if self._rendered is not None else super().pixmap()
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        self._rescale()
+
+    def event(self,event):
+        result=super().event(event)
+        if event.type()==QEvent.Type.DevicePixelRatioChange:
+            self._rescale()
+        return result
+
+    def _origin(self,pixmap):
+        dpr=pixmap.devicePixelRatio()
+        rect=self.contentsRect()
+        x=(round(rect.width()*dpr)-pixmap.width())//2
+        y=(round(rect.height()*dpr)-pixmap.height())//2
+        return QPointF(rect.x()+x/dpr,rect.y()+y/dpr)
+
+    def paintEvent(self,event):
+        if self._rendered is None:
+            super().paintEvent(event)
+            return
+        painter=QPainter(self)
+        try:
+            painter.drawPixmap(self._origin(self._rendered),self._rendered)
+        finally:
+            painter.end()
 
     def enable_input(self, enabled):
         if not enabled:
@@ -139,10 +194,8 @@ class VideoDisplay(QLabel):
         if pixmap.isNull():
             return None
         size = pixmap.deviceIndependentSize()
-        rect = self.contentsRect()
-        left = rect.x() + (rect.width() - size.width()) / 2
-        top = rect.y() + (rect.height() - size.height()) / 2
-        x, y = event.position().x() - left, event.position().y() - top
+        point = event.position()-self._origin(pixmap)
+        x,y = point.x(),point.y()
         if not (0 <= x < size.width() and 0 <= y < size.height()):
             return None
         return (min(32767, int(x * 32767 / max(1, size.width() - 1))),
@@ -188,5 +241,6 @@ class VideoDisplay(QLabel):
 
     def closeEvent(self, event):
         self.release_all()
+        self.clear()
         self.dismissed.emit()
         event.accept()

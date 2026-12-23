@@ -70,6 +70,34 @@ class QualityChecks(unittest.TestCase):
             self.assertTrue(m.failed)
             self.assertEqual(json.loads(m.path.read_text().splitlines()[-1])['draw_h'],123)
 
+    def test_event_driven_decoder_owns_crop(self):
+        import av
+        import threading
+        from types import SimpleNamespace as NS
+        from .decoder import Decoder
+        enc=av.CodecContext.create('libx264','w')
+        enc.width=enc.height=64
+        enc.pix_fmt='yuv420p'
+        enc.time_base=Fraction(1,30)
+        enc.options={'tune':'zerolatency'}
+        src=av.VideoFrame(64,64,'yuv420p')
+        for plane in src.planes:plane.update(bytes([128])*plane.buffer_size)
+        packet=enc.encode(src)[0]
+        queue=[]
+        ready,output=threading.Event(),threading.Event()
+        decoder=Decoder(source=lambda:queue.pop() if queue else None,notify=output.set,source_ready=ready)
+        try:
+            queue.append(NS(generation=1,is_idr=True,presentation_time_us=1,data=bytes(packet),
+                            config=NS(width=64,height=64,csd=b'',content_rect=(2,2,59,55))))
+            ready.set()
+            self.assertTrue(output.wait(2))
+            image,error=decoder.take()
+            self.assertIsNone(error)
+        finally:
+            self.assertTrue(decoder.close())
+        self.assertEqual((image[1].width(),image[1].height()),(59,55))
+        self.assertGreater(image[1].pixelColor(58,54).red(),100)
+
     def test_real_pyav_reordered_video_preserves_pixels_and_packet_tag(self):
         import av
         enc=av.CodecContext.create('libx264','w')

@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 from PySide6.QtCore import Qt, QPointF, QPoint, QEvent
-from PySide6.QtGui import QPixmap, QFocusEvent
+from PySide6.QtGui import QPixmap, QFocusEvent, QImage
 from PySide6.QtWidgets import QApplication
 
 from .window import AoaWindow
@@ -67,6 +67,33 @@ class InputChecks(unittest.TestCase):
     def event(self, x, y):
         return NS(position=lambda:QPointF(x,y), button=lambda:Qt.MouseButton.LeftButton,
                   angleDelta=lambda:QPoint(0,60),accept=lambda:None,ignore=lambda:None)
+
+    def test_physical_scaling_resize_and_hid(self):
+        d=self.display
+        source=QImage(400,400,QImage.Format.Format_RGB888)
+        source.fill(Qt.GlobalColor.red)
+        for ratio in (1,1.25,1.5,2):
+            d.devicePixelRatioF=lambda:ratio
+            d.present(source)
+            p=d.pixmap()
+            self.assertEqual((p.width(),p.height()),(100*ratio,100*ratio))
+            self.assertEqual(p.devicePixelRatio(),ratio)
+            # An odd physical letterbox leaves one extra pixel on the right.
+            left=(round(200*ratio)-p.width())//2/ratio
+            self.assertIsNone(d.mapped_point(self.event(left-1/ratio,0)))
+            self.assertEqual(d.mapped_point(self.event(left,0)),(0,0))
+            self.assertEqual(d.mapped_point(self.event(left+99,99)),(32767,32767))
+            self.assertIsNone(d.mapped_point(self.event(left+100,99)))
+        d.show()
+        d.resize(200,200)
+        self.app.processEvents()
+        self.assertEqual(d.pixmap().width(),400)
+        d.devicePixelRatioF=lambda:1.5
+        self.app.sendEvent(d,QEvent(QEvent.Type.DevicePixelRatioChange))
+        self.assertEqual(d.pixmap().width(),300)
+        d.clear()
+        d.resize(300,300)
+        self.assertTrue(d.pixmap().isNull())
 
     def test_pending_and_late_grant(self):
         v = self.view
