@@ -144,7 +144,8 @@ class QrStateChecks(unittest.TestCase):
                                       'AOA','android_accessory','usb_descriptor'),)
         view.disconnect_session()
         self.wait(lambda:view.worker is None)
-        self.assertEqual(view.devices.currentText(),'原端口手机（待核验）')
+        self.assertEqual(view.devices.currentText(),'上次：NE2210（待核验）')
+        self.assertIn('上次连接',view.device_hint.text())
         self.assertIn('重连',view.device_hint.text())
         self.assertIn('18d1:2d00',view.devices.itemData(1,Qt.ItemDataRole.ToolTipRole))
         self.assertFalse(view.show_other.isHidden())
@@ -187,6 +188,41 @@ class QrStateChecks(unittest.TestCase):
         self.assertNotIn('原端口',v.devices.itemText(1))
         self.assertIs(v.reconnect,ticket)
         self.assertIn('刷新',v.device_hint.text())
+
+    def test_idle_change_supersedes_refresh_without_reselecting(self):
+        from dataclasses import replace
+        v=self.view
+        a=self.api.enumerate_devices()[1]
+        entered,release=threading.Event(),threading.Event()
+        calls=[]
+        def enumerate_fake(**kw):
+            calls.append(1)
+            if len(calls)==1:
+                entered.set()
+                release.wait(2)
+                return (a,)
+            return (replace(a,display_name='Phone B'),)
+        self.api.enumerate_devices=enumerate_fake
+        v.refresh_devices()
+        try:
+            self.assertTrue(entered.wait(1))
+            for _ in range(4):v.device_changed()
+            self.assertFalse(v.connect_button.isEnabled())
+        finally:
+            release.set()
+        v.device_change_due=0
+        self.wait(lambda:len(calls)==2 and v.worker is None)
+        self.assertEqual(v.devices.itemText(1),'Phone B')
+        self.assertIsNone(v.devices.currentData())
+        self.assertFalse(v.connect_button.isEnabled())
+        self.assertNotIn('NE2210',v.device_hint.text())
+        self.assertEqual(len(calls),2)
+
+    def test_change_ignored_during_session(self):
+        self.connect()
+        self.view.device_changed()
+        self.assertIsNone(self.view.device_change_due)
+        self.assertFalse(self.view.qr.pixmap().isNull())
 
     def test_pending_drain_hides_material(self):
         def start(session):

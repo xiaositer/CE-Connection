@@ -105,14 +105,63 @@ class MetadataTests(unittest.TestCase):
         value=match_hints((device(vid=0x18d1,pid=0x2d01),),data)[0]
         self.assertEqual((value.display_name,value.device_kind,value.driver_status),('Android Accessory Interface','android_accessory','missing'))
 
-    def test_bounded_background_wait_uses_completion_without_usb_rescan(self):
+    def test_explicit_refresh_replaces_cached_same_port_name_and_fails_closed(self):
         import ce_connection_v3.aoa.metadata as module
-        with patch.object(module,'_snapshot',return_value=()), patch.object(module,'_status','pending'), \
-             patch.object(module,'_ready') as ready, patch.object(module,'_rows',tuple(rows())), \
-             patch.object(module,'_due',float('inf')):
-            value=module.enrich_devices((device(),),wait=True)[0]
+        a,b=rows(),rows()
+        a[-1]['name']='A'
+        b[-1]['name']='B'
+        with patch.object(module.os,'name','nt'), patch.object(module,'_collect',side_effect=[a,b,OSError()]) as collect:
+            names=[enrich_devices((device(),),wait=True)[0].display_name for _ in range(3)]
+            self.assertEqual(names,['A','B','未知设备'])
+            self.assertEqual(collect.call_count,3)
+
+    def test_switch_snapshot_is_private_and_honors_cancellation(self):
+        import ce_connection_v3.aoa.metadata as module
+        import threading
+        cancel=threading.Event()
+        cancel.set()
+        with patch.object(module.os,'name','nt'),patch.object(module,'_rows',('display',)),patch.object(module,'_collect',return_value=rows()) as collect:
+            self.assertFalse(module.fresh_accessory_hints((device(),),cancel))
+            collect.assert_not_called()
+            cancel.clear()
+            self.assertEqual(module.fresh_accessory_hints((device(),),cancel)[0].display_name,'NE2210')
+            self.assertEqual(module._rows,('display',))
+
+    def test_timeout_abandons_snapshot(self):
+        import ce_connection_v3.aoa.metadata as module
+        from unittest.mock import Mock
+        ready=Mock()
+        ready.wait.return_value=False
+        with patch.object(module.os,'name','nt'),patch.object(module,'_ready',ready),patch.object(module,'_start_locked',return_value=ready):
+            self.assertEqual(enrich_devices((device(),),wait=True)[0].display_name,'未知设备')
             ready.wait.assert_called_once_with(8)
-            self.assertEqual(value.display_name,'NE2210')
+            with patch.object(module,'_collect',return_value=rows()):
+                module._refresh(ready)
+            self.assertFalse(module._rows)
+
+    def test_late_background_result_cannot_replace_new_refresh(self):
+        import threading
+        import ce_connection_v3.aoa.metadata as module
+        entered,release=threading.Event(),threading.Event()
+        def collect():
+            data=rows()
+            if not entered.is_set():
+                entered.set()
+                release.wait(2)
+                data[-1]['name']='LateA'
+            else:
+                data[-1]['name']='B'
+            return data
+        with patch.object(module.os,'name','nt'), patch.object(module,'_collect',side_effect=collect), patch.object(module,'_due',0):
+            try:
+                module._snapshot()
+                self.assertTrue(entered.wait(1))
+                old=next(t for t in threading.enumerate() if t.name=='ce-v3-pnp-display')
+                self.assertEqual(enrich_devices((device(),),wait=True)[0].display_name,'B')
+            finally:
+                release.set()
+            old.join(1)
+            self.assertEqual(enrich_devices((device(),))[0].display_name,'B')
 
 
 if __name__=='__main__':

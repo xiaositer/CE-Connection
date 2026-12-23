@@ -73,6 +73,11 @@ class AoaWindow(QMainWindow):
         self.auto_start_attempted = False
         self.capture_retry = False
         self.device_cache = ()
+        self.device_change_due = None
+        self.require_selection = False
+        self.worker_kind = None
+        self.history_name = None
+        self.connection_name = None
         self.generation = None
         self.token = None
         self.deadline = self.metrics_due = 0
@@ -192,6 +197,7 @@ class AoaWindow(QMainWindow):
 
     def job(self, kind, operation):
         if self.worker is not None:return
+        self.worker_kind = kind
         def work():
             try:self.results.put((kind,operation(),None))
             except Exception as exc:
@@ -251,8 +257,33 @@ class AoaWindow(QMainWindow):
         self.driver_result.setText('正在读取在线驱动快照…')
         self.job('drivers',collect)
 
+    def nativeEvent(self,event_type,message):
+        if bytes(event_type)==b'windows_generic_MSG' and self.isVisible():
+            from ctypes.wintypes import MSG
+            msg=MSG.from_address(int(message))
+            # WM_DEVICECHANGE: node-tree change, arrival or removal complete.
+            if msg.message==0x219 and msg.wParam in (7,0x8000,0x8004):
+                self.device_changed()
+        return super().nativeEvent(event_type,message)
+
+    def device_changed(self):
+        if (self.session is not None or self.closing or
+                self.worker_kind not in (None,'refresh','auto_refresh','drivers')):
+            return
+        self.device_change_due=time.monotonic()+.6
+        self.require_selection=True
+        self.history_name=None
+        self.device_cache=()
+        self.devices.clear()
+        self.driver_summary=()
+        self.driver_result.clear()
+        self.device_hint.setText('设备已变化，正在更新手机列表…')
+        if not self.last_error:self.status.setText('请等待设备列表更新。')
+        self.update_controls()
+
     def refresh_devices(self):
         if self.session or self.worker:return
+        self.device_change_due=None
         self.driver_summary=()
         self.driver_result.clear()
         self.clear_pairing();self.devices.clear();self.device_cache=()
@@ -277,17 +308,20 @@ class AoaWindow(QMainWindow):
         manual_phone=False
         for entry in entries:
             matched=self.reconnect is not None and entry.selector==self.reconnect.identity.selector
-            self.devices.addItem('原端口手机（待核验）' if matched else entry.label,entry.selector)
+            label=entry.label
+            if matched:
+                label=f'上次：{self.history_name}（待核验）' if self.history_name else '原端口手机（待核验）'
+            self.devices.addItem(label,entry.selector)
             index=self.devices.count()-1
             self.devices.setItemData(index,entry.tooltip,Qt.ItemDataRole.ToolTipRole)
             if matched:matched_index=index
             if entry.selector and (entry.selector.vid,entry.selector.pid)==(0x22d9,0x2765):manual_phone=True
             if entry.trusted:trusted.append(index)
-        if len(trusted)==1 and len(entries)==1 and (matched_index or (not self.reconnect and not self.stop_pending)):
+        if not self.require_selection and len(trusted)==1 and len(entries)==1 and (matched_index or (not self.reconnect and not self.stop_pending)):
             selected=trusted[0]
         self.devices.setCurrentIndex(selected)
         if matched_index:
-            self.device_hint.setText('已找到上次使用的端口，请核对手机后重连。')
+            self.device_hint.setText('已找到上次使用的端口。上次连接名称仅供参考，请核对手机后重连。')
         elif any('同 ID 设备不唯一' in entry.label for entry in entries):
             self.device_hint.setText('同 ID 设备不唯一，请只保留目标手机并刷新。')
         elif manual_phone:
@@ -319,6 +353,18 @@ class AoaWindow(QMainWindow):
             if resume is None or device!=resume.identity.selector:return
         else:
             resume=None
+        self.connection_name=self.history_name if resume else None
+        if not resume:
+            from .devices import clean_name
+            for d in self.device_cache:
+                if ((d.vid,d.pid,d.bus,tuple(d.ports))==(device.vid,device.pid,device.bus,device.ports)
+                        and d.identification_confidence=='pnp_topology'
+                        and d.device_kind in ('phone_candidate','portable_candidate')
+                        and (d.vid,d.pid)!=(0x22d9,0x2764)):
+                    name=clean_name(d.display_name)
+                    if name!='未知设备':self.connection_name=name
+        self.history_name=None
+        self.require_selection=False
         self.reconnect=None
         self.pending_reconnect_qr=False
         self.clear_pairing('正在核验旧配件并清理残留数据…' if resume else '正在连接…')
@@ -557,10 +603,16 @@ class AoaWindow(QMainWindow):
             self.stages.setText(stages+'；不是屏幕实显FPS或跨端延迟')
 
     def tick(self):
+        if (self.device_change_due is not None and time.monotonic()>=self.device_change_due and
+                not self.worker and not self.session and not self.closing):
+            self.refresh_devices()
         if self.worker and not self.worker.is_alive():
             self.worker.join(0);self.worker=None
+            self.worker_kind=None
             kind,value,error=self.results.get_nowait()
-            if kind=='drivers':
+            if self.device_change_due is not None and kind in ('refresh','auto_refresh','drivers'):
+                pass  # The snapshot began before the latest hardware notification.
+            elif kind=='drivers':
                 if not self.closing:
                     self.driver_summary=() if error or not value else value
                     self.driver_result.setText('\n'.join(self.driver_summary) or '驱动快照不可用')
@@ -601,6 +653,8 @@ class AoaWindow(QMainWindow):
                 for event in self.session.drain_events():
                     if event.kind in ('error','stopped'):self.handle_event(event)
                 self.reconnect=getattr(self.session,'reconnect',None)
+                self.history_name=self.connection_name if self.reconnect else None
+                self.connection_name=None
                 self.session=self.decoder=None;self.capabilities=frozenset()
                 self.display.close()
                 self.device_hint.setText('已断开。点击“刷新 USB 设备”，核对手机或原配件，再连接并重新扫码。')

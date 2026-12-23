@@ -117,7 +117,7 @@ def _native_snapshot():
         api.SetupDiDestroyDeviceInfoList(handle)
 
 
-def _refresh():
+def _refresh(ready):
     global _rows,_due,_running,_status
     try:
         values = _collect()
@@ -125,11 +125,34 @@ def _refresh():
         values = ()
     finally:
         with _lock:
+            if ready is not _ready:
+                ready.set()
+                return
             _rows = values
             _due = time.monotonic()+30
             _running = False
             _status = 'ready' if values else 'unavailable'
-            _ready.set()
+            ready.set()
+
+
+def _start_locked(name):
+    """A distinct completion event identifies the owner of each snapshot."""
+    global _ready, _running, _status, _due, _rows
+    _ready.set()
+    _ready = threading.Event()
+    _rows, _due = (), 0
+    _running, _status = True, 'pending'
+    threading.Thread(target=_refresh,args=(_ready,),daemon=True,name=name).start()
+    return _ready
+
+
+def _discard_locked(ready):
+    global _ready, _running, _status, _due, _rows
+    if ready is _ready:
+        _running, _status = False, 'unavailable'
+        _due, _rows = 0, ()
+        _ready = threading.Event()
+        ready.set()
 
 
 def _snapshot():
@@ -138,32 +161,32 @@ def _snapshot():
         return ()
     with _lock:
         if time.monotonic()>=_due and not _running:
-            _running=True
-            _status='pending'
-            _ready.clear()
-            threading.Thread(target=_refresh,daemon=True,name='ce-v3-pnp-display').start()
+            _start_locked('ce-v3-pnp-display')
         return _rows if time.monotonic()<_due else ()
 
 
 def fresh_accessory_hints(devices, cancel):
     """Wait for a post-switch snapshot only, never reuse a prior OEM result."""
-    global _running, _status, _due
-    if os.name != 'nt':
+    if os.name != 'nt' or cancel.is_set():
         return ()
     deadline = time.monotonic() + 2
-    started = False
+    ready = threading.Event()
+    rows = ()
+    def read_accessory():
+        nonlocal rows
+        try:
+            if not cancel.is_set():
+                rows = _collect()
+        except Exception:
+            rows = ()
+        finally:
+            ready.set()
+    threading.Thread(target=read_accessory,daemon=True,name='ce-v3-pnp-switch').start()
     while not cancel.is_set() and time.monotonic() < deadline:
-        with _lock:
-            if not _running:
-                if started:
-                    return match_hints(devices, _rows)
-                _due = 0
-                _running = True
-                _status = 'pending'
-                _ready.clear()
-                threading.Thread(target=_refresh, daemon=True, name='ce-v3-pnp-switch').start()
-                started = True
-        _ready.wait(.05)
+        if ready.wait(.05):
+            if cancel.is_set() or time.monotonic()>=deadline:
+                return ()
+            return match_hints(devices, rows)
     return ()
 
 
@@ -265,11 +288,16 @@ def metadata_status():
 
 
 def enrich_devices(devices, wait=False):
-    rows=_snapshot()
-    if wait and metadata_status()=='pending':
-        _ready.wait(8)
+    if wait and os.name=='nt':
         with _lock:
-            rows=_rows if time.monotonic()<_due else ()
+            ready = _start_locked('ce-v3-pnp-display')
+        completed = ready.wait(8)
+        with _lock:
+            if not completed:
+                _discard_locked(ready)
+            rows = _rows if completed and ready is _ready and time.monotonic()<_due else ()
+    else:
+        rows=_snapshot()
     return match_hints(devices,rows)
 
 
