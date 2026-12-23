@@ -144,8 +144,8 @@ class QrStateChecks(unittest.TestCase):
                                       'AOA','android_accessory','usb_descriptor'),)
         view.disconnect_session()
         self.wait(lambda:view.worker is None)
-        self.assertEqual(view.devices.currentText(),'上次：NE2210（待核验）')
-        self.assertIn('上次连接',view.device_hint.text())
+        self.assertEqual(view.devices.currentText(),'NE2210')
+        self.assertIn('上次连接',view.devices.itemData(1,Qt.ItemDataRole.ToolTipRole))
         self.assertIn('重连',view.device_hint.text())
         self.assertIn('18d1:2d00',view.devices.itemData(1,Qt.ItemDataRole.ToolTipRole))
         self.assertFalse(view.show_other.isHidden())
@@ -275,7 +275,7 @@ class QrStateChecks(unittest.TestCase):
         box=self.view.devices
         self.assertEqual(box.count(),2)
         self.assertIsNone(box.currentData())
-        self.assertIn('待核实',box.itemText(1))
+        self.assertEqual(box.itemText(1),'Android 手机')
         for text in ('22d9:2764','总线 1','端口 1.3'):
             self.assertIn(text,box.itemData(1,Qt.ItemDataRole.ToolTipRole))
             self.assertNotIn(text,box.itemText(1))
@@ -353,7 +353,7 @@ class QrStateChecks(unittest.TestCase):
         self.assertIsNone(self.view.devices.currentData())
         label=self.view.devices.itemText(1)
         self.assertNotIn('<',label);self.assertNotIn('\u202e',label);self.assertNotIn('\n',label)
-        self.assertNotIn('OnePlus',label)
+        self.assertEqual(label,'Android 手机')
         self.assertIn('22d9:2765',self.view.devices.itemData(1,Qt.ItemDataRole.ToolTipRole))
         self.view.devices.setCurrentIndex(1)
         self.assertEqual(self.view.devices.currentData(),DeviceSelector(unknown.vid,unknown.pid,unknown.bus,unknown.ports))
@@ -461,7 +461,8 @@ class QrStateChecks(unittest.TestCase):
         self.assertNotIn('NE2210',self.view.devices.currentText())
         self.assertIsNone(self.view.devices.currentData())
         self.assertFalse(self.view.connect_button.isEnabled())
-        self.assertIn('AOA数据接口驱动未准备',self.view.devices.currentText())
+        self.assertEqual(self.view.devices.currentText(),'Android 手机')
+        self.assertIn('AOA数据接口驱动未准备',self.view.devices.itemData(1,Qt.ItemDataRole.ToolTipRole))
         self.assertIn('驱动',self.view.device_hint.text())
         self.assertEqual(self.view.status.text(),self.view.device_hint.text())
         self.assertIn('连接已禁用',self.view.status.text())
@@ -604,6 +605,23 @@ class QrStateChecks(unittest.TestCase):
         v.handle_event(NS(kind='status',metadata=dict(state='awaiting_projection',reason='permission_denied')))
         self.assertIn('手动申请',v.status.text())
         self.assertIsNone(v.last_error)
+
+    def test_history_and_fresh_model_collision(self):
+        v=self.view
+        v.reconnect=NS(identity=NS(selector=DeviceSelector(0x18d1,0x2d00,1,(1,))))
+        v.history_name='OnePlus 10 Pro'
+        v.device_cache=(DeviceInfo(0x18d1,0x2d00,1,(1,),0,True,'ok',
+                                   'Android Accessory','android_accessory','usb_descriptor'),
+                        DeviceInfo(0x22d9,0x2765,1,(2,),0,True,'ok',
+                                   'OnePlus 10 Pro','portable_candidate','pnp_topology'))
+        v.rebuild_devices()
+        self.assertEqual([v.devices.itemText(i) for i in (1,2)],
+                         ['OnePlus 10 Pro（设备 1）','OnePlus 10 Pro（设备 2）'])
+        self.assertIsNone(v.devices.currentData())
+        self.assertNotIn('上次连接',v.devices.itemData(2,Qt.ItemDataRole.ToolTipRole))
+        v.history_name=None
+        v.rebuild_devices()
+        self.assertEqual(v.devices.itemText(1),'Android 手机')
 
     def test_new_core_errors_and_operation_are_preserved_safely(self):
         for code in ('identity_files','identity_permissions','identity_id','identity_certificate','tls_context','usb_hub','usb_internal','usb_control'):

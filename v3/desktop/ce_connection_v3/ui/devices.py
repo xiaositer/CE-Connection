@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from collections import Counter
 import unicodedata
+import re
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,20 @@ def clean_name(value):
     if type(value) is not str:return '未知设备'
     value=''.join(' ' if unicodedata.category(char).startswith('C') else char for char in value)
     return ' '.join(value.split()).replace('<','‹').replace('>','›')[:80] or '未知设备'
+
+
+def phone_model(device):
+    if (device.identification_confidence!='pnp_topology' or device.device_kind=='android_accessory'
+            or (device.vid,device.pid)==(0x22d9,0x2764)):
+        return None
+    name=clean_name(device.display_name)
+    if name.casefold() in ('未知设备','android','android phone','android device','android 手机',
+                           'usb composite device','usb 复合设备','mtp','mtp usb device','mtp usb 设备',
+                           'android accessory','android accessory interface','usb device','便携设备'):
+        return None
+    if re.search(r'(?i)serial|(?:^|[ _-])s/?n[:=_ ]|vid_|pid_|[\\/]|序列号',name):
+        return None
+    return name
 
 
 def device_entries(devices, selector_type, include_unknown=False):
@@ -39,36 +54,19 @@ def device_entries(devices, selector_type, include_unknown=False):
         selector=physical if eligible and not ambiguous else None
         if physical is None and not include_unknown:continue
         name=clean_name(getattr(device,'display_name','未知设备'))
-        if target:
-            if not not_hub:label='USB 集线器'
-            elif device.pid==0x2765:
-                label=name if confidence=='pnp_topology' and name!='未知设备' else '待核实手机'
-            elif identified and kind=='portable_candidate':label='便携设备候选'
-            elif tentative or identified:label='待核实手机候选'
-            else:label='未识别 USB 设备（谨慎）'
-            if selector is None and not ambiguous:label+='（不可连接）'
-        elif not not_hub:label='USB 集线器（不可连接）'
-        elif identified:
-            label=name
-            if kind=='android_accessory':label='Android 配件'
-            elif kind=='portable_candidate':label+=' · 便携设备候选'
-            if driver_missing:label+='（AOA数据接口驱动未准备）'
-            elif selector is None:label+='（数据接口不可用，请核对驱动）'
+        if not not_hub:label='USB 集线器（不可连接）'
+        elif tentative or (identified and (target or kind!='portable_candidate')):
+            label=phone_model(device) or 'Android 手机'
+        elif identified:label=name+' · 便携设备候选'
         elif eligible:label=name + ' · 未识别 USB 设备（谨慎）'
         else:label=name + ' · 不可连接'
-        if ambiguous:label+='（同 ID 设备不唯一，连接已禁用）'
         tooltip='未取得可连接的物理路径。'
         if physical is not None:
             tooltip=f'USB {physical.vid:04x}:{physical.pid:04x} · 总线 {physical.bus} · 端口 '+'.'.join(map(str,physical.ports))
             tooltip+='；名称只用于显示，连接仍按唯一物理路径核验。'
+        if ambiguous:tooltip+='同 ID 设备不唯一，连接已禁用。'
+        if driver_missing:tooltip+='AOA数据接口驱动未准备。'
+        if selector is None:tooltip+='不可连接。'
+        if kind=='portable_candidate':tooltip+='便携设备候选，可能是相机。'
         entries.append(DeviceEntry(label,selector,tooltip,identified and not target and kind!='portable_candidate'))
-    counts=Counter(entry.label for entry in entries)
-    occurrences=Counter()
-    result=[]
-    for entry in entries:
-        label=entry.label
-        if counts[label]>1:
-            occurrences[label]+=1
-            label+=f'（设备 {occurrences[entry.label]}）'
-        result.append(DeviceEntry(label,entry.selector,entry.tooltip,entry.trusted))
-    return tuple(result)
+    return tuple(entries)

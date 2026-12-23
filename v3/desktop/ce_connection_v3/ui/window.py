@@ -1,5 +1,6 @@
 """AOA v3 Qt manager. All transport and report serialization belong to core."""
 from pathlib import Path
+from collections import Counter
 import queue
 import threading
 import time
@@ -12,7 +13,7 @@ from .decoder import Decoder
 from .performance import StreamSettings, RateWindow, NetworkRateWindow
 from .qr_image import qr_image
 from .video_display import VideoDisplay
-from .devices import device_entries
+from .devices import device_entries, phone_model
 from .connection_guide import connection_hint, _global_hint
 
 
@@ -306,14 +307,22 @@ class AoaWindow(QMainWindow):
         trusted=[]
         matched_index=0
         manual_phone=False
-        for entry in entries:
-            matched=self.reconnect is not None and entry.selector==self.reconnect.identity.selector
-            label=entry.label
-            if matched:
-                label=f'上次：{self.history_name}（待核验）' if self.history_name else '原端口手机（待核验）'
+        known=self.reconnect.identity.selector if self.reconnect else None
+        labels=[self.history_name if self.history_name and known and e.selector==known else e.label
+                for e in entries]
+        counts,seen=Counter(labels),Counter()
+        for entry,label in zip(entries,labels):
+            matched=known is not None and entry.selector==known
+            if counts[label]>1:
+                seen[label]+=1
+                label+=f'（设备 {seen[label]}）'
             self.devices.addItem(label,entry.selector)
             index=self.devices.count()-1
-            self.devices.setItemData(index,entry.tooltip,Qt.ItemDataRole.ToolTipRole)
+            tooltip=entry.tooltip
+            if matched:
+                if self.history_name:tooltip+='名称来自上次连接。'
+                tooltip+='仅原端口匹配，连接时重新核验。'
+            self.devices.setItemData(index,tooltip,Qt.ItemDataRole.ToolTipRole)
             if matched:matched_index=index
             if entry.selector and (entry.selector.vid,entry.selector.pid)==(0x22d9,0x2765):manual_phone=True
             if entry.trusted:trusted.append(index)
@@ -321,8 +330,8 @@ class AoaWindow(QMainWindow):
             selected=trusted[0]
         self.devices.setCurrentIndex(selected)
         if matched_index:
-            self.device_hint.setText('已找到上次使用的端口。上次连接名称仅供参考，请核对手机后重连。')
-        elif any('同 ID 设备不唯一' in entry.label for entry in entries):
+            self.device_hint.setText('请核对手机后重连。')
+        elif any('同 ID 设备不唯一' in entry.tooltip for entry in entries):
             self.device_hint.setText('同 ID 设备不唯一，请只保留目标手机并刷新。')
         elif manual_phone:
             self.device_hint.setText('请核对名称后手动选择手机。将鼠标悬停在列表项上可查看端口。')
@@ -335,10 +344,10 @@ class AoaWindow(QMainWindow):
             self.device_hint.setText('设备已变化，请核对后手动选择。')
         elif trusted:
             self.device_hint.setText('找到多个手机/配件候选，请明确选择；同名项可在提示中核对物理路径，不会自动连接。')
-        elif any(entry.label.startswith('待核实手机候选') for entry in entries):
-            self.device_hint.setText('请悬停查看端口，核对后手动选择。此设备的投屏支持尚未确认。')
-        elif any('便携设备候选' in entry.label for entry in entries):
+        elif any('便携设备候选' in entry.tooltip for entry in entries):
             self.device_hint.setText('发现便携设备候选（也可能是相机），尚未确认Android或AOA支持；请核对名称并明确选择。')
+        elif any(e.selector and (e.selector.vid,e.selector.pid)==(0x22d9,0x2764) for e in entries):
+            self.device_hint.setText('请悬停查看端口，核对后手动选择。此设备的投屏支持尚未确认。')
         else:
             self.device_hint.setText('未能识别手机。解锁后选择“传输文件”并刷新，或勾选上方“显示其他 USB 设备”，仅选择已核实的手机。')
         if self.reconnect and not matched_index:
@@ -355,14 +364,10 @@ class AoaWindow(QMainWindow):
             resume=None
         self.connection_name=self.history_name if resume else None
         if not resume:
-            from .devices import clean_name
             for d in self.device_cache:
                 if ((d.vid,d.pid,d.bus,tuple(d.ports))==(device.vid,device.pid,device.bus,device.ports)
-                        and d.identification_confidence=='pnp_topology'
-                        and d.device_kind in ('phone_candidate','portable_candidate')
-                        and (d.vid,d.pid)!=(0x22d9,0x2764)):
-                    name=clean_name(d.display_name)
-                    if name!='未知设备':self.connection_name=name
+                        and (d.device_kind=='phone_candidate' or (d.vid,d.pid)==(0x22d9,0x2765))):
+                    self.connection_name=phone_model(d)
         self.history_name=None
         self.require_selection=False
         self.reconnect=None
