@@ -144,7 +144,9 @@ class QrStateChecks(unittest.TestCase):
                                       'AOA','android_accessory','usb_descriptor'),)
         view.disconnect_session()
         self.wait(lambda:view.worker is None)
-        self.assertIn('上次手机',view.devices.currentText())
+        self.assertEqual(view.devices.currentText(),'原端口手机（待核验）')
+        self.assertIn('重连',view.device_hint.text())
+        self.assertIn('18d1:2d00',view.devices.itemData(1,Qt.ItemDataRole.ToolTipRole))
         self.assertFalse(view.show_other.isHidden())
         self.assertTrue(view.connect_button.isEnabled())
         self.assertIn('重新扫码',view.guide.text())
@@ -154,6 +156,37 @@ class QrStateChecks(unittest.TestCase):
             self.wait(lambda:view.worker is None)
         self.assertIs(view.session.options.reconnect,ticket)
         self.assertIsNone(view.reconnect)
+
+    def test_disconnect_clears_before_refresh_and_does_not_select_replacement(self):
+        self.connect()
+        v=self.view
+        ticket=NS(identity=NS(selector=DeviceSelector(0x18d1,0x2d00,1,(1,))))
+        v.session.reconnect=ticket
+        v.driver_summary=('old',)
+        v.driver_result.setText('old')
+        gate=threading.Event()
+        entered=threading.Event()
+        def identify(**kw):
+            entered.set()
+            gate.wait(2)
+            return (DeviceInfo(1,2,1,(1,),0,True,'ok','Replacement','phone_candidate','pnp_topology'),)
+        self.api.enumerate_devices=identify
+        try:
+            v.disconnect_session()
+            self.wait(entered.is_set)
+            self.assertEqual(v.devices.count(),0)
+            self.assertEqual(v.device_cache,())
+            self.assertFalse(v.driver_summary)
+            self.assertFalse(v.driver_result.text())
+            self.assertFalse(v.connect_button.isEnabled())
+        finally:
+            gate.set()
+        self.wait(lambda:v.worker is None)
+        self.assertIsNone(v.devices.currentData())
+        self.assertFalse(v.connect_button.isEnabled())
+        self.assertNotIn('原端口',v.devices.itemText(1))
+        self.assertIs(v.reconnect,ticket)
+        self.assertIn('刷新',v.device_hint.text())
 
     def test_pending_drain_hides_material(self):
         def start(session):
@@ -206,10 +239,12 @@ class QrStateChecks(unittest.TestCase):
         box=self.view.devices
         self.assertEqual(box.count(),2)
         self.assertIsNone(box.currentData())
-        for text in ('待核实','22d9:2764','总线 1','端口 1.3'):
-            self.assertIn(text,box.itemText(1))
+        self.assertIn('待核实',box.itemText(1))
+        for text in ('22d9:2764','总线 1','端口 1.3'):
+            self.assertIn(text,box.itemData(1,Qt.ItemDataRole.ToolTipRole))
+            self.assertNotIn(text,box.itemText(1))
         self.assertNotIn('PRIVATE_SERIAL',box.itemText(1)+box.itemData(1,Qt.ItemDataRole.ToolTipRole))
-        self.assertIn('WinUSB',self.view.device_hint.text())
+        self.assertIn('手动选择',self.view.device_hint.text())
         box.setCurrentIndex(1)
         self.assertTrue(self.view.connect_button.isEnabled())
         self.view.rebuild_devices()
@@ -234,7 +269,7 @@ class QrStateChecks(unittest.TestCase):
                 box=self.view.devices
                 self.assertEqual(box.count(),2)
                 self.assertIsNone(box.currentData())
-                self.assertIn('22d9:2764 · 总线 1 · 端口 1',box.itemText(1))
+                self.assertIn('22d9:2764 · 总线 1 · 端口 1',box.itemData(1,Qt.ItemDataRole.ToolTipRole))
                 self.assertNotIn('PRIVATE',box.itemText(1)+box.itemData(1,Qt.ItemDataRole.ToolTipRole))
                 if kind=='portable_candidate':
                     self.assertIn('便携设备候选',self.view.device_hint.text())
@@ -283,7 +318,7 @@ class QrStateChecks(unittest.TestCase):
         label=self.view.devices.itemText(1)
         self.assertNotIn('<',label);self.assertNotIn('\u202e',label);self.assertNotIn('\n',label)
         self.assertNotIn('OnePlus',label)
-        self.assertIn('22d9:2765',label)
+        self.assertIn('22d9:2765',self.view.devices.itemData(1,Qt.ItemDataRole.ToolTipRole))
         self.view.devices.setCurrentIndex(1)
         self.assertEqual(self.view.devices.currentData(),DeviceSelector(unknown.vid,unknown.pid,unknown.bus,unknown.ports))
         self.assertTrue(self.view.connect_button.isEnabled())
@@ -293,7 +328,7 @@ class QrStateChecks(unittest.TestCase):
         self.view.device_cache=(named,)
         self.view.rebuild_devices()
         self.assertIsNone(self.view.devices.currentData())
-        self.assertIn('OnePlus 10 Pro',self.view.devices.itemText(1))
+        self.assertEqual('OnePlus 10 Pro',self.view.devices.itemText(1))
         self.view.device_cache=(named,replace(named,bus=2))
         self.view.rebuild_devices()
         self.assertTrue(all(self.view.devices.itemData(i) is None for i in (1,2)))
@@ -386,7 +421,7 @@ class QrStateChecks(unittest.TestCase):
                              'Android Accessory Interface','android_accessory','pnp_topology',driver_status='missing')
         self.api.enumerate_devices=lambda **kw:(accessory,)
         self.view.refresh_devices();self.wait(lambda:self.view.worker is None)
-        self.assertIn('Android Accessory Interface',self.view.devices.currentText())
+        self.assertEqual(self.view.devices.currentText().count('Android'),1)
         self.assertNotIn('NE2210',self.view.devices.currentText())
         self.assertIsNone(self.view.devices.currentData())
         self.assertFalse(self.view.connect_button.isEnabled())

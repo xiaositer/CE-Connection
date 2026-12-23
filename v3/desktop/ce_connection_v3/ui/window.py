@@ -218,7 +218,7 @@ class AoaWindow(QMainWindow):
         if available:
             selectable=any(self.devices.itemData(i) is not None for i in range(self.devices.count()))
             if accessory and not (self.driver_summary and _global_hint(self.driver_summary)[0]):
-                hint=('本窗口有配件记录。核对端口，点击连接后重新扫码并授权。核验失败请重新插拔。'
+                hint=('连接时会核验设备。请用原手机重新扫码并授权，核验失败请重新插拔。'
                       if known else '无法核实旧配件。请重新插拔数据线，手机选“传输文件”，刷新并核对原手机后再连接。')
             else:
                 hint=connection_hint(ready=target is not None,has_candidates=selectable,
@@ -268,42 +268,46 @@ class AoaWindow(QMainWindow):
 
     def rebuild_devices(self,*_):
         if self.session is not None:return
-        previous=self.devices.currentData()
         entries=device_entries(self.device_cache,self.api.DeviceSelector,self.show_other.isChecked()) if self.api else ()
         self.devices.clear()
         self.devices.addItem('请选择要连接的手机',None)
         selected=0
         trusted=[]
+        matched_index=0
+        manual_phone=False
         for entry in entries:
             matched=self.reconnect is not None and entry.selector==self.reconnect.identity.selector
-            self.devices.addItem(('上次手机 · 可尝试重连 · ' if matched else '')+entry.label,entry.selector)
+            self.devices.addItem('原端口手机（待核验）' if matched else entry.label,entry.selector)
             index=self.devices.count()-1
             self.devices.setItemData(index,entry.tooltip,Qt.ItemDataRole.ToolTipRole)
-            if (entry.selector is not None and entry.selector==previous
-                    and (entry.selector.vid,entry.selector.pid) not in ((0x22d9,0x2764),(0x22d9,0x2765))):selected=index
+            if matched:matched_index=index
+            if entry.selector and (entry.selector.vid,entry.selector.pid)==(0x22d9,0x2765):manual_phone=True
             if entry.trusted:trusted.append(index)
-        if not selected and len(trusted)==1 and len(entries)==1:selected=trusted[0]
+        if len(trusted)==1 and len(entries)==1 and (matched_index or (not self.reconnect and not self.stop_pending)):
+            selected=trusted[0]
         self.devices.setCurrentIndex(selected)
-        if self.reconnect and any(e.selector==self.reconnect.identity.selector for e in entries):
-            self.device_hint.setText('已找到上次手机对应的 Android 配件候选。核对端口后选择该配件并连接，等待新二维码，再扫码授权。')
+        if matched_index:
+            self.device_hint.setText('已找到上次使用的端口，请核对手机后重连。')
         elif any('同 ID 设备不唯一' in entry.label for entry in entries):
             self.device_hint.setText('同 ID 设备不唯一，请只保留目标手机并刷新。')
-        elif any('22d9:2765' in entry.label for entry in entries):
-            self.device_hint.setText('请核对候选 22d9:2765 的总线和端口后手动选择。')
+        elif manual_phone:
+            self.device_hint.setText('请核对名称后手动选择手机。将鼠标悬停在列表项上可查看端口。')
         elif len(trusted)==1 and selected==trusted[0]:
             if self.devices.itemData(trusted[0]) is None:
                 self.device_hint.setText('已识别手机/Android配件，但AOA数据接口驱动未准备或不可用，连接已禁用。请检查配件数据接口驱动；本程序不会自动安装或替换驱动。')
             else:
                 self.device_hint.setText('已预选手机或 Android 配件候选，请核对名称和端口。名称不代替扫码配对。')
+        elif trusted and len(entries)==1:
+            self.device_hint.setText('设备已变化，请核对后手动选择。')
         elif trusted:
             self.device_hint.setText('找到多个手机/配件候选，请明确选择；同名项可在提示中核对物理路径，不会自动连接。')
         elif any(entry.label.startswith('待核实手机候选') for entry in entries):
-            self.device_hint.setText('请核对 22d9:2764 的总线和端口后手动选择。尚未确认 AOA 支持或 WinUSB 可用性，程序不会自动替换驱动。')
+            self.device_hint.setText('请悬停查看端口，核对后手动选择。此设备的投屏支持尚未确认。')
         elif any('便携设备候选' in entry.label for entry in entries):
             self.device_hint.setText('发现便携设备候选（也可能是相机），尚未确认Android或AOA支持；请核对名称并明确选择。')
         else:
             self.device_hint.setText('未能识别手机。解锁后选择“传输文件”并刷新，或勾选上方“显示其他 USB 设备”，仅选择已核实的手机。')
-        if self.reconnect and not any(e.selector==self.reconnect.identity.selector for e in entries):
+        if self.reconnect and not matched_index:
             self.device_hint.setText(self.device_hint.text()+' 未找到上次配件，稍后请点击“刷新 USB 设备”重试。')
         self.update_controls()
 
@@ -352,6 +356,11 @@ class AoaWindow(QMainWindow):
 
     def disconnect_session(self):
         self.pending_reconnect_qr=False
+        self.device_cache=()
+        self.devices.clear()
+        self.driver_summary=()
+        self.driver_result.clear()
+        self.device_hint.setText('正在断开…')
         self.stop_pending=True;self.token=None
         self.disable_control();self.clear_pairing('连接已停止，配对二维码已失效');self.clear_frame()
         if self.decoder:self.decoder.suspend()
@@ -594,8 +603,6 @@ class AoaWindow(QMainWindow):
                 self.reconnect=getattr(self.session,'reconnect',None)
                 self.session=self.decoder=None;self.capabilities=frozenset()
                 self.display.close()
-                self.device_cache=()
-                self.devices.clear()
                 self.device_hint.setText('已断开。点击“刷新 USB 设备”，核对手机或原配件，再连接并重新扫码。')
                 if not self.last_error:self.status.setText('AOA 已断开。')
                 if not self.closing:

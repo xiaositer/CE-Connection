@@ -42,19 +42,16 @@ def device_entries(devices, selector_type, include_unknown=False):
         if target:
             if not not_hub:label='USB 集线器'
             elif device.pid==0x2765:
-                label='待核实手机候选'
-                if confidence=='pnp_topology' and name!='未知设备':
-                    label+=' · '+name
+                label=name if confidence=='pnp_topology' and name!='未知设备' else '待核实手机'
             elif identified and kind=='portable_candidate':label='便携设备候选'
             elif tentative or identified:label='待核实手机候选'
             else:label='未识别 USB 设备（谨慎）'
-            label+=f' · 22d9:{device.pid:04x}'
-            if physical is not None:
-                label+=f' · 总线 {physical.bus} · 端口 '+'.'.join(map(str,physical.ports))
             if selector is None and not ambiguous:label+='（不可连接）'
         elif not not_hub:label='USB 集线器（不可连接）'
         elif identified:
-            label=name + {'android_accessory':' · Android 配件','phone_candidate':' · 手机候选','portable_candidate':' · 便携设备候选' }[kind]
+            label=name
+            if kind=='android_accessory':label='Android 配件'
+            elif kind=='portable_candidate':label+=' · 便携设备候选'
             if driver_missing:label+='（AOA数据接口驱动未准备）'
             elif selector is None:label+='（数据接口不可用，请核对驱动）'
         elif eligible:label=name + ' · 未识别 USB 设备（谨慎）'
@@ -62,7 +59,7 @@ def device_entries(devices, selector_type, include_unknown=False):
         if ambiguous:label+='（同 ID 设备不唯一，连接已禁用）'
         tooltip='未取得可连接的物理路径。'
         if physical is not None:
-            tooltip=f'VID {physical.vid:04x} / PID {physical.pid:04x} / bus {physical.bus} / ports '+'.'.join(map(str,physical.ports))
+            tooltip=f'USB {physical.vid:04x}:{physical.pid:04x} · 总线 {physical.bus} · 端口 '+'.'.join(map(str,physical.ports))
             tooltip+='；名称只用于显示，连接仍按唯一物理路径核验。'
         entries.append(DeviceEntry(label,selector,tooltip,identified and not target and kind!='portable_candidate'))
     counts=Counter(entry.label for entry in entries)
