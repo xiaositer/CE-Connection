@@ -217,7 +217,7 @@ class AoaSession:
 
     def _receive_quality(self,obj):
         previous=self._phone[0] if self._phone else None
-        values=parse_phone_quality(obj.get('phone_quality'),previous,obj.get('phone_pressure'))
+        values=parse_phone_quality(obj.get('phone_quality'),previous,obj.get('phone_pressure'),obj.get('phone_sync'))
         if values is not None:
             self._phone=(values,time.monotonic_ns())
 

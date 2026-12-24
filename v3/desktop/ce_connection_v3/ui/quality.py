@@ -2,7 +2,7 @@
 from math import ceil
 
 
-BUILD = 2104
+BUILD = 2105
 SCENES = ('未标记','预热','静止','滚动','快速切换','持续运动')
 FIELDS = ('request_max_size request_fps request_bps source_w source_h config_w config_h '
           'decoded_w decoded_h content_w content_h window_w window_h physical_w physical_h '

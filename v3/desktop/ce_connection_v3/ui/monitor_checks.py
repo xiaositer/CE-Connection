@@ -6,6 +6,21 @@ from .monitor import Monitor, safe_fields
 
 
 class MonitorTests(unittest.TestCase):
+    def test_sync_extension(self):
+        from ..aoa.phone_quality import LIMITS,SYNC,parse_phone_quality
+        row=dict(dict.fromkeys(LIMITS,0),v=1,seq=1)
+        pressure=dict(v=1,frames=1,bytes=0,age=0,stale=0)
+        sync=dict(dict.fromkeys(SYNC,0),v=1,local=1,early=1,wait_n=2,response_n=1,
+                  response_max_us=123,response_sum_us=123)
+        snapshot=parse_phone_quality(row,None,pressure,sync)
+        self.assertEqual(safe_fields(snapshot)['phone_sync_response_max_us'],123)
+        for invalid in ({'early':True},{'v':2},{'private':'SECRET'},{'retry':3},
+                        {'local':0},{'recover_sum_us':1},{'wait_n':3},
+                        {'response_max_us':2000000,'response_sum_us':2000000}):
+            self.assertIsNone(parse_phone_quality(row,None,pressure,dict(sync,**invalid)))
+        self.assertIsNone(parse_phone_quality(dict(row,seq=2),snapshot,pressure,dict(sync,early=0)))
+        self.assertIsNotNone(parse_phone_quality(dict(row,seq=2),snapshot,pressure,sync))
+
     def test_phone_quality_limits_and_privacy(self):
         from ..aoa.phone_quality import LIMITS,parse_phone_quality
         row=dict.fromkeys(LIMITS,0)

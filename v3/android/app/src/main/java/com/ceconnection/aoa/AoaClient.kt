@@ -6,7 +6,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
-import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 import java.io.EOFException
@@ -21,7 +22,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     private val lock = Object()
     private val controls = ArrayDeque<WireMessage>()
     private val video = ArrayDeque<WireMessage>()
-    private val timer = Executors.newSingleThreadScheduledExecutor()
+    private val timer = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
     @Volatile private var socket: UsbTls? = null
     @Volatile private var closed = false
     @Volatile private var authenticated = false
@@ -55,11 +56,8 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
         "\nIDR ${idrBytes}B 请求等待/发送 $idrWait/$idrWrite ms" +
         "\n心跳 RTT ${rttMs}ms 控制队列 $controlDepth 等待 ${controlMs}ms" +
         "\n丢帧 替换/溢出/等待 $superseded/$overflow/$skipped"
-    private var syncPending = false
-    private var syncDispatched = false
-    private var syncSatisfied = false
-    private var syncLast = 0L
-    private var syncDeadline = 0L
+    private val sync = SyncRecovery()
+    private var wake: ScheduledFuture<*>? = null
     @Volatile private var readPhase = "connect"
     private var sentFrames = 0L
     private var sentConfigs = 0L
@@ -80,7 +78,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     val canAuthorize: Boolean get() = !closed && !stopping && state == "awaiting_projection"
     @Volatile var onStop: ((String) -> Unit)? = null
     @Volatile var onProjectionRequest: (() -> Unit)? = null
-    @Volatile var onKeyframe: (() -> Unit)? = null
+    @Volatile var onKeyframe: ((Long) -> Boolean)? = null
     private fun notify(text: String) { post { event(text) } }
 
     fun connect(usb: AccessoryIo, pin: String, channel: String, token: String) {
@@ -105,7 +103,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.7-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.8-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
                 val hello = readMessage(2)
                 require(hello.getString("version") == "3.0-AOA-M1" && hello.getString("auth_method") == "one_time_token")
@@ -182,6 +180,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
             if (authenticated && (type == 11 || type == 12 || type == 13)) {
                 value.put("phone_quality", JSONObject(quality.snapshot(superseded, overflow, skipped)))
                 if (pressure.extended) value.put("phone_pressure", JSONObject(pressure.snapshot()))
+                if (pressure.extended) value.put("phone_sync", JSONObject(sync.snapshot()))
             }
             controls.add(WireMessage(type, 0, value.toString().toByteArray(Charsets.UTF_8),
                 if (type == 10) value.getLong("ping_id") else -1L))
@@ -208,7 +207,8 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
         val expired = synchronized(lock) {
             if (closed || stopping || config == null) return
             quality.output(pts, callbackNs)
-            if (syncDeadline != 0L && System.nanoTime() >= syncDeadline) return@synchronized true
+            val now = System.nanoTime()
+            if (sync.expired(now)) return@synchronized true
             // A new IDR supersedes queued pictures, but never discard a pending CONFIG.
             if (idr) {
                 superseded += video.count { it.type == 8 }
@@ -220,11 +220,8 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
             waitingIdr = false
             if (idr) {
                 idrBytes = data.size
-                if (syncDeadline != 0L) idrWait = (System.nanoTime() - syncDeadline + 2_000_000_000L) / 1_000_000
-                syncDeadline = 0L
-                syncPending = false
-                // A queued codec callback may still acknowledge an already fulfilled request.
-                if (syncDispatched) syncSatisfied = true
+                sync.idr(now)?.let { idrWait = it / 1_000_000 }
+                wake?.cancel(false); wake = null
             }
             val payload = ByteBuffer.allocate(data.size + 9).putLong(pts).put(if (idr) 1.toByte() else 0.toByte()).put(data).array()
             video.add(WireMessage(8, 1, payload)); queuedBytes += payload.size; lock.notifyAll()
@@ -240,30 +237,43 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
         video.removeAll { it.type == 8 } // keep the pending CONFIG, never enqueue a duplicate
         queuedBytes = 0
         waitingIdr = true
-        requestSync()
+        sync.request(System.nanoTime(), localLoss = true)
+        armLocalWake()
     }
-    private fun requestSync() { synchronized(lock) { syncPending = true } }
-    private fun maintainSync(now: Long) {
-        val expired = synchronized(lock) { syncDeadline != 0L && now >= syncDeadline }
-        if (expired) { fail("N_IDR_TIMEOUT"); return }
-        val dispatch = synchronized(lock) {
-            // At most one retry inside the original two-second window. No deadline extension.
-            val retry = syncDeadline != 0L && now < syncDeadline
-            if ((syncPending || retry) && !syncDispatched && onKeyframe != null && now - syncLast >= 1_000_000_000L) {
-                syncPending = false; syncDispatched = true; syncSatisfied = false; true
-            } else false
-        }
-        if (dispatch) { onKeyframe?.invoke() ?: syncRequested(false) }
-    }
-    fun syncRequested(success: Boolean) {
-        synchronized(lock) {
-            if (!syncDispatched) return
-            syncDispatched = false
-            if (success) {
-                syncLast = System.nanoTime()
-                // Limit starts on actual successful setParameters, never queueing or retry scheduling.
-                if (!syncSatisfied && syncDeadline == 0L) syncDeadline = syncLast + 2_000_000_000L
+    private fun requestSync() { synchronized(lock) { sync.request(System.nanoTime()) } }
+    private fun armLocalWake() {
+        if (closed || stopping || wake != null || onKeyframe == null) return
+        val delay = sync.localWake(System.nanoTime()) ?: return
+        lateinit var scheduled: ScheduledFuture<*>
+        scheduled = timer.schedule({
+            synchronized(lock) {
+                if (wake !== scheduled) return@schedule
+                wake = null
             }
+            maintainSync(System.nanoTime())
+        }, delay, TimeUnit.NANOSECONDS)
+        wake = scheduled
+    }
+    private fun maintainSync(now: Long) {
+        synchronized(lock) {
+            if (closed || stopping) return
+            if (!sync.expired(now)) {
+                val postRequest = onKeyframe ?: return
+                val ticket = sync.reserve(now)
+                if (ticket == null) { armLocalWake(); return }
+                if (postRequest(ticket)) return // Handler.post only, never codec I/O under lock.
+            }
+        }
+        fail(if (synchronized(lock) { sync.expired(now) }) "N_IDR_TIMEOUT" else "N_SYNC_REQUEST")
+    }
+    fun claimSync(ticket: Long): Boolean = synchronized(lock) {
+        if (closed || stopping || onKeyframe == null) return@synchronized false
+        sync.claim(ticket, System.nanoTime()).also { if (!it) armLocalWake() }
+    }
+    fun syncRequested(ticket: Long, success: Boolean) {
+        synchronized(lock) {
+            if (closed || stopping) return
+            if (success) sync.success(ticket, System.nanoTime())
         }
         if (!success) fail("N_SYNC_REQUEST")
     }

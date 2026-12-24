@@ -12,9 +12,14 @@ PHONE_FIELDS['phone_age_ms'] = 2**63-1
 PRESSURE = dict(v=1, **dict.fromkeys(('frames','bytes','age','stale'),2**63-1))
 PHONE_FIELDS.update({'phone_bp_'+key:value for key,value in PRESSURE.items()})
 PHONE_FIELDS['phone_peak_au'] = 5
+SYNC = dict.fromkeys(('local','early','retry','auto'),2**63-1)
+SYNC['v']=1
+for series in ('wait','response','recover'):
+    SYNC.update({series+'_'+key:2**63-1 for key in ('n','sum_us','max_us')})
+PHONE_FIELDS.update({'phone_sync_'+key:value for key,value in SYNC.items()})
 
 
-def parse_phone_quality(data,previous=None,pressure=None):
+def parse_phone_quality(data,previous=None,pressure=None,sync=None):
     if type(data) is not dict or data.keys()!=LIMITS.keys():
         return None
     extra={}
@@ -31,6 +36,26 @@ def parse_phone_quality(data,previous=None,pressure=None):
     elif previous and 'phone_bp_v' in previous:
         return None
     limits=dict(LIMITS,peak_au=5) if extra else LIMITS
+    if sync is not None:
+        if not extra or type(sync) is not dict or sync.keys()!=SYNC.keys() or sync['v']!=1:
+            return None
+        for key,bound in SYNC.items():
+            name='phone_sync_'+key
+            if type(sync[key]) is not int or not (previous or {}).get(name,0)<=sync[key]<=bound:
+                return None
+            extra[name]=sync[key]
+        for key in ('wait_','response_','recover_'):
+            n,total,peak=sync[key+'n'],sync[key+'sum_us'],sync[key+'max_us']
+            if not peak<=total<=n*peak:
+                return None
+        if (not 0<=sync['wait_n']-sync['response_n']<=1 or sync['retry']>sync['wait_n']
+                or sync['response_max_us']>=2_000_000
+                or not 0<=sync['local']-sync['recover_n']<=1
+                or sync['early']>min(sync['local'],sync['wait_n'])
+                or sync['local']!=pressure['frames']+pressure['bytes']+pressure['age']):
+            return None
+    elif previous and 'phone_sync_v' in previous:
+        return None
     if any(type(data[k]) is not int or not 0<=data[k]<=bound for k,bound in limits.items()):
         return None
     if data['v']!=1 or data['seq']<=0:

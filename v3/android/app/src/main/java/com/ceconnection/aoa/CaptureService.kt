@@ -89,7 +89,7 @@ class CaptureService : Service() {
             diagnosticStage = "connection_owner"
             check(connection!!.canAuthorize)
             connection!!.onStop = { reason -> handler.post { stopReason = reason; remoteStop = true; end() } }
-            connection!!.onKeyframe = { requestKeyframe() }
+            connection!!.onKeyframe = { ticket -> requestKeyframe(ticket) }
             connection!!.status("starting", true, "none")
             startEncoder()
         } catch (error: Exception) {
@@ -202,15 +202,16 @@ class CaptureService : Service() {
     }
     override fun onTaskRemoved(rootIntent: Intent?) { handler.post { end(Capture.TASK) } }
     /** Enqueue on the codec owner; acknowledgement means setParameters actually returned. */
-    private fun requestKeyframe() {
-        handler.post {
-            if (ending) return@post
+    private fun requestKeyframe(ticket: Long): Boolean {
+        val owner = connection ?: return false
+        return handler.post {
+            if (ending || connection !== owner || !owner.claimSync(ticket)) return@post
             try {
                 val encoder = codec ?: error("NO_CODEC")
                 encoder.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
-                connection?.syncRequested(true)
+                owner.syncRequested(ticket, true)
             } catch (_: Exception) {
-                connection?.syncRequested(false)
+                owner.syncRequested(ticket, false)
                 stopReason = "error"; end()
             }
         }
