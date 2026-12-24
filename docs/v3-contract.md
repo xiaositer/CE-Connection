@@ -49,7 +49,9 @@ UTF8 JSON，1..1024 bytes，**恰好**6字段，重复/未知/缺失、BOM、非
 
 generation只允许7/8/9携带非0；15/16为0。M1不含音频/剪贴板/文件/任意文本命令。字段中的斜杠均表示枚举说明，不是拼接后字面量。
 
-3AU/8MiB有界网络队列；背压清GOP，等待合法IDR，最多每秒一次请求；首实际请求成功后2秒期限（复用已验收v2修复，限频pending不提前耗期限，重试不续期）；合法IDR取消pending。手机队满重发当前CONFIG并请求sync frame；相同代不同CONFIG拒绝。停止/撤销/锁屏清队列，旧session不能复用授权。
+双端视频等待队列上限 5 AU、8 MiB，入队及出队检查队首 AU 等待 ≥100 ms，背压清 GOP，等待合法 IDR。新合法 IDR 优先替换积压。最多每秒一次请求，首实际请求成功后 2 秒期限，限频 pending 不提前耗期限，重试不续期，合法 IDR 取消 pending。手机保留未发 CONFIG，队满仅请求 sync frame，同代不同 CONFIG 拒绝。停止/撤销/锁屏清队列，旧 session 不能复用授权。
+
+HELLO_ACK 可选整数 queue_v=1（桌面 2104 起）。code8 手机缺此能力保持 3 AU，收到后启用 5 AU 及可选认证后监控 phone_pressure，见 v3-quality-batch3.md。旧手机仍可重发相同 CONFIG，保留原监控语义。
 
 ## HID安全与Python API（UI合同）
 

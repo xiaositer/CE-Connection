@@ -18,6 +18,7 @@ from ..protocol.certificates import verify_private_permissions
 from ..protocol.identity import prepare_context
 from .usb import AccessoryIdentity, BulkTransport, DeviceSelector
 from .tls import BioTLS
+from .phone_quality import parse_phone_quality
 from .hid import HidDevices, keyboard_bytes, mouse_bytes
 
 
@@ -187,7 +188,9 @@ class AoaSession:
         self._write_kind = 0
         self._first_error = None
         self._ping_sent = None
+        self._phone = None
         self._io_metrics = dict(drop_superseded=0, drop_overflow=0, drop_wait_idr=0)
+        self._io_metrics.update(bp_frames=0, bp_bytes=0, bp_age=0, bp_stale=0)
         self._end_reason = 'network'
         self._pending_bytes = self._buffered_bytes = 0
         self._rx_ping = self._rx_pong = self._tx_ping = self._tx_pong = 0
@@ -212,9 +215,19 @@ class AoaSession:
                 self._end_reason = 'error'
             self._event('error', code=code, **metadata, **self._first_error[1])
 
+    def _receive_quality(self,obj):
+        previous=self._phone[0] if self._phone else None
+        values=parse_phone_quality(obj.get('phone_quality'),previous,obj.get('phone_pressure'))
+        if values is not None:
+            self._phone=(values,time.monotonic_ns())
+
     def _diagnostics(self):
         # Fixed metadata only: never include payloads, tokens, pins or frame bytes.
         extra = self._io_metrics.copy()
+        phone=self._phone
+        if phone:
+            extra.update(phone[0])
+            extra['phone_age_ms']=(time.monotonic_ns()-phone[1])//1000000
         bulk = getattr(self, '_bulk', None)
         for attr in ('reads', 'writes'):
             stats = getattr(bulk, attr, None)
@@ -272,12 +285,32 @@ class AoaSession:
             self._critical.clear()
             return events
 
+    def _check_pressure(self, now, incoming=0):
+        # Under _lock. Only the network loop sends requests, never the decoder.
+        if self._videos and now >= self._videos[0][0] + .1:
+            cause = 'bp_age'
+            self._io_metrics['bp_stale'] += len(self._videos)
+        elif incoming and len(self._videos) >= 5:
+            cause = 'bp_frames'
+        elif incoming and sum(len(v.data) for _,v in self._videos)+incoming > 8*1024*1024:
+            cause = 'bp_bytes'
+        else:
+            return False
+        self._io_metrics[cause] += 1
+        self._backpressure_events += 1
+        self._io_metrics['drop_overflow'] += len(self._videos)
+        self._videos.clear()
+        self._waiting_idr = True
+        self._keyframe_pending = 'backpressure'
+        return True
+
     def take_video(self):
         with self._lock:
-            if not self._videos:
+            now = time.monotonic()
+            if not self._videos or self._check_pressure(now):
                 return None
             queued_at, video = self._videos.popleft()
-            self._max_queue_ms = max(self._max_queue_ms, int((time.monotonic()-queued_at)*1000))
+            self._max_queue_ms = max(self._max_queue_ms, int((now-queued_at)*1000))
             return video
 
     def video_timing_snapshot(self) -> tuple[int, int, int]:
@@ -286,7 +319,7 @@ class AoaSession:
             return self._max_queue_ms, self._last_idr_ms, self._peak_au
 
     def metrics_snapshot(self):
-        # At most three AUs: bounded work; no I/O, payload or identity exposed.
+        # At most five AUs: bounded work; no I/O, payload or identity exposed.
         with self._lock:
             return NetworkMetrics(time.monotonic_ns(), self._metrics_epoch,
                                   self._generation, self._frame_count, self._accepted_count,
@@ -814,7 +847,7 @@ class AoaSession:
                     if not isinstance(app_version, str):
                         raise NetworkError('bad_frame')
                     self._send(2, dict(version='3.0-AOA-M1', server_id=self._server_id, auth_method='one_time_token',
-                                       max_json_bytes=16384, max_video_bytes=4194304, heartbeat_ms=2000))
+                                       max_json_bytes=16384, max_video_bytes=4194304, heartbeat_ms=2000, queue_v=1))
                     if not incoming:
                         read_deadline = time.monotonic() + 5
                     stage = 'auth'
@@ -836,11 +869,12 @@ class AoaSession:
                     if kind == 10:
                         integer(obj, 'ping_id', 0, 0xffffffff)
                         self._rx_ping += 1
-                        self._send(11, obj)
+                        self._send(11, dict(session_id=self._peer.session_id,ping_id=obj['ping_id']))
                     elif kind == 11:
                         integer(obj, 'ping_id', 0, 0xffffffff)
                         self._rx_pong += 1
                         if self._ping_sent and self._ping_sent[0] == obj['ping_id']:
+                            self._receive_quality(obj)
                             self._io_metrics['ping_rtt_ms'] = (time.monotonic_ns()-self._ping_sent[1])//1000000
                             self._ping_sent = None
                     elif kind in (12, 13):
@@ -852,6 +886,7 @@ class AoaSession:
                             if obj.get('resources_released') is not True:
                                 raise NetworkError('bad_frame')
                             self._peer_released = True
+                        self._receive_quality(obj)
                         self._end_reason = obj['reason']
                         self._stop_source = 'remote_stop' if kind == 12 else 'local_stop'
                         self._phase = 'remote_stop'
@@ -993,13 +1028,8 @@ class AoaSession:
                 if self._idr_deadline is not None:
                     self._last_idr_ms = max(0, int((now - (self._idr_deadline - 2))*1000))
                     self._io_metrics['idr_ms'] = self._last_idr_ms
-            elif len(self._videos) >= 3 or sum(len(v.data) for _,v in self._videos)+len(payload)-9 > 8*1024*1024:
-                self._backpressure_events += 1
-                self._io_metrics['drop_overflow'] += len(self._videos)
-                self._videos.clear()
-                self._waiting_idr = True
+            elif self._check_pressure(now, len(payload)-9):
                 # Finish parsing this read first. A following IDR cancels the request.
-                self._keyframe_pending = 'backpressure'
                 request_now = self._buffered_bytes < HEADER.size
             accepted = not self._waiting_idr or idr
             if not accepted:

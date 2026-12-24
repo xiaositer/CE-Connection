@@ -34,6 +34,8 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     private var inSequence = 0L
     private var outSequence = 0L
     private var queuedBytes = 0
+    private val quality = PhoneQuality()
+    private val pressure = QueuePressure()
     private var waitingIdr = true
     private var config: WireMessage? = null
     private var pingId = 0L
@@ -103,7 +105,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.5-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.7-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
                 val hello = readMessage(2)
                 require(hello.getString("version") == "3.0-AOA-M1" && hello.getString("auth_method") == "one_time_token")
@@ -111,6 +113,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 require(V3Wire.integer(hello, "max_json_bytes", 16384, 16384) == 16384)
                 V3Wire.integer(hello, "max_video_bytes", 4194304, 4194304)
                 V3Wire.integer(hello, "heartbeat_ms", 2000, 2000)
+                pressure.extended = hello.opt("queue_v") in listOf<Any>(1, 1L)
                 writeDirect(3, JSONObject().put("token", checkNotNull(authToken)).put("app_instance_id", instanceId))
                 authToken = null
                 val auth = readMessage()
@@ -176,6 +179,10 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
         synchronized(lock) {
             if (closed) return
             if (controls.size >= 32) { fail("N_CONTROL_QUEUE_LIMIT"); return }
+            if (authenticated && (type == 11 || type == 12 || type == 13)) {
+                value.put("phone_quality", JSONObject(quality.snapshot(superseded, overflow, skipped)))
+                if (pressure.extended) value.put("phone_pressure", JSONObject(pressure.snapshot()))
+            }
             controls.add(WireMessage(type, 0, value.toString().toByteArray(Charsets.UTF_8),
                 if (type == 10) value.getLong("ping_id") else -1L))
             controlDepth = controls.size
@@ -188,29 +195,27 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
             val next = WireMessage(7, 1, json.put("session_id", sessionId).toString().toByteArray(Charsets.UTF_8))
             require(config == null || config!!.payload.contentEquals(next.payload))
             config = next
+            quality.configured()
             video.clear(); queuedBytes = 0; waitingIdr = true
             video.add(config!!)
             requestSync()
             lock.notifyAll()
         }
     }
-    fun frame(pts: Long, idr: Boolean, data: ByteArray) {
+    fun frame(pts: Long, idr: Boolean, data: ByteArray, callbackNs: Long = System.nanoTime()) {
         if (closed || stopping) return
         require(pts >= 0 && data.isNotEmpty() && data.size <= 4194304 - 9)
         val expired = synchronized(lock) {
             if (closed || stopping || config == null) return
+            quality.output(pts, callbackNs)
             if (syncDeadline != 0L && System.nanoTime() >= syncDeadline) return@synchronized true
             // A new IDR supersedes queued pictures, but never discard a pending CONFIG.
             if (idr) {
                 superseded += video.count { it.type == 8 }
                 if (video.removeAll { it.type == 8 }) queuedBytes = 0
             }
-            if (video.count { it.type == 8 } >= 3 || queuedBytes + data.size + 9 > 8 * 1024 * 1024) {
-                overflow += video.count { it.type == 8 }
-                video.clear(); queuedBytes = 0; waitingIdr = true
-                video.add(config!!)
-                requestSync()
-            }
+            val depth = video.count { it.type == 8 }
+            if (!idr) checkPressure(depth, data.size + 9)
             if (waitingIdr && !idr) { skipped++; return }
             waitingIdr = false
             if (idr) {
@@ -223,9 +228,19 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
             }
             val payload = ByteBuffer.allocate(data.size + 9).putLong(pts).put(if (idr) 1.toByte() else 0.toByte()).put(data).array()
             video.add(WireMessage(8, 1, payload)); queuedBytes += payload.size; lock.notifyAll()
+            quality.queued(depth + 1, queuedBytes)
             false
         }
         if (expired) fail("N_IDR_TIMEOUT")
+    }
+    private fun checkPressure(depth: Int, incoming: Int) {
+        val first = video.firstOrNull { it.type == 8 } ?: return
+        if (!pressure.resetNeeded(depth, queuedBytes, incoming, System.nanoTime() - first.queuedAt)) return
+        overflow += depth
+        video.removeAll { it.type == 8 } // keep the pending CONFIG, never enqueue a duplicate
+        queuedBytes = 0
+        waitingIdr = true
+        requestSync()
     }
     private fun requestSync() { synchronized(lock) { syncPending = true } }
     private fun maintainSync(now: Long) {
@@ -261,10 +276,11 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                     if (controls.isNotEmpty()) controls.removeFirst().also {
                         controlDepth = controls.size
                         controlMs = (System.nanoTime() - it.queuedAt) / 1_000_000
-                    } else video.removeFirst().also {
-                        if (it.type == 8) queuedBytes -= it.payload.size
+                    } else {
+                        checkPressure(video.count { it.type == 8 }, 0)
+                        video.pollFirst()?.also { if (it.type == 8) queuedBytes -= it.payload.size }
                     }
-                }
+                } ?: continue
                 writeStarted = System.nanoTime()
                 if (message.type == 10) pingSent.set(message.ping to writeStarted)
                 writerPhase = "get_stream"
@@ -274,6 +290,8 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 stream.write(V3Wire.header(message.type, message.generation, outSequence++, message.payload.size))
                 writerPhase = "write_body"
                 stream.write(message.payload)
+                if (message.type == 8) quality.written(message.queuedAt, writeStarted, System.nanoTime())
+                if (message.type == 7) quality.configSent()
                 writerPhase = "flush"
 
                 if (message.type == 10) pingTx++

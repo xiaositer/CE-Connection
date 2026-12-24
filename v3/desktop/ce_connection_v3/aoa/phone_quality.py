@@ -1,0 +1,52 @@
+"""Optional authenticated mobile measurement extension. Ignore unsupported samples."""
+
+LIMITS = {name:2**63-1 for name in (
+    'v seq outputs peak_au peak_bytes cfg_initial cfg_format cfg_frames cfg_bytes cfg_sent '
+    'drop_superseded drop_overflow drop_wait').split()}
+LIMITS.update(v=1, peak_au=3, peak_bytes=8*1024*1024, cfg_initial=1)
+for series in ('pts','output','wait','send'):
+    for suffix in ('n','sum_us','max_us','over100','p95_ms','p99_ms'):
+        LIMITS[series+'_'+suffix] = 2001 if suffix.endswith('_ms') else 2**63-1
+PHONE_FIELDS = {'phone_'+key:maximum for key,maximum in LIMITS.items()}
+PHONE_FIELDS['phone_age_ms'] = 2**63-1
+PRESSURE = dict(v=1, **dict.fromkeys(('frames','bytes','age','stale'),2**63-1))
+PHONE_FIELDS.update({'phone_bp_'+key:value for key,value in PRESSURE.items()})
+PHONE_FIELDS['phone_peak_au'] = 5
+
+
+def parse_phone_quality(data,previous=None,pressure=None):
+    if type(data) is not dict or data.keys()!=LIMITS.keys():
+        return None
+    extra={}
+    if pressure is not None:
+        if type(pressure) is not dict or pressure.keys()!=PRESSURE.keys() or pressure['v']!=1:
+            return None
+        for key,bound in PRESSURE.items():
+            name='phone_bp_'+key
+            if type(pressure[key]) is not int or not (previous or {}).get(name,0)<=pressure[key]<=bound:
+                return None
+            extra[name]=pressure[key]
+        if not pressure['age']<=pressure['stale']<=5*pressure['age']:
+            return None
+    elif previous and 'phone_bp_v' in previous:
+        return None
+    limits=dict(LIMITS,peak_au=5) if extra else LIMITS
+    if any(type(data[k]) is not int or not 0<=data[k]<=bound for k,bound in limits.items()):
+        return None
+    if data['v']!=1 or data['seq']<=0:
+        return None
+    if previous:
+        if data['seq']<=previous['phone_seq']:
+            return None
+        for key,value in data.items():
+            if not key.endswith(('_p95_ms','_p99_ms')) and value<previous['phone_'+key]:
+                return None
+    if (data['pts_n']!=max(0,data['outputs']-1) or data['output_n']!=data['pts_n']
+            or data['wait_n']!=data['send_n'] or data['send_n']>data['outputs']):
+        return None
+    for key in ('pts_','output_','wait_','send_'):
+        n,total,peak=data[key+'n'],data[key+'sum_us'],data[key+'max_us']
+        if (data[key+'over100']>n or not peak<=total<=n*peak
+                or not data[key+'p95_ms']<=data[key+'p99_ms']<=(peak+999)//1000):
+            return None
+    return {'phone_'+key:value for key,value in data.items()} | extra

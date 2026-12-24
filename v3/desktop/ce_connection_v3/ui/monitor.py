@@ -5,6 +5,7 @@ import queue
 import threading
 import time
 from .quality import BUILD, FIELDS, SCENES
+from ..aoa.phone_quality import PHONE_FIELDS
 
 
 COUNTS = ('rx_messages tx_messages rx_plain_bytes rx_polls_expired last_message_type '
@@ -14,6 +15,7 @@ METRICS = ('epoch generation video_bytes_received backpressure_events idr_reques
            'idr_received queued_au queued_bytes waiting_idr presented queue_ms idr_ms '
            'peak_au decoded_mfps presented_mfps received_mfps decode_us convert_us present_us').split()
 COUNTS += 'control_depth control_wait_ms ping_rtt_ms idr_bytes drop_superseded drop_overflow drop_wait_idr tls_in_bytes tls_out_bytes'.split()
+COUNTS += 'bp_frames bp_bytes bp_age bp_stale'.split()
 COUNTS += ['usb_'+direction+'_'+field for direction in ('read', 'write')
            for field in ('last_us','peak_us','busy_ms','ok_age_ms')]
 COUNTS += ['cipher_bytes','cipher_peak_bytes','cipher_stalls','drain_bytes','drain_ms','drain_quiet']
@@ -50,6 +52,10 @@ def safe_fields(data, codes=()):
         maximum = 255 if key in ('last_message_type','write_kind') else 2**63-1
         if type(value) is int and 0 <= value <= maximum:
             fields[key] = value
+    for key,bound in PHONE_FIELDS.items():
+        value=data.get(key)
+        if type(value) is int and 0<=value<=bound:
+            fields[key]=value
     for key in ('resources_released', 'peer_resources_released',
                 'accessory_verified', 'authenticated', 'reconnect_eligible'):
         value = data.get(key)

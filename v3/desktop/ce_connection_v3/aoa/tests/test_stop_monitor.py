@@ -43,6 +43,39 @@ class StopMonitor(unittest.TestCase):
         self.assertNotIn('PRIVATE', str(stopped))
         return stopped
 
+    def test_phone_quality_optional_stop(self):
+        from ce_connection_v3.aoa.phone_quality import LIMITS
+        row=dict.fromkeys(LIMITS,0)
+        row.update(v=1,seq=1,cfg_initial=1,cfg_frames=2,peak_au=3)
+        d=self.finish(12,reason='user',phone_quality=row)
+        self.assertEqual((d['phone_cfg_frames'],d['phone_peak_au'],d['phone_seq']),(2,3,1))
+        self.assertGreaterEqual(d['phone_age_ms'],0)
+        self.assertNotIn('phone_quality',d)
+
+    def test_phone_quality_pong_binding(self):
+        from ce_connection_v3.aoa.phone_quality import LIMITS
+        import time
+        row=dict.fromkeys(LIMITS,0)
+        row.update(v=1,seq=1,outputs=1)
+        def incoming(size):
+            if not self.s._peer:return self.auth
+            sid=self.s._peer.session_id
+            self.s._ping_sent=(7,time.monotonic_ns())
+            return (encode(11,2,dict(session_id=sid,ping_id=6,phone_quality=dict(row,seq=9)))+
+                    encode(11,3,dict(session_id=sid,ping_id=7,phone_quality=row))+
+                    encode(11,4,dict(session_id=sid,ping_id=7,phone_quality=dict(row,seq=2)))+
+                    encode(12,5,dict(session_id=sid,reason='user',phone_quality=dict(row,seq=3,outputs=0))))
+        self.sock.recv.side_effect=incoming
+        self.s._run()
+        stopped,=[e.metadata for e in self.s.drain_events() if e.kind=='stopped']
+        self.assertEqual(stopped['phone_seq'],1)
+        self.assertEqual(stopped['first_error'],'none')
+
+    def test_malformed_extension_does_not_break_stop(self):
+        d=self.finish(12,reason='user',phone_quality=dict(seq=True,unknown='PRIVATE'))
+        self.assertNotIn('phone_seq',d)
+        self.assertEqual(d['first_error'],'none')
+
     def test_deferred_release(self):
         import threading
         resume, released = threading.Event(), threading.Event()

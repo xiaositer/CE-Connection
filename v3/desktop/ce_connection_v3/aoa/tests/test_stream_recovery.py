@@ -34,20 +34,22 @@ class VideoRecovery(unittest.TestCase):
         self.assertEqual(self.s.metrics_snapshot().queued_bytes, 4)
         snapshot = self.s.diagnostics_snapshot()
         self.assertEqual((snapshot['idr_bytes'], snapshot['drop_superseded']), (4, 2))
-        self.now = .125
+        self.now = .075
         self.assertEqual(self.s.take_video().presentation_time_us, 3)
         self.assertIsNone(self.s.take_video())
-        self.assertEqual(self.s.video_timing_snapshot(), (125, -1, 2))
+        self.assertEqual(self.s.video_timing_snapshot(), (75, -1, 2))
         self.s._send.assert_not_called()
 
     def test_full_queue_accepts_idr_and_wakes(self):
         self.frame(1,True)
         self.frame(2)
         self.frame(3)
+        self.frame(4)
+        self.frame(5)
         self.s.video_ready.clear()
-        self.frame(4,True)
+        self.frame(6,True)
         self.assertTrue(self.s.video_ready.is_set())
-        self.assertEqual(self.s.take_video().presentation_time_us,4)
+        self.assertEqual(self.s.take_video().presentation_time_us,6)
         self.assertIsNone(self.s.take_video())
         self.assertEqual(self.s.metrics_snapshot().backpressure_events,0)
         self.s._send.assert_not_called()
@@ -56,17 +58,41 @@ class VideoRecovery(unittest.TestCase):
         self.frame(1,True)
         self.frame(2)
         self.frame(3)
-        self.s._buffered_bytes=48
         self.frame(4)
+        self.frame(5)
+        self.s._buffered_bytes=48
+        self.frame(6)
         self.assertEqual(self.s._keyframe_pending,'backpressure')
         self.assertIsNone(self.s.take_video())
-        self.frame(5)
+        self.frame(7)
         self.assertIsNone(self.s.take_video())
         self.s._buffered_bytes=0
-        self.frame(6,True)
+        self.frame(8,True)
         self.assertIsNone(self.s._keyframe_pending)
         self.assertTrue(self.s.take_video().is_idr)
         self.s._send.assert_not_called()
+
+    def test_age_limit_on_dequeue_and_enqueue(self):
+        self.frame(1, True)
+        self.frame(2)
+        self.now = .1
+        self.assertIsNone(self.s.take_video())
+        self.assertEqual(self.s._keyframe_pending,'backpressure')
+        self.s._send.assert_not_called()
+        self.frame(3,True)
+        self.now = .201
+        self.frame(4)
+        self.assertIsNone(self.s.take_video())
+        self.s._send.assert_called_once()
+        metrics=self.s.diagnostics_snapshot()
+        self.assertEqual((metrics['bp_age'],metrics['bp_stale']),(2,3))
+
+    def test_byte_limit(self):
+        self.frame(1,True)
+        with self.s._lock:
+            self.assertFalse(self.s._check_pressure(0,8*1024*1024-4))
+            self.assertTrue(self.s._check_pressure(0,8*1024*1024-3))
+        self.assertEqual(self.s.diagnostics_snapshot()['bp_bytes'],1)
 
     def overflow(self):
         for i in range(11):
@@ -74,9 +100,9 @@ class VideoRecovery(unittest.TestCase):
         self.assertIsNone(self.s.take_video())
         self.assertEqual(self.s._send.call_count, 1)
         self.assertEqual(self.s.metrics_snapshot().backpressure_events, 1)
-        self.assertEqual(self.s.metrics_snapshot().frames_accepted, 3)
+        self.assertEqual(self.s.metrics_snapshot().frames_accepted, 5)
         snapshot = self.s.diagnostics_snapshot()
-        self.assertEqual((snapshot['drop_overflow'], snapshot['drop_wait_idr']), (3, 8))
+        self.assertEqual((snapshot['drop_overflow'], snapshot['drop_wait_idr'],snapshot['bp_frames']), (5, 6, 1))
 
     def test_recovery_does_not_extend_deadline(self):
         self.overflow()
@@ -87,7 +113,7 @@ class VideoRecovery(unittest.TestCase):
         self.frame(11, True)
         self.assertIsNone(self.s._idr_deadline)
         self.assertTrue(self.s.take_video().is_idr)
-        self.assertEqual(self.s.video_timing_snapshot(), (0, 1250, 3))
+        self.assertEqual(self.s.video_timing_snapshot(), (0, 1250, 5))
 
     def test_late_idr_cannot_reset_timeout(self):
         self.overflow()
@@ -99,11 +125,11 @@ class VideoRecovery(unittest.TestCase):
     def test_rate_limited_request_cancelled_by_spontaneous_idr(self):
         self.s._request_keyframe('startup')
         self.frame(1, True)
-        for i in range(2,5):
+        for i in range(2,7):
             self.frame(i)
         self.assertIsNone(self.s._idr_deadline)
         self.assertEqual(self.s._keyframe_pending, 'backpressure')
-        self.frame(5, True)
+        self.frame(7, True)
         self.assertIsNone(self.s._keyframe_pending)
         self.assertEqual(self.s._send.call_count, 1)
 

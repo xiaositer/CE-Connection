@@ -6,6 +6,37 @@ from .monitor import Monitor, safe_fields
 
 
 class MonitorTests(unittest.TestCase):
+    def test_phone_quality_limits_and_privacy(self):
+        from ..aoa.phone_quality import LIMITS,parse_phone_quality
+        row=dict.fromkeys(LIMITS,0)
+        row.update(v=1,seq=1)
+        valid=parse_phone_quality(row)
+        self.assertEqual(safe_fields(valid),valid)
+        self.assertIsNone(parse_phone_quality(row,previous=valid))
+        self.assertIsNone(parse_phone_quality(dict(row,pts_p95_ms=10,pts_p99_ms=10)))
+        prior=dict(row,outputs=1,peak_au=2,wait_n=1,send_n=1,send_sum_us=2000,
+                   send_max_us=2000,send_p95_ms=2,send_p99_ms=2)
+        snapshot=parse_phone_quality(prior)
+        for invalid in ({'outputs':0,'wait_n':0,'send_n':0,'send_sum_us':0,'send_max_us':0,
+                         'send_p95_ms':0,'send_p99_ms':0},{'peak_au':1},{'send_sum_us':1000,
+                         'send_max_us':1000,'send_p95_ms':1,'send_p99_ms':1}):
+            self.assertIsNone(parse_phone_quality(dict(prior,seq=2,**invalid),snapshot))
+        later=dict(prior,seq=2,outputs=101,pts_n=100,output_n=100,wait_n=101,send_n=101,
+                   send_p95_ms=1,send_p99_ms=1,send_sum_us=102000)
+        self.assertIsNotNone(parse_phone_quality(later,snapshot))
+        for invalid in ({'seq':True},{'v':2},{'peak_au':4},{'outputs':-1},{'send_n':1},
+                        {'send_p95_ms':2002},{'serial':'PRIVATE'},{'peak_bytes':1<<24}):
+            self.assertIsNone(parse_phone_quality(dict(row,**invalid)))
+        pressure=dict(v=1,frames=2,bytes=1,age=1,stale=3)
+        extended=dict(row,peak_au=5)
+        prior=parse_phone_quality(extended,pressure=pressure)
+        self.assertEqual(safe_fields(prior)['phone_bp_frames'],2)
+        self.assertIsNone(parse_phone_quality(dict(extended,seq=2),prior,dict(pressure,frames=1)))
+        for invalid in ({'v':True},{'age':0},{'stale':6},{'serial':'PRIVATE'}):
+            self.assertIsNone(parse_phone_quality(extended,pressure=dict(pressure,**invalid)))
+        self.assertEqual(safe_fields(dict(phone_seq='SECRET',phone_v=True,phone_peak_au=6,
+                                          phone_age_ms=-1,phone_identity=123)),{})
+
     def test_reconnect_counts_without_payload(self):
         fields=dict(operation='reconnect_drain',drain_bytes=4863,drain_quiet=1,drain_ms=220)
         self.assertEqual(safe_fields(dict(fields,drain_payload='PRIVATE')),fields)

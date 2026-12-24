@@ -49,6 +49,7 @@ ERRORS = {
 
 from .monitor import Monitor, safe_fields
 from .quality import Quality, SCENES, geometry
+from ..aoa.phone_quality import PHONE_FIELDS
 
 
 def diagnostic_fields(data):
@@ -613,6 +614,11 @@ class AoaWindow(QMainWindow):
             result.update(overwritten_images=self.decoder.performance_snapshot().overwritten_images,
                           presented=self.presented)
         if not reset and self.session:
+            if hasattr(self.session,'diagnostics_snapshot'):
+                diagnostics=self.session.diagnostics_snapshot()
+                for k in (*PHONE_FIELDS,'bp_frames','bp_bytes','bp_age','bp_stale'):
+                    if k in diagnostics:
+                        result[k]=diagnostics[k]
             network=self.session.metrics_snapshot()
             result.update(video_bytes_received=network.video_bytes_received,frames_received=network.frames_received,
                           frames_accepted=network.frames_accepted,backpressure_events=network.backpressure_events,
@@ -644,8 +650,9 @@ class AoaWindow(QMainWindow):
         if timing:
             queued,idr,peak=timing()
             sample.update(queue_ms=queued,idr_ms=idr,peak_au=peak)
-        if self.monitor:
+        if hasattr(self.session,'diagnostics_snapshot'):
             sample.update(self.session.diagnostics_snapshot())
+        if self.monitor:
             self.monitor.record('sample',sample)
             if self.monitor.failed:self.log_location.setText('本机监控日志写入失败，请检查 v3/.runtime/monitor 权限。')
         size=f'{self.actual_size[0]}×{self.actual_size[1]}' if self.actual_size else '—'
@@ -658,12 +665,18 @@ class AoaWindow(QMainWindow):
             def percentile(key):
                 n=sample.get(key)
                 return '>2000' if n==2001 else str(n if n is not None else '—')
+            mobile=''
+            if sample.get('phone_v')==1:
+                def mobile_p95(key):
+                    return percentile('phone_'+key+'_p95_ms') if sample.get('phone_'+key+'_n') else '—'
+                mobile=(f"\n手机累计 P95（ms） · 采集代理 {mobile_p95('pts')} · 输出间隔 {mobile_p95('output')} · "
+                        f"排队 {mobile_p95('wait')} · 发送 {mobile_p95('send')} · 快照距今 {sample['phone_age_ms']/1000:.1f}s")
             self.quality_text.setText(
                 f"接收 {rate} Mbps · 绘制 {sample['draw_w']}×{sample['draw_h']} 物理像素 · "
                 f"DPR {sample['dpr_milli']/1000:g} · 横向缩放 {sample['scale_x_milli']/1000:.2f} 倍\n"
                 f"整轮呈现间隔 P95/P99 {percentile('run_gap_p95_ms')}/{percentile('run_gap_p99_ms')} ms · "
                 f"超过 100 ms 共 {sample['run_stalls']} 次 · "
-                f"本机收帧至呈现 P95 {percentile('run_process_p95_ms')} ms")
+                f"本机收帧至呈现 P95 {percentile('run_process_p95_ms')} ms"+mobile)
         if decoded:
             stages=f'本机平均解码 {decoded[2]:.2f} ms / 转换 {decoded[3]:.2f} ms / 呈现调用 {decoded[4]:.2f} ms'
             if timing:

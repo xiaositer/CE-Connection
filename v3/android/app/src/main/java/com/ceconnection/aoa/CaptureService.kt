@@ -156,6 +156,7 @@ class CaptureService : Service() {
                 }
                 override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) { trace("S_CODEC_ERROR"); stopReason = "error"; end() }
                 override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                    val callbackNs = System.nanoTime()
                     if (ending) return
 
                     var failed = false
@@ -176,7 +177,7 @@ class CaptureService : Service() {
                             require(types.any { it == 1 || it == 5 })
                             lastPts = info.presentationTimeUs
                             diagnosticStage = "au_queue"
-                            connection!!.frame(lastPts, types.contains(5), au)
+                            connection!!.frame(lastPts, types.contains(5), au, callbackNs)
                             outputCount++
                             if (outputCount == 1L) trace("S_FIRST_AU_QUEUED")
                         }
