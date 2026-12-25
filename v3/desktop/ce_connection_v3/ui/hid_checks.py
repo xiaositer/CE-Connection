@@ -95,6 +95,48 @@ class InputChecks(unittest.TestCase):
         d.resize(300,300)
         self.assertTrue(d.pixmap().isNull())
 
+    def test_pixel_view_pan_and_reset(self):
+        d=self.display
+        d.enable_input(True)
+        reports=[]
+        d.mouse_report.connect(lambda *args: reports.append(args))
+        d.keyboard_report.connect(lambda *args: reports.append(args))
+        d.devicePixelRatioF=lambda:1.25
+        source=QImage(401,401,QImage.Format.Format_RGB888)
+        source.fill(Qt.GlobalColor.red)
+        d.present(source)
+        key=NS(key=lambda:Qt.Key.Key_F9.value,isAutoRepeat=lambda:False,accept=lambda:None)
+        d.keyPressEvent(key)
+        d.keyReleaseEvent(key)
+        self.assertEqual(d.pixmap().size(),source.size())
+        self.assertEqual(d.view_metrics(),dict(pixel_view=1,crop_x=76,crop_y=138))
+        middle=self.event(100,50)
+        middle.button=lambda:Qt.MouseButton.MiddleButton
+        d.mousePressEvent(middle)
+        d.mouseMoveEvent(self.event(-500,-500))
+        self.assertEqual(d.view_metrics(),dict(pixel_view=1,crop_x=151,crop_y=276))
+        d.wheelEvent(middle)
+        self.assertIsNone(d.mapped_point(self.event(-1,1)))
+        d.mouseMoveEvent(self.event(500,500))
+        d.mouseReleaseEvent(middle)
+        self.assertEqual(d.mapped_point(self.event(0,0)),(0,0))
+        self.assertEqual(reports,[])
+        d.devicePixelRatioF=lambda:1.5
+        d.resize(203,163)
+        d.mousePressEvent(middle)
+        self.app.sendEvent(d,QEvent(QEvent.Type.DevicePixelRatioChange))
+        self.assertEqual(d.pixmap().size(),source.size())
+        d.mouseMoveEvent(self.event(50,50))
+        d.keyPressEvent(key)
+        d.mouseMoveEvent(self.event(50,50))
+        d.mouseReleaseEvent(middle)
+        self.assertEqual(reports,[])
+        self.assertEqual(d.pixmap().width(),245)
+        d.keyPressEvent(key)
+        d.clear()
+        d.present(source)
+        self.assertEqual(d.view_metrics(),dict(pixel_view=0,crop_x=0,crop_y=0))
+
     def test_pending_and_late_grant(self):
         v = self.view
         v.control.setChecked(True)

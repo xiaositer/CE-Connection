@@ -2,6 +2,7 @@
 from PySide6.QtCore import Qt, Signal, QEvent, QPointF, QSize
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QLabel
+from .quality import physical_size
 
 
 class VideoDisplay(QLabel):
@@ -15,6 +16,10 @@ class VideoDisplay(QLabel):
         super().__init__('等待已认证的手机屏幕画面')
         self._source = self._rendered = None
         self.input_enabled = False
+        self.pixel_view = False
+        self._pan_held = False
+        self._offset = (0,0)
+        self._drag = None
         self.modifiers = 0
         self.usages = set()
         self.buttons = 0
@@ -23,8 +28,21 @@ class VideoDisplay(QLabel):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setWindowTitle('CE-Connection AOA v3 · 只投屏')
+        self._title()
         self.resize(600, 800)
+
+    def _title(self):
+        control = '绝对 HID 游标/键盘（精度未验证）' if self.input_enabled else '只投屏'
+        view = '1:1 · 中键拖动 · F9 适应窗口' if self.pixel_view else '适应窗口 · F9 原像素 1:1'
+        self.setWindowTitle(f'{view} · {control} · CE-Connection AOA v3')
+
+    def set_pixel_view(self, enabled):
+        self.release_all()
+        self.pixel_view = bool(enabled)
+        self._offset = (0,0)
+        self._drag = None
+        self._title()
+        self._rescale()
 
     def present(self, image):
         self._source = image
@@ -34,18 +52,23 @@ class VideoDisplay(QLabel):
         if self._source is None:return
         rect = self.contentsRect()
         dpr = self.devicePixelRatioF()
-        physical = QSize(max(1,round(rect.width()*dpr)),max(1,round(rect.height()*dpr)))
-        target = self._source.size().scaled(physical,Qt.AspectRatioMode.KeepAspectRatio)
+        physical = QSize(max(1,physical_size(rect.width(),dpr)),max(1,physical_size(rect.height(),dpr)))
+        target = self._source.size()
+        if not self.pixel_view:
+            target = target.scaled(physical,Qt.AspectRatioMode.KeepAspectRatio)
         target = target.expandedTo(QSize(1,1))
         image = self._source
         if image.size()!=target:
             image = image.scaled(target,Qt.AspectRatioMode.IgnoreAspectRatio,Qt.TransformationMode.SmoothTransformation)
         self._rendered = QPixmap.fromImage(image)
         self._rendered.setDevicePixelRatio(dpr)
+        self._clamp()
         self.update()
 
     def clear(self):
         self._source = self._rendered = None
+        self._pan_held = False
+        self.set_pixel_view(False)
         super().clear()
         self.update()
 
@@ -54,19 +77,47 @@ class VideoDisplay(QLabel):
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
+        self._drag = None
         self._rescale()
 
     def event(self,event):
         result=super().event(event)
         if event.type()==QEvent.Type.DevicePixelRatioChange:
+            self._drag = None
             self._rescale()
         return result
 
-    def _origin(self,pixmap):
+    def _center(self,pixmap):
         dpr=pixmap.devicePixelRatio()
         rect=self.contentsRect()
-        x=(round(rect.width()*dpr)-pixmap.width())//2
-        y=(round(rect.height()*dpr)-pixmap.height())//2
+        x=(physical_size(rect.width(),dpr)-pixmap.width())//2
+        y=(physical_size(rect.height(),dpr)-pixmap.height())//2
+        return x,y
+
+    def _clamp(self):
+        p=self._rendered
+        if p is None:return
+        dpr=p.devicePixelRatio()
+        rect=self.contentsRect()
+        def clamp(space,offset):
+            if space>=0:return 0
+            center=space//2
+            return max(space-center,min(-center,offset))
+        self._offset=(clamp(physical_size(rect.width(),dpr)-p.width(),self._offset[0]),
+                      clamp(physical_size(rect.height(),dpr)-p.height(),self._offset[1]))
+
+    def _physical_origin(self,pixmap):
+        x,y=self._center(pixmap)
+        return x+self._offset[0],y+self._offset[1]
+
+    def view_metrics(self):
+        x,y=self._physical_origin(self.pixmap())
+        return dict(pixel_view=int(self.pixel_view),crop_x=max(0,-x),crop_y=max(0,-y))
+
+    def _origin(self,pixmap):
+        x,y=self._physical_origin(pixmap)
+        rect=self.contentsRect()
+        dpr=pixmap.devicePixelRatio()
         return QPointF(rect.x()+x/dpr,rect.y()+y/dpr)
 
     def paintEvent(self,event):
@@ -83,7 +134,7 @@ class VideoDisplay(QLabel):
         if not enabled:
             self.release_all()
         self.input_enabled = bool(enabled)
-        self.setWindowTitle('CE-Connection AOA v3 · 绝对 HID 游标/键盘（精度未验证）' if enabled else 'CE-Connection AOA v3 · 只投屏')
+        self._title()
 
     def release_all(self):
         had_keys = bool(self.modifiers or self.usages)
@@ -126,6 +177,11 @@ class VideoDisplay(QLabel):
                 Qt.Key.Key_PageUp.value:0x4b, Qt.Key.Key_PageDown.value:0x4e}.get(key)
 
     def key_event(self, event, pressed):
+        if event.key()==Qt.Key.Key_F9.value:
+            if pressed and not event.isAutoRepeat() and self._source is not None:
+                self.set_pixel_view(not self.pixel_view)
+            event.accept()
+            return
         if not self.input_enabled or not self.hasFocus():
             event.ignore()
             return
@@ -164,6 +220,15 @@ class VideoDisplay(QLabel):
         self.key_event(event, False)
 
     def mouse_button(self, event, pressed):
+        if (self.pixel_view or self._pan_held) and event.button()==Qt.MouseButton.MiddleButton:
+            self.release_all()
+            self._pan_held = pressed
+            self._drag = (event.position(),self._offset) if pressed else None
+            event.accept()
+            return
+        if self._pan_held:
+            event.accept()
+            return
         if not self.input_enabled or not self.hasFocus():
             event.ignore()
             return
@@ -175,6 +240,9 @@ class VideoDisplay(QLabel):
         bit = {Qt.MouseButton.LeftButton:1, Qt.MouseButton.RightButton:2,
                Qt.MouseButton.MiddleButton:4}.get(event.button())
         if bit:
+            if not pressed and not self.buttons & bit:
+                event.accept()
+                return
             self.buttons = self.buttons | bit if pressed else self.buttons & ~bit
             self.mouse_report.emit(*self.hid_position, self.buttons, 0)
         event.accept()
@@ -190,6 +258,10 @@ class VideoDisplay(QLabel):
         self.mouse_button(event, False)
 
     def mapped_point(self, event):
+        rect=self.contentsRect()
+        pos=event.position()
+        if not (rect.x()<=pos.x()<rect.x()+rect.width() and rect.y()<=pos.y()<rect.y()+rect.height()):
+            return None
         pixmap = self.pixmap()
         if pixmap.isNull():
             return None
@@ -202,6 +274,18 @@ class VideoDisplay(QLabel):
                 min(32767, int(y * 32767 / max(1, size.height() - 1))))
 
     def mouseMoveEvent(self, event):
+        if self._drag is not None:
+            start,(x,y)=self._drag
+            delta=(event.position()-start)*self.devicePixelRatioF()
+            self._offset=(x+round(delta.x()),y+round(delta.y()))
+            self._clamp()
+            self.update()
+            event.accept()
+            return
+        # Resize, DPR changes or F9 can interrupt a drag before release.
+        if self._pan_held:
+            event.accept()
+            return
         point = self.mapped_point(event)
         if self.input_enabled and point is None:
             self.release_all()
@@ -211,6 +295,9 @@ class VideoDisplay(QLabel):
         event.accept()
 
     def wheelEvent(self, event):
+        if self._pan_held:
+            event.accept()
+            return
         if self.input_enabled and self.hasFocus():
             point = self.mapped_point(event)
             if point is None:
@@ -229,6 +316,8 @@ class VideoDisplay(QLabel):
             event.ignore()
 
     def focusOutEvent(self, event):
+        self._drag = None
+        self._pan_held = False
         if self.input_enabled:
             self.release_requested.emit()
         self.release_all()

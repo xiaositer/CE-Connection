@@ -603,6 +603,7 @@ class AoaWindow(QMainWindow):
         if pixmap is None or pixmap.isNull():return
         rect=self.display.contentsRect()
         size=pixmap.deviceIndependentSize()
+        self.quality.latest.update(self.display.view_metrics())
         self.quality.latest.update(geometry((rect.width(),rect.height()),(size.width(),size.height()),
                                             self.actual_size,self.display.devicePixelRatioF()))
 

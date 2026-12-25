@@ -1,12 +1,16 @@
 """UI-thread-only counters. No images, identities or unbounded per-frame history."""
-from math import ceil
+from math import ceil, floor
 
 
-BUILD = 2105
+def physical_size(logical,dpr):
+    return floor(logical*dpr+.5)  # Qt rounds positive halves up
+
+
+BUILD = 2106
 SCENES = ('未标记','预热','静止','滚动','快速切换','持续运动')
 FIELDS = ('request_max_size request_fps request_bps source_w source_h config_w config_h '
           'decoded_w decoded_h content_w content_h window_w window_h physical_w physical_h '
-          'draw_w draw_h scale_x_milli scale_y_milli dpr_milli rx_video_bps overwritten_images '
+          'draw_w draw_h pixel_view crop_x crop_y scale_x_milli scale_y_milli dpr_milli rx_video_bps overwritten_images '
           'stalls run_stalls run_ms scene_ms scene_stalls').split()
 FIELDS += [prefix+metric+'_'+suffix for prefix in ('','run_','scene_') for metric in ('gap','process')
            for suffix in ('count','p95_ms','p99_ms','max_us')]
@@ -20,8 +24,8 @@ def geometry(window, pixmap, content, dpr):
     if min(w,h,pw,ph,cw,ch,dpr)<=0:
         return {}
     return dict(window_w=w,window_h=h,dpr_milli=round(dpr*1000),
-                physical_w=round(w*dpr),physical_h=round(h*dpr),
-                draw_w=round(min(w,pw)*dpr),draw_h=round(min(h,ph)*dpr),
+                physical_w=physical_size(w,dpr),physical_h=physical_size(h,dpr),
+                draw_w=physical_size(min(w,pw),dpr),draw_h=physical_size(min(h,ph),dpr),
                 scale_x_milli=round(pw*dpr*1000/cw),scale_y_milli=round(ph*dpr*1000/ch))
 
 
