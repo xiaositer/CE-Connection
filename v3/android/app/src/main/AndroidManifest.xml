@@ -12,6 +12,7 @@
             <meta-data android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED" android:resource="@xml/accessory_filter" />
         </activity>
         <activity android:name=".ScanActivity" android:exported="false" />
+        <activity android:name=".QualityChartActivity" android:exported="false" />
         <service android:name=".CaptureService" android:exported="false" android:foregroundServiceType="mediaProjection" />
     </application>
 </manifest>

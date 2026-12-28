@@ -74,6 +74,12 @@ class MainActivity : Activity() {
         button("手动申请屏幕共享") { requestProjection(manual = true) }
         button("关闭本次控制") { client?.control(false, "user"); show("已关闭本次控制") }
         button("停止并断开") { end("已停止，需重新配对") }
+        button("打开清晰度测试图") {
+            val owner = client
+            if (foreground && captureStarting && owner === ActiveConnection.client && owner?.isStreaming == true) {
+                startActivity(Intent(this, QualityChartActivity::class.java))
+            } else show("请在投屏开始后打开测试图")
+        }
         layout.addView(TextView(this).apply { text = "扫码仅离线解析。相机拒绝时可粘贴电脑提供的配对 JSON；不打开其中的链接。反控还需手机明确许可，中文任意文本不支持。" })
         diagnostics = TextView(this)
         layout.addView(diagnostics)
