@@ -18,7 +18,7 @@ from ..protocol.certificates import verify_private_permissions
 from ..protocol.identity import prepare_context
 from .usb import AccessoryIdentity, BulkTransport, DeviceSelector
 from .tls import BioTLS
-from .phone_quality import parse_phone_quality
+from .phone_quality import parse_phone_quality, chart_fields
 from .hid import HidDevices, keyboard_bytes, mouse_bytes
 
 
@@ -151,6 +151,7 @@ class AoaSession:
         self._config = None
         self._generation = 0
         self._start_requested = False
+        self._chart_version = 1
         self._granted = False
         self._out_sequence = 0
         self._idr_deadline = None
@@ -219,6 +220,9 @@ class AoaSession:
         previous=self._phone[0] if self._phone else None
         values=parse_phone_quality(obj.get('phone_quality'),previous,obj.get('phone_pressure'),obj.get('phone_sync'))
         if values is not None:
+            chart=chart_fields(obj.get('chart'))
+            if chart.get('chart_v')==self._chart_version:
+                values.update(chart)
             self._phone=(values,time.monotonic_ns())
 
     def _diagnostics(self):
@@ -846,8 +850,9 @@ class AoaSession:
                     app_version = obj['app_version']
                     if not isinstance(app_version, str):
                         raise NetworkError('bad_frame')
+                    self._chart_version=2 if type(obj.get('chart_v')) is int and obj['chart_v']==2 else 1
                     self._send(2, dict(version='3.0-AOA-M1', server_id=self._server_id, auth_method='one_time_token',
-                                       max_json_bytes=16384, max_video_bytes=4194304, heartbeat_ms=2000, queue_v=1))
+                                       max_json_bytes=16384, max_video_bytes=4194304, heartbeat_ms=2000, queue_v=1, chart_v=self._chart_version))
                     if not incoming:
                         read_deadline = time.monotonic() + 5
                     stage = 'auth'

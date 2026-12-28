@@ -551,6 +551,33 @@ class QrStateChecks(unittest.TestCase):
         self.assertEqual(diagnostic_fields(dict(read_stage='SECRET',rx_messages=True,
             tx_messages=-1,rx_plain_bytes=2**64,rx_polls_expired='42')), '')
 
+    def test_custom_target_and_lock(self):
+        v=self.view
+        controls=(v.edge,v.fps,v.mbps)
+        def values():return tuple(c.currentData() for c in controls)
+        self.assertEqual(values(),(1280,30,4))
+        v.preset.setCurrentIndex(0)
+        self.assertEqual(values(),(1920,60,8))
+        for rate in (12,16,20):
+            v.mbps.setCurrentIndex(v.mbps.findData(rate))
+            self.assertEqual(values(),(1920,60,rate))
+            self.assertEqual(v.preset.currentIndex(),2)
+        v.fps.setCurrentIndex(0)
+        self.assertEqual(values(),(1920,30,20))
+        v.preset.setCurrentIndex(1)
+        self.assertEqual(values(),(1280,30,4))
+        v.preset.setCurrentIndex(0)
+        v.mbps.setCurrentIndex(v.mbps.findData(16))
+        self.connect()
+        self.assertFalse(any(c.isEnabled() for c in (*controls,v.preset)))
+        calls=[]
+        v.session.request_start=lambda **s:calls.append(s)
+        v.session.state='paired'
+        v.tick()
+        self.wait(lambda:v.worker is None)
+        self.assertEqual(calls,[dict(max_size=1920,max_fps=60,bit_rate=16000000)])
+        self.assertEqual(v.quality.latest['request_bps'],16000000)
+
     def test_pairing_auto_start_and_blocks_duplicate(self):
         self.connect()
         calls=[]

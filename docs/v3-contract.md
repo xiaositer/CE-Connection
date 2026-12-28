@@ -49,9 +49,13 @@ UTF8 JSON，1..1024 bytes，**恰好**6字段，重复/未知/缺失、BOM、非
 
 generation只允许7/8/9携带非0；15/16为0。M1不含音频/剪贴板/文件/任意文本命令。字段中的斜杠均表示枚举说明，不是拼接后字面量。
 
-双端视频等待队列上限 5 AU、8 MiB，入队及出队检查队首 AU 等待 ≥100 ms，背压清 GOP，等待合法 IDR。新合法 IDR 优先替换积压。远程请求和重试至少间隔 1 秒。code9 手机仅在前次成功请求已获 IDR 后再次本地丢链且无远程请求或重试时，可在距成功至少 500 ms 后提前一次，提前机会冷却 2 秒。首实际请求成功后 2 秒期限，限频 pending 不提前耗期限，重试不续期，合法 IDR 取消 pending。手机保留未发 CONFIG，队满仅请求 sync frame，同代不同 CONFIG 拒绝。停止/撤销/锁屏清队列，旧 session 不能复用授权。可选 phone_sync 监控见 v3-quality-batch4.md。
+双端视频等待队列上限 5 AU、8 MiB，入队及出队检查队首 AU 等待 ≥100 ms，背压清 GOP，等待合法 IDR。新合法 IDR 优先替换积压。远程、合并请求和重试至少间隔 1 秒。仅前次成功已获 IDR 后再次本地丢链允许提前。code9/10 最少 500 ms，冷却 2 秒。code11 最少 300 ms，两次快速机会耗尽后恢复 code10 限频，本地丢链和提前成功均静默至少 3 秒后补满，详见 v3-sync-burst.md。首实际请求成功后 2 秒期限，限频 pending 不提前耗期限，重试不续期，合法 IDR 取消 pending。手机保留未发 CONFIG，队满仅请求 sync frame，同代不同 CONFIG 拒绝。停止/撤销/锁屏清队列，旧 session 不能复用授权。可选 phone_sync 监控见 v3-quality-batch4.md。
 
 HELLO_ACK 可选整数 queue_v=1（桌面 2104 起）。code8 手机缺此能力保持 3 AU，收到后启用 5 AU 及可选认证后监控 phone_pressure，见 v3-quality-batch3.md。旧手机仍可重发相同 CONFIG，保留原监控语义。
+
+HELLO_ACK 可选整数 chart_v=1（桌面 2108 起）。code12 手机可在认证后 PONG、STOP、STOPPED 回传仅含整数的 chart 对象。只标记本地合成图跑测进度，不接受远程启动。格式与时序见 v3-chart-benchmark.md。
+
+code13 HELLO 可选整数 chart_v=2，2109 仅对该能力确认 HELLO_ACK chart_v=2，其余仍返回 1。v2 采用 126 秒、11 段，旧版继续使用 54 秒、5 段。
 
 ## HID安全与Python API（UI合同）
 

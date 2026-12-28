@@ -37,6 +37,17 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     private var queuedBytes = 0
     private val quality = PhoneQuality()
     private val pressure = QueuePressure()
+    @Volatile var chartVersion = 0
+        private set
+    private var chartId = 0L
+    @Volatile private var chart: Map<String, Long>? = null
+    fun startChart(): Long = synchronized(lock) {
+        if (!authenticated || !isStreaming) return@synchronized 0L
+        ++chartId
+    }
+    fun markChart(id: Long, step: Int, ms: Long) {
+        if (chartVersion > 0 && id == chartId) chart = mapOf("v" to chartVersion.toLong(), "id" to id, "step" to step.toLong(), "ms" to ms)
+    }
     private var waitingIdr = true
     private var config: WireMessage? = null
     private var pingId = 0L
@@ -104,7 +115,8 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.9-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.12-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("chart_v", 2)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
                 val hello = readMessage(2)
                 require(hello.getString("version") == "3.0-AOA-M1" && hello.getString("auth_method") == "one_time_token")
@@ -113,6 +125,11 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 V3Wire.integer(hello, "max_video_bytes", 4194304, 4194304)
                 V3Wire.integer(hello, "heartbeat_ms", 2000, 2000)
                 pressure.extended = hello.opt("queue_v") in listOf<Any>(1, 1L)
+                chartVersion = when (hello.opt("chart_v")) {
+                    1, 1L -> 1
+                    2, 2L -> 2
+                    else -> 0
+                }
                 writeDirect(3, JSONObject().put("token", checkNotNull(authToken)).put("app_instance_id", instanceId))
                 authToken = null
                 val auth = readMessage()
@@ -182,6 +199,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 value.put("phone_quality", JSONObject(quality.snapshot(superseded, overflow, skipped)))
                 if (pressure.extended) value.put("phone_pressure", JSONObject(pressure.snapshot()))
                 if (pressure.extended) value.put("phone_sync", JSONObject(sync.snapshot()))
+                chart?.let { value.put("chart", JSONObject(it)) }
             }
             controls.add(WireMessage(type, 0, value.toString().toByteArray(Charsets.UTF_8),
                 if (type == 10) value.getLong("ping_id") else -1L))

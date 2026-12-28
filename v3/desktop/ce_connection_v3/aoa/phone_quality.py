@@ -12,6 +12,20 @@ PHONE_FIELDS['phone_age_ms'] = 2**63-1
 PRESSURE = dict(v=1, **dict.fromkeys(('frames','bytes','age','stale'),2**63-1))
 PHONE_FIELDS.update({'phone_bp_'+key:value for key,value in PRESSURE.items()})
 PHONE_FIELDS['phone_peak_au'] = 5
+PHONE_FIELDS.update(chart_v=2,chart_id=2**63-1,chart_step=12,chart_ms=126000)
+
+
+def chart_fields(data):
+    if type(data) is not dict or data.keys()!={'v','id','step','ms'}:
+        return {}
+    if any(type(n) is not int or not 0<=n<=PHONE_FIELDS['chart_'+k] for k,n in data.items()):
+        return {}
+    ms=data['ms']
+    step=0 if ms<6000 else 1+(ms-6000)//12000
+    cancel=12 if data['v']==2 else 6
+    if data['v'] not in (1,2) or ms>(126000 if cancel==12 else 54000) or not data['id'] or data['step'] not in (step,cancel):
+        return {}
+    return {'chart_'+k:n for k,n in data.items()}
 SYNC = dict.fromkeys(('local','early','retry','auto'),2**63-1)
 SYNC['v']=1
 for series in ('wait','response','recover'):

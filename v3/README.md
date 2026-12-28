@@ -4,9 +4,11 @@ v3 是独立的 Android App + Windows 桌面程序，通过 Android Open Accesso
 
 ## 当前交付边界
 
-[整体开发计划（2026-12-23）](../docs/v3-next-development-2026-12-23.md)将清晰度、流畅度与延迟列为下一阶段同级优先事项，后续覆盖长稳、反控和兼容性验收。
+**桌面 2109 · Android 0.1.12-AOA（code 13）**。保留稳定默认档 1280/30/4 和高清档 1920/60/8，可[单独调整画质参数](../docs/v3-quality-settings.md)。投屏窗口按 F9 切换 1:1，按住中键平移。
 
-第二阶段 2.1 已进入桌面监控与基线采集。参见[测试步骤与记录表](../docs/v3-quality-baseline.md)、[指标定义](../docs/v3-quality-monitor-proposal.md)和[独立 QA](../docs/qa-v3-quality-monitor.md)。
+手机打开清晰度测试图，点击「开始跑测」。[免 ADB 自动测试](../docs/v3-chart-benchmark.md)共 126 秒，含预热和两轮静止、缓速、高速、变速、极限。结束后保持连接约 5 秒，检查本机 `v3/.runtime/monitor/chart.jsonl` 的 complete 和 11 段记录。独立 ADB 测试脚本不参与该流程，接口占用可能影响连接。
+
+[开发路线图](../docs/v3-next-development-2026-12-23.md)优先补齐 HID 反控、异常恢复和兼容交付。应用切换卡顿与极端负载优化后置，当前版本保留为实测基线。
 
 **本阶段优化完成（连接、重连与设备名称）。** 已完成扫码后自动申请投屏、同窗口未扫码取消后重连、换机刷新和下拉名称简化。设备核验和系统共享授权保留。详见[阶段进度](../docs/v3-stage-review-2026-12-21.md)及[设备名称 QA](../docs/qa-v3-device-name.md)。
 

@@ -18,12 +18,12 @@ private fun start() = SyncRecovery().apply {
 fun main() {
     val s = start()
     s.request(100 * MS, true)
-    check(s.localWake(100 * MS) == 400 * MS)
-    check(s.reserve(499 * MS) == null)
+    check(s.localWake(100 * MS) == 200 * MS)
+    check(s.reserve(299 * MS) == null)
     s.dispatchAt(500)
     s.idr(550 * MS)
     s.request(600 * MS, true)
-    check(s.reserve(1499 * MS) == null)
+    check(s.reserve(799 * MS) == null)
     s.dispatchAt(1500)
     s.idr(1520 * MS)
     s.request(1550 * MS)
@@ -40,14 +40,14 @@ fun main() {
 
     val queued = start()
     queued.request(100 * MS, true)
-    val old = checkNotNull(queued.reserve(500 * MS))
+    val obsolete = checkNotNull(queued.reserve(500 * MS))
     queued.idr(501 * MS)
     queued.request(520 * MS, true)
     check(queued.reserve(521 * MS) == null)
-    check(!queued.claim(old, 522 * MS))
+    check(!queued.claim(obsolete, 522 * MS))
     check(queued.localWake(522 * MS) == 0L)
     val current = checkNotNull(queued.reserve(523 * MS))
-    check(!queued.claim(old, 524 * MS))
+    check(!queued.claim(obsolete, 524 * MS))
     queued.request(525 * MS) // remote joins before handler
     check(!queued.claim(current, 526 * MS))
     check(queued.localWake(526 * MS) == 474 * MS)
@@ -55,16 +55,36 @@ fun main() {
     check(queued.snapshot()["auto"] == 1L)
     check(queued.snapshot()["early"] == 0L)
 
-    // Independent first local losses after a successful request. No spontaneous IDR during wait.
-    val waits = (20L..1500L).map { t ->
+    fun compare(label: String, gaps: List<Long>): List<Long> {
         val model = start()
-        model.request(t * MS, true)
-        val due = checkNotNull(model.localWake(t * MS)) / MS
-        model.dispatchAt(t + due)
-        val prior = (maxOf(t, 1000L) + 99) / 100 * 100 - t
-        check(due <= prior)
-        prior to due
+        var last = 0L
+        var old = 0L
+        var oldEarly = -2000L
+        var oldSum = 0L
+        val waits = gaps.map { gap ->
+            val oldLoss = old + 10 + gap
+            val prior = maxOf(oldLoss, minOf(old + 1000, maxOf(old + 500, oldEarly + 2000)))
+            if (prior - old < 1000) oldEarly = prior
+            oldSum += prior - oldLoss
+            old = prior
+            val loss = last + 10 + gap
+            model.request(loss * MS, true)
+            val wait = checkNotNull(model.localWake(loss * MS)) / MS
+            last = loss + wait
+            model.dispatchAt(last)
+            model.idr((last + 10) * MS)
+            wait
+        }
+        check(model.snapshot()["wait_sum_us"] == waits.sum() * 1000)
+        println("$label code10/code11 total wait ms $oldSum/${waits.sum()}, early=${model.snapshot()["early"]}")
+        return waits
     }
-    println("Synthetic wait ms avg old/new " + waits.map { it.first }.average() +
-        "/" + waits.map { it.second }.average())
+    check(compare("isolated", listOf(90,4000,4000)) == listOf(200L,0L,0L))
+    check(compare("burst", listOf(90,90)) == listOf(200L,200L))
+    for (length in listOf(12,60,600)) {
+        val waits = compare("overload $length", List(length){90L})
+        check(waits.drop(2).withIndex().all { (i,w) -> w == if (i % 3 == 2) 400L else 900L })
+    }
+    check(compare("quiet", listOf(90,90,2990,90)).last() == 200L)
+    check(compare("not quiet", listOf(90,90,2989,90)).last() == 400L)
 }

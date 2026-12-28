@@ -6,6 +6,75 @@ from .monitor import Monitor, safe_fields
 
 
 class MonitorTests(unittest.TestCase):
+    @staticmethod
+    def chart_sample(second):
+        from .chart_report import PROFILE,COUNTERS
+        elapsed=second//2*2000
+        step=0 if elapsed<6000 else 1+(elapsed-6000)//12000
+        row=dict.fromkeys(PROFILE,1)
+        row.update(dict.fromkeys(COUNTERS,second))
+        row.update(kind='sample',quality_build=2109,authenticated=1,t_ms=second*1000,run_ms=second*1000,
+                   phone_seq=second//2+1,rx_pong=second//2,phone_age_ms=second%2*1000,
+                   chart_v=1,chart_id=1,chart_step=step,chart_ms=elapsed,private='SECRET')
+        return row
+
+    def test_chart_completion(self):
+        from .chart_report import ChartReport
+        chart=ChartReport()
+        for t in range(55):
+            result=chart.accept(self.chart_sample(t))
+        self.assertEqual(result['status'],'complete')
+        self.assertEqual([r['ms'] for r in result['phases']],[4000]+[10000]*4)
+        self.assertNotIn('SECRET',str(result))
+        self.assertIsNone(chart.accept(self.chart_sample(55)))
+
+    def test_chart_interruptions(self):
+        from .chart_report import ChartReport
+        from ..aoa.phone_quality import chart_fields
+        for change in (dict(run_ms=0),dict(chart_step=5,chart_ms=54000)):
+            chart=ChartReport()
+            for t in range(50):
+                chart.accept(self.chart_sample(t))
+            self.assertEqual(chart.accept(dict(self.chart_sample(50),**change))['status'],'incomplete')
+        self.assertFalse(chart_fields(dict(v=True,id=1,step=0,ms=1)))
+        self.assertFalse(chart_fields(dict(v=1,id=1,step=5,ms=1)))
+        self.assertTrue(chart_fields(dict(v=1,id=1,step=5,ms=54000)))
+        self.assertFalse(chart_fields(dict(v=1,id=1,step=5,ms=55000)))
+        self.assertFalse(chart_fields(dict(v=2,id=1,step=11,ms=125999)))
+        self.assertTrue(chart_fields(dict(v=2,id=1,step=12,ms=65000)))
+        for change in (dict(kind='stopped'),dict(chart_step=3),dict(chart_step=6),
+                       dict(chart_id=2),dict(phone_age_ms=6000),dict(t_ms=5000)):
+            chart=ChartReport()
+            chart.accept(self.chart_sample(0))
+            result=chart.accept(dict(self.chart_sample(1),**change))
+            self.assertIn(result['status'],('cancelled','incomplete'))
+
+    def test_extended_chart(self):
+        from .chart_report import ChartReport
+        from ..aoa.phone_quality import chart_fields
+        chart=ChartReport()
+        for t in range(127):
+            row=self.chart_sample(t)
+            row.update(chart_fields(dict(v=2,id=1,step=row['chart_step'],ms=row['chart_ms'])))
+            result=chart.accept(row)
+        self.assertEqual((result['chart_v'],result['status']),(2,'complete'))
+        self.assertEqual([p['stage'] for p in result['phases']],
+                         ['warmup']+['still','scroll','fast','variable','extreme']*2)
+        self.assertEqual([p['round'] for p in result['phases']],[0]+[1]*5+[2]*5)
+
+    def test_chart_writer(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            monitor=Monitor((),Path(directory))
+            with patch('time.monotonic_ns') as clock:
+                for t in range(55):
+                    clock.return_value=t*1_000_000_000
+                    monitor.record('sample',dict(self.chart_sample(t),authenticated=True))
+            monitor.close()
+            text=(Path(directory)/'chart.jsonl').read_text(encoding='utf8')
+            self.assertEqual(json.loads(text)['status'],'complete')
+            self.assertNotIn('SECRET',text)
+
     def test_sync_extension(self):
         from ..aoa.phone_quality import LIMITS,SYNC,parse_phone_quality
         row=dict(dict.fromkeys(LIMITS,0),v=1,seq=1)

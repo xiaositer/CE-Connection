@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
@@ -13,9 +14,66 @@ import android.widget.ScrollView
 
 /** This window contains only synthetic samples. Never pass it connection or capture data. */
 class QualityChartActivity : Activity() {
+    private lateinit var scroll: ScrollView
+    private lateinit var toggle: Button
+    private var owner: AoaClient? = null
+    private var runId = 0L
+    private var started = 0L
+    private var travel = 0
+    private var previous = -1
+    private var timeline = ChartTimeline(1)
+    private fun elapsed() = (SystemClock.elapsedRealtime() - started).coerceIn(0L, timeline.end)
+    private val tick = object : Runnable {
+        override fun run() {
+            val current = owner ?: return
+            if (!hasWindowFocus() || !current.isStreaming || ActiveConnection.client !== current ||
+                isFinishing || isDestroyed) { cancel(); return }
+            val ms = elapsed()
+            val step = timeline.step(ms)
+            if (step == timeline.done) { finishRun(step); return }
+            if (previous != step) {
+                toggle.text = "停止·" + timeline.label(step)
+                previous = step
+            }
+            scroll.scrollTo(0, timeline.position(ms, travel))
+            current.markChart(runId, step, ms)
+            if (timeline.moving(step)) scroll.postOnAnimation(this)
+            else scroll.postDelayed(this, 100)
+        }
+    }
+    private fun startRun() {
+        val current = ActiveConnection.client
+        travel = minOf(1840, scroll.getChildAt(0).height - scroll.height)
+        if (current == null || !hasWindowFocus() || travel <= 0) return
+        runId = current.startChart()
+        if (runId == 0L) { toggle.text = "未投屏"; return }
+        owner = current
+        timeline = ChartTimeline(current.chartVersion)
+        previous = -1
+        scroll.fling(0)
+        scroll.scrollTo(0, 0)
+        started = SystemClock.elapsedRealtime()
+        tick.run()
+    }
+    private fun finishRun(step: Int) {
+        val current = owner ?: return
+        owner = null
+        scroll.removeCallbacks(tick)
+        current.markChart(runId, step, elapsed())
+        scroll.scrollTo(0, 0)
+        toggle.text = if (step == timeline.done) "完成·重跑" else "开始跑测"
+    }
+    private fun cancel() = finishRun(timeline.done + 1)
+    override fun onPause() { cancel(); super.onPause() }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) cancel()
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val scroll = ScrollView(this).apply {
+        scroll = ScrollView(this).apply {
+            setOnTouchListener { _, _ -> owner != null }
+            setOnGenericMotionListener { _, _ -> owner != null }
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             addView(ChartView(context))
@@ -25,8 +83,10 @@ class QualityChartActivity : Activity() {
             toolbar.addView(Button(this).apply { text = label; setOnClickListener { block() } },
                 LinearLayout.LayoutParams(0, -2, 1f))
         }
-        action("返回主界面") { finish() }
-        action("回到顶部") { scroll.scrollTo(0, 0) }
+        action("返回") { cancel(); finish() }
+        action("回顶") { cancel(); scroll.scrollTo(0, 0) }
+        action("开始跑测") { if (owner != null) cancel() else startRun() }
+        toggle = toolbar.getChildAt(2) as Button
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(toolbar)

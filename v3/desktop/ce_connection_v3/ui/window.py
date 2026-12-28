@@ -124,8 +124,21 @@ class AoaWindow(QMainWindow):
         self.preset = QComboBox()
         self.preset.addItem('最长边1920 / 60fps / 8Mbps（请求目标）', StreamSettings(1920,60,8_000_000))
         self.preset.addItem('稳定回退：最长边1280 / 30fps / 4Mbps', StreamSettings(1280,30,4_000_000))
-        self.preset.setCurrentIndex(1)
+        self.preset.addItem('自定义请求 · 不稳定时断开后选择稳定回退')
         layout.addWidget(self.preset)
+        targets = QHBoxLayout()
+        self.edge, self.fps, self.mbps = QComboBox(), QComboBox(), QComboBox()
+        for selector,label,values in ((self.edge,'最长边',(1280,1600,1920)),
+                                      (self.fps,'帧率 fps',(30,60)),
+                                      (self.mbps,'码率 Mbps',(4,8,12,16,20))):
+            targets.addWidget(QLabel(label))
+            for value in values:selector.addItem(str(value),value)
+            selector.setAccessibleName(label)
+            targets.addWidget(selector)
+            selector.currentIndexChanged.connect(self.custom_target)
+        layout.addLayout(targets)
+        self.preset.currentIndexChanged.connect(self.apply_preset)
+        self.preset.setCurrentIndex(1)
         row = QHBoxLayout()
         self.connect_button = QPushButton('连接所选设备')
         self.disconnect_button = QPushButton('断开')
@@ -192,6 +205,18 @@ class AoaWindow(QMainWindow):
         self.keepalive = QTimer(self);self.keepalive.timeout.connect(self.input_keepalive);self.keepalive.start(250)
         self.update_controls()
 
+    def custom_target(self):
+        self.preset.setCurrentIndex(2)
+
+    def apply_preset(self):
+        target=self.preset.currentData()
+        if target is None:return
+        for selector,value in ((self.edge,target.max_size),(self.fps,target.max_fps),
+                               (self.mbps,target.bit_rate//1_000_000)):
+            previous=selector.blockSignals(True)
+            selector.setCurrentIndex(selector.findData(value))
+            selector.blockSignals(previous)
+
     def load_core(self):
         if self.api is None:
             from ce_connection_v3 import aoa, protocol
@@ -244,7 +269,8 @@ class AoaWindow(QMainWindow):
         self.driver_check.setEnabled(available)
         self.refresh.setEnabled(idle and self.session is None)
         self.devices.setEnabled(idle and self.session is None)
-        self.preset.setEnabled(idle and self.session is None)
+        for selector in (self.preset,self.edge,self.fps,self.mbps):
+            selector.setEnabled(idle and self.session is None)
         self.identity.setEnabled(idle and self.session is None)
         self.show_other.setEnabled(idle and self.session is None)
         self.connect_button.setEnabled(idle and self.session is None and target is not None and (not accessory or known))
@@ -385,7 +411,8 @@ class AoaWindow(QMainWindow):
         self.clear_pairing('正在核验旧配件并清理残留数据…' if resume else '正在连接…')
         self.driver_summary=()
         self.driver_result.clear()
-        self.settings=self.preset.currentData().validate()
+        self.settings=StreamSettings(self.edge.currentData(),self.fps.currentData(),
+                                     self.mbps.currentData()*1_000_000).validate()
         directory=Path(self.identity.text())
         self.stop_pending=False;self.last_error=None;self.capture_queued=False
         self.auto_start_attempted=False
@@ -655,6 +682,8 @@ class AoaWindow(QMainWindow):
             sample.update(self.session.diagnostics_snapshot())
         if self.monitor:
             self.monitor.record('sample',sample)
+            if sample.get('chart_v') in (1,2):
+                self.log_location.setText('自动跑测 · 结果见 v3/.runtime/monitor/chart.jsonl（约 2 秒同步）')
             if self.monitor.failed:self.log_location.setText('本机监控日志写入失败，请检查 v3/.runtime/monitor 权限。')
         size=f'{self.actual_size[0]}×{self.actual_size[1]}' if self.actual_size else '—'
         rx=f'{received[0]:.1f}' if received else '—'
@@ -673,6 +702,7 @@ class AoaWindow(QMainWindow):
                 mobile=(f"\n手机累计 P95（ms） · 采集代理 {mobile_p95('pts')} · 输出间隔 {mobile_p95('output')} · "
                         f"排队 {mobile_p95('wait')} · 发送 {mobile_p95('send')} · 快照距今 {sample['phone_age_ms']/1000:.1f}s")
             self.quality_text.setText(
+                f"请求最长边 {sample['request_max_size']} · {sample['request_fps']} fps · {sample['request_bps']//1_000_000} Mbps · "
                 f"接收 {rate} Mbps · 绘制 {sample['draw_w']}×{sample['draw_h']} 物理像素 · "
                 f"DPR {sample['dpr_milli']/1000:g} · 横向缩放 {sample['scale_x_milli']/1000:.2f} 倍\n"
                 f"整轮呈现间隔 P95/P99 {percentile('run_gap_p95_ms')}/{percentile('run_gap_p99_ms')} ms · "
@@ -721,6 +751,9 @@ class AoaWindow(QMainWindow):
                     self.rates,self.transport_rates=RateWindow(),NetworkRateWindow()
                     self.metrics.clear();self.stages.clear()
                     self.quality_text.clear()
+                    if isinstance(self.monitor,Monitor):
+                        self.monitor.new_session()
+                        self.log_location.setText('本机监控日志 · v3/.runtime/monitor/aoa.jsonl')
                     self.quality=Quality(self.settings,time.perf_counter_ns(),self.scene.currentIndex())
                     self.presented=self.present_ns=0;self.actual_size=None;self.metrics_due=0
                     self.decoder=Decoder(source=self.session.take_video,notify=lambda:self.notice.frame.emit(token),

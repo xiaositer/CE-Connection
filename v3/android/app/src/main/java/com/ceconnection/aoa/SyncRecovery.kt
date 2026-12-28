@@ -5,6 +5,8 @@ internal class SyncRecovery {
     private val second = 1_000_000_000L
     private var last: Long? = null
     private var lastEarly: Long? = null
+    private var lastLoss: Long? = null
+    private var credits = 2
     private var demand: Long? = null
     private var loss: Long? = null
     private var normal = false
@@ -41,7 +43,14 @@ internal class SyncRecovery {
     fun request(now: Long, localLoss: Boolean = false) {
         if (demand == null) demand = now
         if (!localLoss) normal = true
-        else if (loss == null) { loss = now; local++ }
+        else if (loss == null) {
+            // Refill only on a fresh loss after quiet, never from polling or retries.
+            if (lastLoss?.let { now - it < 3 * second } != true &&
+                lastEarly?.let { now - it < 3 * second } != true) credits = 2
+            lastLoss = now
+            loss = now
+            local++
+        }
     }
 
     fun expired(now: Long) = first?.let { now - it >= 2 * second } ?: false
@@ -50,8 +59,8 @@ internal class SyncRecovery {
         val previous = last ?: return 0
         val regular = previous + second
         val due = if (loss != null && !normal && first == null) {
-            val fast = previous + second / 2
-            minOf(regular, maxOf(fast, lastEarly?.plus(2 * second) ?: fast))
+            if (credits > 0) previous + 300_000_000L
+            else minOf(regular, maxOf(previous + second / 2, checkNotNull(lastEarly) + 2 * second))
         } else regular
         return (due - now).coerceAtLeast(0L)
     }
@@ -78,7 +87,10 @@ internal class SyncRecovery {
         if (ticket != inFlight || ticket != generation) return
         inFlight = null
         if (first == null) {
-            if (last?.let { now - it < second } == true) { early++; lastEarly = now }
+            if (last?.let { now - it < second } == true) {
+                early++; lastEarly = now
+                if (credits > 0) credits--
+            }
             first = now
             wait.add(now - checkNotNull(demand))
         } else retry++

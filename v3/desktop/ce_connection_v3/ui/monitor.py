@@ -6,6 +6,7 @@ import threading
 import time
 from .quality import BUILD, FIELDS, SCENES
 from ..aoa.phone_quality import PHONE_FIELDS
+from .chart_report import ChartReport
 
 
 COUNTS = ('rx_messages tx_messages rx_plain_bytes rx_polls_expired last_message_type '
@@ -70,6 +71,8 @@ class Monitor:
         self.codes = frozenset(codes)
         self.limit = limit
         self.pending = queue.Queue(maxsize=64)
+        self.chart=ChartReport()
+        self.epoch=0
         self.failed = False
         self.thread = threading.Thread(target=self._write, daemon=True, name='aoa-monitor')
         self.thread.start()
@@ -89,7 +92,11 @@ class Monitor:
             return
         row = dict(kind=kind,t_ms=time.monotonic_ns()//1_000_000,**safe_fields(data,self.codes))
         line=(json.dumps(row,separators=(',',':'))+'\n').encode('ascii')
-        self._push((line,kind in ('stopped','segment') and 'quality_build' in row))
+        self._push((line,kind in ('stopped','segment') and 'quality_build' in row,self.epoch))
+        if kind=='stopped':self.epoch+=1
+
+    def new_session(self):
+        self.epoch+=1
 
     def close(self):
         self._push(None)
@@ -99,8 +106,25 @@ class Monitor:
         path = self.path
         try:
             path.parent.mkdir(parents=True,exist_ok=True)
-            while (item := self.pending.get()) is not None:
-                line,summary=item
+            epoch=None
+            while True:
+                try:
+                    item=self.pending.get(timeout=5)
+                except queue.Empty:
+                    self._report(self.chart.finish())
+                    continue
+                if item is None:break
+                line,summary,session=item
+                if epoch!=session:
+                    self._report(self.chart.finish())
+                    self.chart=ChartReport()
+                    epoch=session
+                row=json.loads(line)
+                try:
+                    self._report(self.chart.accept(row))
+                except (KeyError,TypeError,ValueError,ArithmeticError,AttributeError,IndexError):
+                    self.failed=True
+                    self.chart=ChartReport()
                 if summary:
                     archive=path.with_name('quality.jsonl')
                     try:
@@ -119,3 +143,16 @@ class Monitor:
                     out.write(line)
         except OSError:
             self.failed = True
+        finally:
+            self._report(self.chart.finish())
+
+    def _report(self,result):
+        if result is None:return
+        path=self.path.with_name('chart.jsonl')
+        try:
+            line=(json.dumps(result,ensure_ascii=False)+'\n').encode('utf8')
+            if path.exists() and path.stat().st_size+len(line)>256*1024:
+                path.replace(path.with_suffix('.jsonl.1'))
+            with path.open('ab') as out:out.write(line)
+        except OSError:
+            self.failed=True
