@@ -77,11 +77,12 @@ class MainActivity : Activity() {
         button("高级手动配置") { manual() }
         button("手动申请屏幕共享") { requestProjection(manual = true) }
         button("关闭本次控制") { client?.control(false, "user"); show("已关闭本次控制") }
-        button("键鼠实测（需先授权）") {
+        button("键鼠自动测试") {
             val current = client
-            if (foreground && current === ActiveConnection.client && current?.controlActive == true)
-                startActivity(Intent(this, HidCheckActivity::class.java))
-            else show("请先在电脑勾选键鼠控制，在手机允许并保持投屏窗口聚焦")
+            if (foreground && current === ActiveConnection.client && current?.controlActive == true) {
+                if (current.supportsAuto(current.activeGrant())) startActivity(Intent(this, HidCheckActivity::class.java))
+                else show("请使用桌面 2112 或更新版本，并授权键盘和鼠标")
+            } else show("请先在电脑勾选键鼠控制，在手机允许并保持投屏窗口聚焦")
         }
         button("停止并断开") { end("已停止，需重新配对") }
         button("打开清晰度测试图") {

@@ -115,7 +115,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.14-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.15-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("chart_v", 2)
                     .put("control_v", 1)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
@@ -181,14 +181,33 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     val controlActive get() = controlGranted && isStreaming
     private fun capabilities() = JSONArray().put("aoa_keyboard").put("aoa_mouse")
     fun activeGrant(): Int = synchronized(lock) { if (controlActive) controlId else 0 }
-    fun endCheck(id: Int, steps: Int, result: Int) = synchronized(lock) {
+    private var auto: HidAuto? = null
+    @Volatile var onAutoChallenge: (() -> Unit)? = null
+    fun supportsAuto(id: Int): Boolean = synchronized(lock) {
+        id > 0 && activeGrant() == id && auto != null && negotiated.containsAll(listOf("aoa_keyboard", "aoa_mouse"))
+    }
+    fun pulse(id: Int, step: Int): Int = synchronized(lock) {
+        if (!supportsAuto(id)) return@synchronized -1
+        val test = checkNotNull(auto)
+        val nonce = test.pulse(step)
+        val data = JSONObject().put("v", 1).put("id", id).put("step", step)
+            .put("seq", test.seq).put("nonce", nonce)
+        sendJson(16, session().put("enabled", true).put("reason", "user")
+            .put("control_id", id).put("hid_auto", data))
+        nonce
+    }
+    fun endCheck(id: Int, steps: Int, result: Int, cause: Int) = synchronized(lock) {
         if (id > 0 && activeGrant() == id) control(false, "user", summary =
-            JSONObject().put("v",1).put("steps",steps).put("result",result))
+            JSONObject().put("v",1).put("steps",steps).put("result",result).put("cause", cause))
     }
     fun control(enabled: Boolean, reason: String, ticket: Any? = null, summary: JSONObject? = null): Unit = synchronized(lock) {
         if ((enabled || ticket != null) && (ticket == null || ticket !== pendingControl)) return@synchronized
         if (!authenticated || closed) { controlGranted = false; return }
         val grant = enabled && isStreaming && negotiated.isNotEmpty()
+        if (!grant) {
+            auto = null
+            controls.removeAll { it.autoPulse }
+        }
         controlGranted = grant
         pendingControl = null
         sendJson(16, session().put("enabled", grant).put("reason", if (grant) "user" else reason)
@@ -215,7 +234,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 chart?.let { value.put("chart", JSONObject(it)) }
             }
             controls.add(WireMessage(type, 0, value.toString().toByteArray(Charsets.UTF_8),
-                if (type == 10) value.getLong("ping_id") else -1L))
+                if (type == 10) value.getLong("ping_id") else -1L, autoPulse = type == 16 && value.has("hid_auto")))
             controlDepth = controls.size
             lock.notifyAll()
         }
@@ -416,8 +435,18 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                     if (numberedControl && isStreaming && negotiated.isNotEmpty()) {
                         val next = V3Wire.integer(json, "control_id", 1, Int.MAX_VALUE)
                         val ticket = synchronized(lock) {
-                            if (next <= controlId || pendingControl != null || controlGranted) null
-                            else Any().also { pendingControl = it; controlId = next }
+                            if (json.has("hid_auto_nonce")) {
+                                if (activeGrant() == next) {
+                                    auto?.challenge(V3Wire.integer(json, "hid_auto_nonce", 1, Int.MAX_VALUE))
+                                    onAutoChallenge?.let { post(it) }
+                                }
+                                null
+                            } else if (next <= controlId || pendingControl != null || controlGranted) null
+                            else Any().also {
+                                pendingControl = it
+                                controlId = next
+                                auto = if (json.opt("hid_auto_v") == 1L) HidAuto() else null
+                            }
                         }
                         if (ticket != null) post {
                             if (awaitingControl(ticket)) onControlRequest?.invoke(ticket) ?: control(false, "denied", ticket)

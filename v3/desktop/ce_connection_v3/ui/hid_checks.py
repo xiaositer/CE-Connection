@@ -177,6 +177,37 @@ class InputChecks(unittest.TestCase):
         self.assertFalse(v.control_allowed)
         self.assertFalse(d.buttons)
 
+    def test_auto_focus_and_exit(self):
+        v=self.view
+        d=v.display
+        v.session.set_control_enabled.return_value=1
+        v.control.setChecked(True)
+        d.show()
+        d.activateWindow()
+        self.app.processEvents()
+        v.focus_deadline=float('inf')
+        v.focus_control()
+        v.handle_event(NS(kind='hid_progress',metadata=dict(control_id=1,hid_step=0)))
+        v.session.confirm_hid_focus.assert_called_once_with(1,0)
+        v.mouse(100,100,1,0)
+        v.keyboard(1,(4,))
+        v.session.mouse_report.assert_not_called()
+        v.session.keyboard_report.assert_not_called()
+        d.keyPressEvent(NS(key=lambda:Qt.Key.Key_F8.value,isAutoRepeat=lambda:False,accept=lambda:None))
+        self.assertIsNone(v.auto_step)
+        self.assertFalse(v.control_allowed)
+        v.session.release_inputs.assert_called_once()
+
+    def test_auto_requires_focus(self):
+        v=self.view
+        v.session.set_control_enabled.return_value=1
+        v.control.setChecked(True)
+        v.control_allowed=True
+        v.display.hasFocus=lambda:False
+        v.handle_event(NS(kind='hid_progress',metadata=dict(control_id=1,hid_step=0)))
+        v.session.confirm_hid_focus.assert_not_called()
+        v.session.release_inputs.assert_called_once()
+
     def test_combo_repeat(self):
         d=self.display
         d.enable_input(True)

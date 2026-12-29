@@ -20,6 +20,7 @@ from .usb import AccessoryIdentity, BulkTransport, DeviceSelector
 from .tls import BioTLS
 from .phone_quality import parse_phone_quality, chart_fields
 from .hid import HidDevices, keyboard_bytes, mouse_bytes
+from .hid_auto import AutoCheck
 
 
 def _release_after_read(reader_thread, bulk):
@@ -136,6 +137,7 @@ class AoaSession:
         self._bulk = self._hid = None
         self._input_commands = queue.Queue(maxsize=32)
         self._control_id = 0
+        self._auto = None
         self._last_buttons = 0
         self._motion = None
         self._input_release = threading.Event()
@@ -502,12 +504,14 @@ class AoaSession:
         data = keyboard_bytes(modifiers,keys)
         with self._lock:
             self._require_control('aoa_keyboard')
+            if self._auto is not None:return
             self._queue_input('keyboard',data)
 
     def mouse_report(self, x, y, buttons=0, wheel=0):
         data = mouse_bytes(x,y,buttons,wheel)
         with self._lock:
             self._require_control('aoa_mouse')
+            if self._auto is not None:return
             self._queue_input('mouse',data)
 
     def input_keepalive(self):
@@ -525,6 +529,40 @@ class AoaSession:
             self._control_requested = False
             self._input_release.set()
 
+    def confirm_hid_focus(self, control_id, step):
+        """Only the UI thread can confirm an active, focused display for this step."""
+        with self._lock:
+            if (self._auto is not None and self._control_id==control_id
+                    and self._auto.step==step and self._auto_valid()):
+                self._auto.focused=True
+
+    def _auto_valid(self):
+        now=time.monotonic()
+        return (self._auto is not None and not self._auto.expired(now)
+                and self._remote_control and self._control_requested and self._granted
+                and self._state=='streaming' and not self._stop_requested and not self._quit.is_set()
+                and not self._input_release.is_set() and now<self._input_deadline
+                and {'aoa_mouse','aoa_keyboard'}.issubset(self._control_caps))
+
+    def _abort_auto(self,cause):
+        self._disable_control('stopped',hid_result=3,hid_steps=max(0,self._auto.step),hid_cause=cause)
+        self._send(15,dict(session_id=self._peer.session_id,enabled=False))
+
+    def _auto_signal(self,signal):
+        with self._lock:
+            if self._auto is None:
+                self._auto=AutoCheck()
+                self._clear_inputs()
+            check=self._auto
+            previous=check.step
+            valid=self._auto_valid() and check.accept(signal,self._control_id,time.monotonic())
+        if not valid:
+            self._abort_auto(check.expired(time.monotonic()) or 11)
+        elif check.step!=previous:
+            self._event('hid_progress',control_id=self._control_id,hid_step=check.step)
+            self._send(15,dict(session_id=self._peer.session_id,enabled=True,
+                               control_id=self._control_id,hid_auto_nonce=check.nonce))
+
     def _control_state(self,obj):
         if type(obj.get('enabled')) is not bool or obj.get('reason') not in ('user','denied','locked','stopped'):
             raise NetworkError('bad_frame')
@@ -532,6 +570,12 @@ class AoaSession:
         number=obj.get('control_id')
         matched=type(number) is int and number==self._control_id and self._control_requested and not self._input_release.is_set()
         if obj['enabled']:
+            if 'hid_auto' in obj:
+                if matched and self._remote_control and obj['reason']=='user':
+                    self._auto_signal(obj['hid_auto'])
+                elif self._auto is not None:
+                    self._abort_auto(11)
+                return
             if not matched or self._remote_control:return
             if obj['reason']!='user' or not self._granted or self._state!='streaming':
                 raise NetworkError('bad_state')
@@ -546,14 +590,23 @@ class AoaSession:
         if (matched and self._remote_control and self._granted and self._state=='streaming'
                 and time.monotonic()<self._input_deadline and not self._input_release.is_set()
                 and obj['reason']=='user' and type(test) is dict
-                and test.keys()=={'v','steps','result'} and all(type(n) is int for n in test.values())
+                and test.keys() in ({'v','steps','result'},{'v','steps','result','cause'})
+                and all(type(n) is int for n in test.values())
+                and 0<=test.get('cause',0)<=10
                 and test['v']==1 and 0<=test['steps']<=5 and test['result'] in (1,2,3)
-                and (test['result']==1)==(test['steps']==5)):
+                and (test['result']==1)==(test['steps']==5)
+                and ('cause' not in test or (test['result']==1)==(test['cause']==0))
+                and (test['result']!=1 or (self._auto is None and 'cause' not in test)
+                     or (self._auto_valid() and self._auto.step==4 and self._auto.sent))):
             result=dict(hid_result=test['result'],hid_steps=test['steps'])
+            if 'cause' in test:result['hid_cause']=test['cause']
         self._disable_control(obj['reason'],**result)
 
     def _disable_control(self, reason, **summary):
         with self._lock:
+            if self._auto is not None and not summary:
+                summary=dict(hid_result=2,hid_steps=max(0,self._auto.step),hid_cause=3)
+            self._auto=None
             changed = self._control_requested or self._remote_control or self._enable_queued or bool(self._hid and self._hid.registered)
             self._control_requested = self._remote_control = False
             self._enable_queued = self._disable_needed = False
@@ -568,6 +621,11 @@ class AoaSession:
             self._event('control',enabled=False,reason=reason,control_id=control_id,**summary)
 
     def _control_tick(self):
+        if self._auto is not None and not self._input_release.is_set():
+            if not self._auto_valid():
+                self._abort_auto(self._auto.expired(time.monotonic()) or 3)
+                return
+            self._auto.perform(self._hid,self._auto_valid)
         if self._input_release.is_set() or (self._remote_control and time.monotonic()>=self._input_deadline):
             with self._lock:
                 notify = self._disable_needed or self._control_requested or self._remote_control or bool(self._hid and self._hid.registered)
@@ -591,7 +649,7 @@ class AoaSession:
                         continue
                     self._control_requested = True
                     self._remote_control = False
-                self._send(15,dict(session_id=self._peer.session_id,enabled=True,control_id=data))
+                self._send(15,dict(session_id=self._peer.session_id,enabled=True,control_id=data,hid_auto_v=1))
             elif self._control_requested and self._remote_control and self._granted and self._state=='streaming':
                 if kind=='keyboard' and 'aoa_keyboard' in self._control_caps:
                     self._hid.keyboard(data)
@@ -771,6 +829,7 @@ class AoaSession:
                 self._videos.clear()
                 self._peer = None
                 self._control_requested = self._remote_control = False
+                self._auto = None
             self._clear_inputs()
             diagnostics = dict(diagnostics, accessory_verified=verified,
                 authenticated=authenticated, reconnect_eligible=eligible,
@@ -842,6 +901,8 @@ class AoaSession:
                         self._set_state('awaiting_projection')
                         self._phase = 'awaiting_projection'
             try:
+                # Only the TLS owner polls faster. Keep the USB reader and write timeout unchanged.
+                self._socket.settimeout(.008 if self._remote_control else .1)
                 chunk = self._socket.recv(65536)
                 if not chunk:
                     self._failure_point = 'peer_eof'

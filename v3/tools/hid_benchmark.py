@@ -28,7 +28,7 @@ class VirtualUSB:
         return len(data)
 
 
-class OfflineHid(unittest.TestCase):
+class VirtualSession(unittest.TestCase):
     def setUp(self):
         self.app=QApplication.instance() or QApplication([])
         self.view=v=AoaWindow()
@@ -56,7 +56,7 @@ class OfflineHid(unittest.TestCase):
         self.app.processEvents()
         v.control.setChecked(True)
         s._control_tick()
-        s._send.assert_called_once_with(15,dict(session_id='offline',enabled=True,control_id=1))
+        s._send.assert_called_once_with(15,dict(session_id='offline',enabled=True,control_id=1,hid_auto_v=1))
         s._control_state(dict(enabled=True,control_id=2,reason='user'))
         self.assertFalse(self.usb.calls)
         s._control_state(dict(enabled=True,control_id=1,reason='user'))
@@ -69,6 +69,8 @@ class OfflineHid(unittest.TestCase):
         self.view.close_ready=True
         self.view.close()
 
+
+class OfflineHid(VirtualSession):
     def test_virtual_usb(self):
         d,s=self.view.display,self.view.session
         left=Qt.MouseButton.LeftButton

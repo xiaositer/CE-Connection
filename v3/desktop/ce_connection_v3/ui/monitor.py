@@ -57,7 +57,7 @@ def safe_fields(data, codes=()):
         value=data.get(key)
         if type(value) is int and 0<=value<=bound:
             fields[key]=value
-    for key,bound in (('hid_result',3),('hid_steps',5)):
+    for key,bound in (('hid_result',3),('hid_steps',5),('hid_step',4),('hid_cause',12)):
         value=data.get(key)
         if type(value) is int and 0<=value<=bound:fields[key]=value
     for key in ('resources_released', 'peer_resources_released',
@@ -91,7 +91,7 @@ class Monitor:
             self.pending.put_nowait(item)
 
     def record(self, kind, data):
-        if type(kind) is not str or kind not in ('sample','error','stopped','segment','hid_test'):
+        if type(kind) is not str or kind not in ('sample','error','stopped','segment','hid_test','hid_progress'):
             return
         row = dict(kind=kind,t_ms=time.monotonic_ns()//1_000_000,**safe_fields(data,self.codes))
         line=(json.dumps(row,separators=(',',':'))+'\n').encode('ascii')
@@ -124,7 +124,7 @@ class Monitor:
                     epoch=session
                 row=json.loads(line)
                 try:
-                    if row['kind']!='hid_test':self._report(self.chart.accept(row))
+                    if row['kind'] not in ('hid_test','hid_progress'):self._report(self.chart.accept(row))
                 except (KeyError,TypeError,ValueError,ArithmeticError,AttributeError,IndexError):
                     self.failed=True
                     self.chart=ChartReport()
