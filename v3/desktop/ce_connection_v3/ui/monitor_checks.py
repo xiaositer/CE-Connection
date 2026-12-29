@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from .monitor import Monitor, safe_fields
+from .quality import BUILD
 
 
 class MonitorTests(unittest.TestCase):
@@ -13,7 +14,7 @@ class MonitorTests(unittest.TestCase):
         step=0 if elapsed<6000 else 1+(elapsed-6000)//12000
         row=dict.fromkeys(PROFILE,1)
         row.update(dict.fromkeys(COUNTERS,second))
-        row.update(kind='sample',quality_build=2109,authenticated=1,t_ms=second*1000,run_ms=second*1000,
+        row.update(kind='sample',quality_build=BUILD,authenticated=1,t_ms=second*1000,run_ms=second*1000,
                    phone_seq=second//2+1,rx_pong=second//2,phone_age_ms=second%2*1000,
                    chart_v=1,chart_id=1,chart_step=step,chart_ms=elapsed,private='SECRET')
         return row

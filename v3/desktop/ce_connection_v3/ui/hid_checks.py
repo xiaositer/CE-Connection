@@ -113,6 +113,7 @@ class InputChecks(unittest.TestCase):
         middle=self.event(100,50)
         middle.button=lambda:Qt.MouseButton.MiddleButton
         d.mousePressEvent(middle)
+        d.keyPressEvent(NS(key=lambda:ord('A'),isAutoRepeat=lambda:False,accept=lambda:None))
         d.mouseMoveEvent(self.event(-500,-500))
         self.assertEqual(d.view_metrics(),dict(pixel_view=1,crop_x=151,crop_y=276))
         d.wheelEvent(middle)
@@ -151,6 +152,68 @@ class InputChecks(unittest.TestCase):
         v.handle_event(NS(kind='control',metadata=dict(enabled=True)))
         self.assertFalse(self.display.input_enabled)
         v.session.release_inputs.assert_called_once()
+
+    def test_grant_number_and_activation_click(self):
+        v=self.view
+        d=self.display
+        v.session.set_control_enabled.side_effect=[1,2]
+        v.control.setChecked(True)
+        v.control.setChecked(False)
+        v.control.setChecked(True)
+        v.handle_event(NS(kind='control',metadata=dict(enabled=True,control_id=1)))
+        self.assertFalse(d.input_enabled)
+        self.assertEqual(v.control_id,2)
+        self.assertTrue(v.control.isChecked())
+        v.focus_deadline=float('inf')
+        d.isActiveWindow=lambda:True
+        d.focusInEvent(QFocusEvent(QEvent.Type.FocusIn,Qt.FocusReason.MouseFocusReason))
+        self.assertTrue(d.input_enabled)
+        d.mousePressEvent(self.event(80,10))
+        d.mouseReleaseEvent(self.event(80,10))
+        v.session.mouse_report.assert_not_called()
+        d.mousePressEvent(self.event(80,10))
+        v.session.mouse_report.assert_called_once()
+        d.keyPressEvent(NS(key=lambda:Qt.Key.Key_F8.value,isAutoRepeat=lambda:False,accept=lambda:None))
+        self.assertFalse(v.control_allowed)
+        self.assertFalse(d.buttons)
+
+    def test_combo_repeat(self):
+        d=self.display
+        d.enable_input(True)
+        self.view.control_allowed=True
+        for k,down,repeat in [(Qt.Key.Key_Control.value,True,False),(65,True,False),
+                              (65,True,True),(65,False,False),(Qt.Key.Key_Control.value,False,False)]:
+            d.key_event(NS(key=lambda:k,isAutoRepeat=lambda:repeat,accept=lambda:None),down)
+        self.assertEqual([c.args for c in self.view.session.keyboard_report.call_args_list],
+                         [(1,()),(1,(4,)),(1,()),(0,())])
+
+    def test_real_activation_click(self):
+        from PySide6.QtTest import QTest
+        d=self.display
+        del d.hasFocus
+        d.show()
+        d.activateWindow()
+        self.app.processEvents()
+        d.clearFocus()
+        self.view.control.setChecked(True)
+        self.view.focus_deadline=float('inf')
+        QTest.mouseClick(d,Qt.MouseButton.LeftButton,pos=QPoint(70,45))
+        self.assertTrue(d.input_enabled)
+        self.view.session.mouse_report.assert_not_called()
+        QTest.mouseClick(d,Qt.MouseButton.LeftButton,pos=QPoint(70,45))
+        self.assertEqual(self.view.session.mouse_report.call_count,2)
+
+    def test_native_activation_click(self):
+        d=self.display
+        self.view.control.setChecked(True)
+        self.view.focus_deadline=float('inf')
+        d.isActiveWindow=lambda:True
+        d.focusInEvent(QFocusEvent(QEvent.Type.FocusIn,Qt.FocusReason.ActiveWindowFocusReason))
+        d.mousePressEvent(self.event(80,10))
+        d.mouseReleaseEvent(self.event(80,10))
+        self.view.session.mouse_report.assert_not_called()
+        d.mousePressEvent(self.event(80,10))
+        self.view.session.mouse_report.assert_called_once()
 
     def test_drag_letterbox_wheel_and_focus(self):
         d = self.display

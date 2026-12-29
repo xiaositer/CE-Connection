@@ -135,6 +135,9 @@ class AoaSession:
         self._socket = self._thread = None
         self._bulk = self._hid = None
         self._input_commands = queue.Queue(maxsize=32)
+        self._control_id = 0
+        self._last_buttons = 0
+        self._motion = None
         self._input_release = threading.Event()
         self._control_requested = self._remote_control = False
         self._enable_queued = self._disable_needed = False
@@ -443,6 +446,8 @@ class AoaSession:
         self._socket.settimeout(.1)
 
     def _clear_inputs(self):
+        self._motion = None
+        self._last_buttons = 0
         while True:
             try:
                 self._input_commands.get_nowait()
@@ -450,8 +455,16 @@ class AoaSession:
                 return
 
     def _queue_input(self, kind, data):
+        # The producer and dequeue both hold _lock. Never move a button edge.
+        motion = kind=='mouse' and data[0]==self._last_buttons and not data[-1]
+        if motion and self._motion is not None:
+            self._motion[1]=data
+            return
+        item=[kind,data,time.monotonic_ns()]
         try:
-            self._input_commands.put_nowait((kind,data,time.monotonic_ns()))
+            self._input_commands.put_nowait(item)
+            self._motion=item if motion else None
+            if kind=='mouse':self._last_buttons=data[0]
         except queue.Full:
             self.release_inputs()
             raise NetworkError('busy') from None
@@ -463,13 +476,15 @@ class AoaSession:
             with self._lock:
                 if self._state!='streaming' or not self._peer or not self._granted or not self._control_caps:
                     raise NetworkError('control_disabled')
-                if self._control_requested or self._remote_control or self._enable_queued:
-                    return
                 if self._input_release.is_set():
                     raise NetworkError('busy')
+                if self._control_requested or self._remote_control or self._enable_queued:
+                    return self._control_id
+                self._control_id += 1
                 self._enable_queued = True
                 try:
-                    self._queue_input('enable',True)
+                    self._queue_input('enable',self._control_id)
+                    return self._control_id
                 except Exception:
                     self._enable_queued = False
                     raise
@@ -485,17 +500,19 @@ class AoaSession:
 
     def keyboard_report(self, modifiers, keys):
         data = keyboard_bytes(modifiers,keys)
-        self._require_control('aoa_keyboard')
-        self._queue_input('keyboard',data)
+        with self._lock:
+            self._require_control('aoa_keyboard')
+            self._queue_input('keyboard',data)
 
     def mouse_report(self, x, y, buttons=0, wheel=0):
         data = mouse_bytes(x,y,buttons,wheel)
-        self._require_control('aoa_mouse')
-        self._queue_input('mouse',data)
+        with self._lock:
+            self._require_control('aoa_mouse')
+            self._queue_input('mouse',data)
 
     def input_keepalive(self):
         with self._lock:
-            if not self._control_requested or not self._remote_control:
+            if not self._control_requested or not self._remote_control or time.monotonic()>=self._input_deadline:
                 raise NetworkError('control_disabled')
             self._input_deadline = time.monotonic()+2
 
@@ -508,19 +525,47 @@ class AoaSession:
             self._control_requested = False
             self._input_release.set()
 
-    def _disable_control(self, reason):
+    def _control_state(self,obj):
+        if type(obj.get('enabled')) is not bool or obj.get('reason') not in ('user','denied','locked','stopped'):
+            raise NetworkError('bad_frame')
+        if self._stop_requested:return
+        number=obj.get('control_id')
+        matched=type(number) is int and number==self._control_id and self._control_requested and not self._input_release.is_set()
+        if obj['enabled']:
+            if not matched or self._remote_control:return
+            if obj['reason']!='user' or not self._granted or self._state!='streaming':
+                raise NetworkError('bad_state')
+            self._remote_control = True
+            self._hid.enable(self._control_caps)
+            self._input_deadline = time.monotonic()+2
+            self._event('control',enabled=True,reason='user',control_id=self._control_id)
+            return
+        if type(number) is int and number<self._control_id and not self._remote_control:return
+        result={}
+        test=obj.get('hid_test')
+        if (matched and self._remote_control and self._granted and self._state=='streaming'
+                and time.monotonic()<self._input_deadline and not self._input_release.is_set()
+                and obj['reason']=='user' and type(test) is dict
+                and test.keys()=={'v','steps','result'} and all(type(n) is int for n in test.values())
+                and test['v']==1 and 0<=test['steps']<=5 and test['result'] in (1,2,3)
+                and (test['result']==1)==(test['steps']==5)):
+            result=dict(hid_result=test['result'],hid_steps=test['steps'])
+        self._disable_control(obj['reason'],**result)
+
+    def _disable_control(self, reason, **summary):
         with self._lock:
             changed = self._control_requested or self._remote_control or self._enable_queued or bool(self._hid and self._hid.registered)
             self._control_requested = self._remote_control = False
             self._enable_queued = self._disable_needed = False
             self._input_release.clear()
-        self._clear_inputs()
+            self._clear_inputs()
+            control_id=self._control_id
         errors = self._hid.disable() if self._hid else ()
         if errors:
             self._cleanup_failed = True
             self._event('error',code='hid_release_failed')
         if changed or errors:
-            self._event('control',enabled=False,reason=reason)
+            self._event('control',enabled=False,reason=reason,control_id=control_id,**summary)
 
     def _control_tick(self):
         if self._input_release.is_set() or (self._remote_control and time.monotonic()>=self._input_deadline):
@@ -531,7 +576,11 @@ class AoaSession:
                 self._send(15,dict(session_id=self._peer.session_id,enabled=False))
         for _ in range(8):
             try:
-                kind,data,queued = self._input_commands.get_nowait()
+                with self._lock:
+                    if self._input_release.is_set():break
+                    item=self._input_commands.get_nowait()
+                    if item is self._motion:self._motion=None
+                    kind,data,queued=item
                 self._io_metrics['control_wait_ms'] = (time.monotonic_ns()-queued)//1000000
             except queue.Empty:
                 break
@@ -542,13 +591,12 @@ class AoaSession:
                         continue
                     self._control_requested = True
                     self._remote_control = False
-                self._send(15,dict(session_id=self._peer.session_id,enabled=True))
+                self._send(15,dict(session_id=self._peer.session_id,enabled=True,control_id=data))
             elif self._control_requested and self._remote_control and self._granted and self._state=='streaming':
                 if kind=='keyboard' and 'aoa_keyboard' in self._control_caps:
                     self._hid.keyboard(data)
                 elif kind=='mouse' and 'aoa_mouse' in self._control_caps:
                     self._hid.mouse(data)
-                self._input_deadline = time.monotonic()+2
 
     def _drain_reconnect(self):
         # Only before publishing pairing material. Never classify/discard TLS records.
@@ -845,14 +893,15 @@ class AoaSession:
                             or any(c not in ('aoa_keyboard','aoa_mouse') for c in caps)
                             or len(set(caps))!=len(caps) or obj.get('channel_id')!=self._channel_id):
                         raise NetworkError('version')
-                    self._control_caps = caps if self._bulk.protocol_version>=2 else []
+                    numbered=type(obj.get('control_v')) is int and obj['control_v']==1
+                    self._control_caps = caps if numbered and self._bulk.protocol_version>=2 else []
                     instance = valid_uuid(obj['app_instance_id'])
                     app_version = obj['app_version']
                     if not isinstance(app_version, str):
                         raise NetworkError('bad_frame')
                     self._chart_version=2 if type(obj.get('chart_v')) is int and obj['chart_v']==2 else 1
                     self._send(2, dict(version='3.0-AOA-M1', server_id=self._server_id, auth_method='one_time_token',
-                                       max_json_bytes=16384, max_video_bytes=4194304, heartbeat_ms=2000, queue_v=1, chart_v=self._chart_version))
+                                       max_json_bytes=16384, max_video_bytes=4194304, heartbeat_ms=2000, queue_v=1, chart_v=self._chart_version, control_v=1))
                     if not incoming:
                         read_deadline = time.monotonic() + 5
                     stage = 'auth'
@@ -910,19 +959,7 @@ class AoaSession:
                         self._record_error(obj['code'], origin='peer', fatal=obj['fatal'])
                         return
                     elif kind == 16:
-                        if type(obj.get('enabled')) is not bool or obj.get('reason') not in ('user','denied','locked','stopped'):
-                            raise NetworkError('bad_frame')
-                        if self._stop_requested:
-                            continue
-                        if obj['enabled']:
-                            if obj['reason']!='user' or not self._granted or self._state!='streaming' or not self._control_requested:
-                                raise NetworkError('bad_state')
-                            self._remote_control = True
-                            self._hid.enable(self._control_caps)
-                            self._input_deadline = time.monotonic()+2
-                            self._event('control',enabled=True,reason='user')
-                        else:
-                            self._disable_control(obj['reason'])
+                        self._control_state(obj)
                     elif kind == 5:
                         if obj.get('control_capabilities') != self._control_caps or obj.get('accessibility_enabled') is not False or any(type(obj.get(k)) is not bool for k in ('projection_granted', 'accessibility_enabled', 'user_control_enabled')):
                             raise NetworkError('bad_frame')

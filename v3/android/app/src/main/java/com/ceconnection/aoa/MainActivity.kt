@@ -30,6 +30,8 @@ class MainActivity : Activity() {
     private var foreground = false
     private var permissionPending = false
     private var dialog: AlertDialog? = null
+    private var controlPrompt: AlertDialog? = null
+    private var controlTicket: Any? = null
     private val usbPermission = "com.ceconnection.aoa.USB_PERMISSION"
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -47,8 +49,10 @@ class MainActivity : Activity() {
     private val expiry = object : Runnable {
         override fun run() {
             val p = pairing
+            controlTicket?.let { if (client?.awaitingControl(it) != true) controlPrompt?.dismiss() }
             if (foreground) diagnostics.text = "最近采集：${ExitHistory.latest(this@MainActivity)}\n" +
                 "上次进程退出：$previousExit（可能与采集无关）\n" +
+                "键鼠控制：" + (if (client?.controlActive == true) "已开启，电脑按 F8 退出" else "未开启") + "\n" +
                 (client ?: ActiveConnection.client)?.summary().orEmpty()
             if (p != null && !p.validNow()) { dialog?.dismiss(); dialog = null; clearPairing(); show("二维码已过期，请在电脑刷新") }
             main.postDelayed(this, 1000)
@@ -73,6 +77,12 @@ class MainActivity : Activity() {
         button("高级手动配置") { manual() }
         button("手动申请屏幕共享") { requestProjection(manual = true) }
         button("关闭本次控制") { client?.control(false, "user"); show("已关闭本次控制") }
+        button("键鼠实测（需先授权）") {
+            val current = client
+            if (foreground && current === ActiveConnection.client && current?.controlActive == true)
+                startActivity(Intent(this, HidCheckActivity::class.java))
+            else show("请先在电脑勾选键鼠控制，在手机允许并保持投屏窗口聚焦")
+        }
         button("停止并断开") { end("已停止，需重新配对") }
         button("打开清晰度测试图") {
             val owner = client
@@ -179,13 +189,27 @@ class MainActivity : Activity() {
                 else c.released(reason, true)
             }
         }
-        c.onControlRequest = {
-            if (!foreground || isFinishing || isDestroyed) c.control(false, "denied")
-            else dialog = AlertDialog.Builder(this).setTitle("允许本次电脑控制？")
+        c.onControlRequest = { ticket ->
+            fun eligible() = foreground && !isFinishing && !isDestroyed && client === c &&
+                ActiveConnection.client === c && c.awaitingControl(ticket) &&
+                !getSystemService(KeyguardManager::class.java).isKeyguardLocked &&
+                getSystemService(PowerManager::class.java).isInteractive
+            controlPrompt?.dismiss()
+            if (!eligible()) c.control(false, "denied", ticket)
+            else {
+                controlTicket = ticket
+                controlPrompt = AlertDialog.Builder(this).setTitle("允许本次电脑控制？")
                 .setMessage("允许这次已配对连接通过 USB 键盘和鼠标操作手机。锁屏、停止或断开后结束。")
-                .setNegativeButton("拒绝") { _, _ -> c.control(false, "denied") }
-                .setOnCancelListener { c.control(false, "denied") }
-                .setPositiveButton("本次允许") { _, _ -> c.control(true, "user") }.show()
+                .setNegativeButton("拒绝") { _, _ -> c.control(false, "denied", ticket) }
+                .setOnCancelListener { c.control(false, "denied", ticket) }
+                .setPositiveButton("本次允许") { _, _ ->
+                    val grant = eligible()
+                    c.control(grant, if (grant) "user" else "denied", ticket)
+                }.show()
+                controlPrompt?.setOnDismissListener {
+                    if (controlTicket === ticket) { controlTicket = null; controlPrompt = null }
+                }
+            }
         }
         if (runCatching { a.serial == p.channel }.getOrDefault(false).not()) { c.close(); clearPairing(); show("USB 配件标识与二维码不符，请重新配对"); return }
         val token = p.consumeToken(); val pin = p.pin; val channel = p.channel
@@ -250,7 +274,12 @@ class MainActivity : Activity() {
         outState.putInt("lastRequest", projectionPrompt.requestCode)
         super.onSaveInstanceState(outState)
     }
-    override fun onPause() { foreground = false; super.onPause() }
+    override fun onPause() {
+        foreground = false
+        controlTicket?.let { client?.control(false, "denied", it) }
+        controlPrompt?.dismiss()
+        super.onPause()
+    }
     override fun onStop() {
         foreground = false
         pendingGrant = null

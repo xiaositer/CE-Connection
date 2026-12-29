@@ -1,4 +1,5 @@
 """Qt input intent collection. USB HID report encoding belongs to the core."""
+import time
 from PySide6.QtCore import Qt, Signal, QEvent, QPointF, QSize
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QLabel
@@ -11,6 +12,7 @@ class VideoDisplay(QLabel):
     mouse_report = Signal(int, int, int, int)
     input_error = Signal()
     release_requested = Signal()
+    focused = Signal()
 
     def __init__(self):
         super().__init__('等待已认证的手机屏幕画面')
@@ -18,6 +20,8 @@ class VideoDisplay(QLabel):
         self.input_enabled = False
         self.pixel_view = False
         self._pan_held = False
+        self._activation_press = False
+        self._activation_until = 0
         self._offset = (0,0)
         self._drag = None
         self.modifiers = 0
@@ -32,7 +36,7 @@ class VideoDisplay(QLabel):
         self.resize(600, 800)
 
     def _title(self):
-        control = '绝对 HID 游标/键盘（精度未验证）' if self.input_enabled else '只投屏'
+        control = '键鼠控制中 · F8 退出' if self.input_enabled else '只投屏'
         view = '1:1 · 中键拖动 · F9 适应窗口' if self.pixel_view else '适应窗口 · F9 原像素 1:1'
         self.setWindowTitle(f'{view} · {control} · CE-Connection AOA v3')
 
@@ -76,6 +80,7 @@ class VideoDisplay(QLabel):
         return self._rendered if self._rendered is not None else super().pixmap()
 
     def resizeEvent(self,event):
+        if self.input_enabled:self.release_all()
         super().resizeEvent(event)
         self._drag = None
         self._rescale()
@@ -83,6 +88,7 @@ class VideoDisplay(QLabel):
     def event(self,event):
         result=super().event(event)
         if event.type()==QEvent.Type.DevicePixelRatioChange:
+            if self.input_enabled:self.release_all()
             self._drag = None
             self._rescale()
         return result
@@ -132,6 +138,8 @@ class VideoDisplay(QLabel):
 
     def enable_input(self, enabled):
         if not enabled:
+            self._activation_press = False
+            self._activation_until = 0
             self.release_all()
         self.input_enabled = bool(enabled)
         self._title()
@@ -173,13 +181,20 @@ class VideoDisplay(QLabel):
                 Qt.Key.Key_Apostrophe.value:0x34, Qt.Key.Key_QuoteLeft.value:0x35,
                 Qt.Key.Key_Comma.value:0x36, Qt.Key.Key_Period.value:0x37,
                 Qt.Key.Key_Slash.value:0x38, Qt.Key.Key_CapsLock.value:0x39,
-                Qt.Key.Key_Home.value:0x4a, Qt.Key.Key_End.value:0x4d,
+                Qt.Key.Key_Insert.value:0x49, Qt.Key.Key_Home.value:0x4a, Qt.Key.Key_End.value:0x4d,
                 Qt.Key.Key_PageUp.value:0x4b, Qt.Key.Key_PageDown.value:0x4e}.get(key)
 
     def key_event(self, event, pressed):
+        if event.key()==Qt.Key.Key_F8.value:
+            if pressed and not event.isAutoRepeat():self.release_requested.emit()
+            event.accept()
+            return
         if event.key()==Qt.Key.Key_F9.value:
             if pressed and not event.isAutoRepeat() and self._source is not None:
                 self.set_pixel_view(not self.pixel_view)
+            event.accept()
+            return
+        if self._pan_held:
             event.accept()
             return
         if not self.input_enabled or not self.hasFocus():
@@ -248,7 +263,13 @@ class VideoDisplay(QLabel):
         event.accept()
 
     def mousePressEvent(self, event):
+        was_enabled=self.input_enabled
         self.setFocus()
+        if self._activation_press or time.monotonic()<self._activation_until or (not was_enabled and self.input_enabled):
+            self._activation_press=False
+            self._activation_until=0
+            event.accept()
+            return
         self.mouse_button(event, True)
 
     def mouseDoubleClickEvent(self, event):
@@ -314,6 +335,16 @@ class VideoDisplay(QLabel):
             event.accept()
         else:
             event.ignore()
+
+    def focusInEvent(self,event):
+        super().focusInEvent(event)
+        before=self.input_enabled
+        self.focused.emit()
+        self._activation_press=(not before and self.input_enabled and
+                                event.reason()==Qt.FocusReason.MouseFocusReason)
+        if not before and self.input_enabled and event.reason()==Qt.FocusReason.ActiveWindowFocusReason:
+            # Native activation may precede the triggering press on Windows.
+            self._activation_until=time.monotonic()+.15
 
     def focusOutEvent(self, event):
         self._drag = None

@@ -59,6 +59,10 @@ code13 HELLO 可选整数 chart_v=2，2109 仅对该能力确认 HELLO_ACK chart
 
 ## HID安全与Python API（UI合同）
 
+code15 仅在本地 HID 测试结束的 16 号禁用报告可附带 hid_test 数值摘要，2111 核对授权编号后使用；任何异常摘要不妨碍撤权。详见 v3-hid-benchmark.md。
+
+2110/code14 起 HELLO/HELLO_ACK 双方声明整数 control_v=1 才能授权，旧端继续投屏。15 号启用携带递增 control_id（1..2147483647），16 号允许必须原样回送，取消立即本地失效。set_control_enabled(True) 返回编号，control 事件新增 control_id，详见 v3-hid-control.md。
+
 AOA2 endpoint0请求54注册、56描述符、57报告、55注销；键盘ID1为8字节boot报告，鼠标ID2为6字节（buttons uint8、x/y little-endian uint16绝对0..32767、wheel signed int8）。最多6个非modifier键（usage4..231），modifier0..255；不支持任意Unicode。鼠标8按钮，wheel -127..127。UI按完整画面/有效rect映射，不能重复旋转。手机实际支持/IME行为未实测。
 
 有效配对+streaming+共享有效+本次PC显式启用+手机STATUS/CONTROL_STATE许可+AOA2+协商cap才注册/发送HID。协议认证控制与硬件HID不共用密钥，但本机实现不能绕过门禁；拒绝任何其他session/设备复用。GUI失焦立即`release_inputs()`，持键期间每250ms `input_keepalive()`；2秒无keepalive自动零报告/注销、关闭控制。断开/STOP/撤销/错误/close均尽力发送零报告再注销；USB已拔时物理释放依靠设备断开，不宣称写入成功。

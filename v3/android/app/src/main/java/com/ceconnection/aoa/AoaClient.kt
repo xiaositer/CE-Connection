@@ -115,8 +115,9 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.12-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.14-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("chart_v", 2)
+                    .put("control_v", 1)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
                 val hello = readMessage(2)
                 require(hello.getString("version") == "3.0-AOA-M1" && hello.getString("auth_method") == "one_time_token")
@@ -125,6 +126,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 V3Wire.integer(hello, "max_video_bytes", 4194304, 4194304)
                 V3Wire.integer(hello, "heartbeat_ms", 2000, 2000)
                 pressure.extended = hello.opt("queue_v") in listOf<Any>(1, 1L)
+                numberedControl = hello.opt("control_v") in listOf<Any>(1, 1L)
                 chartVersion = when (hello.opt("chart_v")) {
                     1, 1L -> 1
                     2, 2L -> 2
@@ -171,22 +173,33 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     @Volatile private var negotiated: Set<String> = emptySet()
     @Volatile private var projectionGranted = false
     @Volatile private var controlGranted = false
-    @Volatile private var controlRequestPending = false
-    @Volatile var onControlRequest: (() -> Unit)? = null
+    @Volatile private var pendingControl: Any? = null
+    private var numberedControl = false
+    private var controlId = 0
+    @Volatile var onControlRequest: ((Any) -> Unit)? = null
+    fun awaitingControl(ticket: Any) = pendingControl === ticket && isStreaming
+    val controlActive get() = controlGranted && isStreaming
     private fun capabilities() = JSONArray().put("aoa_keyboard").put("aoa_mouse")
-    fun control(enabled: Boolean, reason: String) {
+    fun activeGrant(): Int = synchronized(lock) { if (controlActive) controlId else 0 }
+    fun endCheck(id: Int, steps: Int, result: Int) = synchronized(lock) {
+        if (id > 0 && activeGrant() == id) control(false, "user", summary =
+            JSONObject().put("v",1).put("steps",steps).put("result",result))
+    }
+    fun control(enabled: Boolean, reason: String, ticket: Any? = null, summary: JSONObject? = null): Unit = synchronized(lock) {
+        if ((enabled || ticket != null) && (ticket == null || ticket !== pendingControl)) return@synchronized
         if (!authenticated || closed) { controlGranted = false; return }
-        val grant = enabled && controlRequestPending && projectionGranted && state == "streaming" && negotiated.isNotEmpty() && !stopping && !closed
+        val grant = enabled && isStreaming && negotiated.isNotEmpty()
         controlGranted = grant
-        controlRequestPending = false
-        sendJson(16, session().put("enabled", grant).put("reason", if (grant) "user" else reason))
+        pendingControl = null
+        sendJson(16, session().put("enabled", grant).put("reason", if (grant) "user" else reason)
+            .put("control_id", controlId).put("hid_test", summary))
         status(state, projectionGranted, "none")
     }
     private fun session() = JSONObject().put("session_id", sessionId)
     fun status(next: String, granted: Boolean, reason: String) {
         state = next
         projectionGranted = granted
-        if (!granted) controlGranted = false
+        if (!granted) { controlGranted = false; pendingControl = null }
         sendJson(5, session().put("state", next).put("projection_granted", granted)
             .put("accessibility_enabled", false).put("user_control_enabled", controlGranted)
             .put("control_capabilities", JSONArray(negotiated.toList())).put("reason", reason))
@@ -400,11 +413,18 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
             15 -> {
                 require(json.get("enabled") is Boolean)
                 if (json.getBoolean("enabled")) {
-                    if (state == "streaming" && negotiated.isNotEmpty()) {
-                        if (!controlRequestPending) { controlRequestPending = true; post { onControlRequest?.invoke() ?: control(false, "denied") } }
+                    if (numberedControl && isStreaming && negotiated.isNotEmpty()) {
+                        val next = V3Wire.integer(json, "control_id", 1, Int.MAX_VALUE)
+                        val ticket = synchronized(lock) {
+                            if (next <= controlId || pendingControl != null || controlGranted) null
+                            else Any().also { pendingControl = it; controlId = next }
+                        }
+                        if (ticket != null) post {
+                            if (awaitingControl(ticket)) onControlRequest?.invoke(ticket) ?: control(false, "denied", ticket)
+                        }
                     }
                     else control(false, "denied")
-                } else { controlRequestPending = false; control(false, "user") }
+                } else control(false, "user")
             }
             // PC cannot authoritatively report phone permission/status.
             else -> error("Unexpected message")
