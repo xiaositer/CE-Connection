@@ -1,6 +1,10 @@
 package com.ceconnection.aoa
 
 import android.app.Activity
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Gravity
@@ -12,43 +16,79 @@ import android.view.WindowManager
 import android.widget.TextView
 import kotlin.math.abs
 
-/** Receives real Android events only. Never injects or records input contents. */
+/** Consumes real Android events in this window only. Never injects or logs input. */
 class HidCheckActivity : Activity() {
-    private lateinit var panel: TextView
+    private inner class Panel : TextView(this@HidCheckActivity) {
+        private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(32, 180, 157)
+            style = Paint.Style.STROKE
+            strokeWidth = resources.displayMetrics.density * 3
+        }
+        private val trail = Path()
+        fun point(x: Float, y: Float) {
+            if (trail.isEmpty) {
+                trail.moveTo(x, y)
+                trail.lineTo(x + 0.1f, y)
+            } else trail.lineTo(x, y)
+            invalidate()
+        }
+        fun clearTrail() { trail.reset(); invalidate() }
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (!trail.isEmpty) {
+                canvas.drawPath(trail, ink)
+                canvas.drawCircle(pointerX, pointerY, ink.strokeWidth * (if (down) 6 else 4), ink)
+            }
+        }
+    }
+    private lateinit var panel: Panel
     private var owner: AoaClient? = null
     private var grant = 0
     private var running = false
     private var finger = false
-    private var steps = 0
+    private var step = 0
+    private var skip = 0
     private var down = false
     private var moved = false
-    private var misplaced = false
+    private var startX = 0f
+    private var startY = 0f
     private var since = 0L
     private var armedAt = -1L
     private var lastNonce = 0
     private var mouseId: Int? = null
-    private val prompts = listOf("左 Shift 按下与释放", "鼠标移动至中心", "中心单击", "向右拖动与释放", "滚轮向上")
-    private val reasons = listOf("全部通过", "已手动停止", "页面失焦", "授权或连接已结束", "未收到桌面验证",
-        "系统未识别外接键盘", "系统未识别外接鼠标", "收到外接触摸事件，非鼠标事件",
-        "未收到预期的外接输入", "指针未到达预期位置", "意外输入")
+    private var pointerX = 0f
+    private var pointerY = 0f
+    private var seenAt = -1L
+    private val report = HidReport()
+    private val prompts = listOf("左 Shift", "向右移动", "左键单击", "向右拖动", "滚轮向上")
+    private val reasons = listOf("通过", "手动停止", "页面失焦", "授权或连接结束", "桌面验证超时",
+        "无外接键盘", "无外接鼠标", "外接触摸源", "未收到预期输入", "指针轨迹异常", "意外输入",
+        "信号异常", "心跳中断", "未测", "跳过，未确认指针", "跳过，靠近边缘")
     private val watch = Runnable { pulse() }
     private val challenge: () -> Unit = { if (running) pulse() }
+    private val next = Runnable {
+        if (running && valid()) {
+            if (step == prompts.lastIndex) stopCheck(report.firstFailure)
+            else { step++; prompt() }
+        }
+    }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         owner = ActiveConnection.client
         grant = owner?.activeGrant() ?: 0
         if (state != null || owner?.supportsAuto(grant) != true || isInMultiWindowMode) {
-            if (grant != 0) owner?.endCheck(grant, 0, 2, 2)
+            if (grant != 0) owner?.endCheck(grant, report, 2)
             grant = 0
             owner = null
             finish()
             return
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        panel = TextView(this).apply {
+        panel = Panel().apply {
             gravity = Gravity.CENTER
             textSize = 18f
+            setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
             setPadding(28, 16, 28, 16)
             text = "键鼠自动测试\n\n电脑将自动发送左 Shift、移动、单击、拖动和滚轮。请勿操作键鼠或切换应用，已发出的系统输入可能落到其他窗口。\n\n保持投屏窗口聚焦，移除其他外接键鼠。\n\n用手指轻触此页允许本次测试\n再次轻触或按 F8 停止"
         }
@@ -59,30 +99,44 @@ class HidCheckActivity : Activity() {
         if (grant == 0) return false
         if (!hasWindowFocus() || isFinishing || isInMultiWindowMode) { stopCheck(2); return false }
         if (ActiveConnection.client !== owner || owner?.activeGrant() != grant) { stopCheck(3); return false }
-        if (running && SystemClock.uptimeMillis() - since >= 4000) {
-            val source = if (steps == 0) InputDevice.SOURCE_KEYBOARD else InputDevice.SOURCE_MOUSE
-            val found = InputDevice.getDeviceIds().any { id ->
-                InputDevice.getDevice(id)?.let { it.isExternal && !it.isVirtual && it.supportsSource(source) } == true
-            }
-            stopCheck(when {
-                armedAt < 0 -> 4
-                misplaced -> 9
-                !found -> if (steps == 0) 5 else 6
-                else -> 8
-            })
-            return false
-        }
         return true
+    }
+
+    private fun timeout() {
+        if (armedAt < 0) { stopCheck(4); return }
+        val source = if (step == 0) InputDevice.SOURCE_KEYBOARD else InputDevice.SOURCE_MOUSE
+        val found = InputDevice.getDeviceIds().any { id ->
+            InputDevice.getDevice(id)?.let { it.isExternal && !it.isVirtual && it.supportsSource(source) } == true
+        }
+        // Never start another action with a key or button still held.
+        if (down) stopCheck(8)
+        else complete(if (found) 8 else if (step == 0) 5 else 6)
+    }
+
+    private fun risk(): Int {
+        if (step < 2) return 0
+        val id = mouseId ?: return 14
+        val device = InputDevice.getDevice(id) ?: return 14
+        if (!device.isExternal || device.isVirtual || !device.supportsSource(InputDevice.SOURCE_MOUSE)) return 14
+        return pointerRisk(step, pointerX / panel.width, pointerY / panel.height,
+            if (seenAt < 0) -1 else SystemClock.uptimeMillis() - seenAt)
     }
 
     private fun pulse() {
         panel.removeCallbacks(watch)
         if (!running || !valid()) return
-        val nonce = owner?.pulse(grant, steps) ?: -1
+        if (report.items[step] == 13 && SystemClock.uptimeMillis() - since >= 4000) {
+            timeout()
+            if (!running) return
+        }
+        // Recheck the pointer before echoing the desktop challenge, never change an agreed skip.
+        if (armedAt < 0 && skip == 0 && risk() != 0) { stopCheck(9); return }
+        val nonce = owner?.pulse(grant, step, skip) ?: -1
         if (nonce < 0) { stopCheck(3); return }
         if (nonce != lastNonce) {
             lastNonce = nonce
             armedAt = SystemClock.uptimeMillis()
+            if (skip != 0) complete(skip)
         }
         panel.postDelayed(watch, 100)
     }
@@ -92,67 +146,99 @@ class HidCheckActivity : Activity() {
         armedAt = -1
         down = false
         moved = false
-        misplaced = false
-        panel.text = "自动测试中  ${steps + 1}/5\n\n${prompts[steps]}\n\n无需操作\n轻触此页或电脑 F8 停止"
+        skip = risk()
+        render("自动测试  ${step + 1}/5")
         pulse()
     }
 
-    private fun advance() {
-        if (++steps == prompts.size) stopCheck(0) else prompt()
+    private fun render(title: String) {
+        val rows = prompts.mapIndexed { i, name ->
+            val code = report.items[i]
+            val status = when {
+                i == step && running && code == 13 -> if (down) "已按下" else "检测中"
+                code == 13 -> reasons[code]
+                else -> "${reasons[code]}   ${report.ms[i]} ms"
+            }
+            "$name    $status"
+        }.joinToString("\n\n")
+        val hint = if (running) "无需操作，轻触或 F8 停止" else "本次控制已结束，手指轻触返回"
+        panel.text = "$title\n\n$rows\n\n$hint"
+    }
+
+    private fun complete(code: Int) {
+        if (!running || report.items[step] != 13) return
+        report.record(step, code, SystemClock.uptimeMillis() - since)
+        render("已检测  ${step + 1}/5")
+        // Keep pulses alive while the last echo drains, especially for skipped actions.
+        panel.postDelayed(next, 180)
     }
 
     private fun stopCheck(cause: Int) {
         val id = grant
         if (id == 0) return
         grant = 0
+        if (running && report.items[step] == 13) report.record(step, cause, SystemClock.uptimeMillis() - since)
         running = false
         finger = false
         panel.removeCallbacks(watch)
-        val result = when (cause) { 0 -> 1; in 1..3 -> 2; else -> 3 }
+        panel.removeCallbacks(next)
         owner?.onAutoChallenge = null
-        owner?.endCheck(id, steps, result, cause)
+        owner?.endCheck(id, report, cause)
         owner = null
+        panel.clearTrail()
+        pointerX = 0f; pointerY = 0f; startX = 0f; startY = 0f; mouseId = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val report = prompts.mapIndexed { i, name ->
-            val status = when { i < steps -> "通过"; i == steps -> "停止"; else -> "未测" }
-            "$status  $name"
-        }.joinToString("\n")
-        panel.text = "${reasons[cause]}  $steps/5\n\n$report\n\n本次控制已结束，手指轻触返回"
+        val title = if (cause == 0) "全部通过" else reasons[cause]
+        render("$title   ${report.passed}/5 通过")
     }
 
     private fun external(e: InputEvent, source: Int) = running && valid() && armedAt >= 0 &&
-        e.eventTime >= armedAt && e.isFromSource(source) && e.device?.let { it.isExternal && !it.isVirtual } == true
+        skip == 0 && report.items[step] == 13 && e.eventTime >= armedAt && e.eventTime - since < 4000 &&
+        e.isFromSource(source) && e.device?.let { it.isExternal && !it.isVirtual } == true
 
-    private fun at(e: MotionEvent, target: Float): Boolean {
-        val bounds = windowManager.currentWindowMetrics.bounds
-        return abs(e.rawX / bounds.width() - target) <= 0.05f && abs(e.rawY / bounds.height() - 0.5f) <= 0.06f
+    private fun observe(e: MotionEvent) {
+        val origin = IntArray(2)
+        panel.getLocationOnScreen(origin)
+        pointerX = e.rawX - origin[0]
+        pointerY = e.rawY - origin[1]
+        seenAt = e.eventTime
+        panel.point(pointerX, pointerY)
     }
 
     private fun mouse(e: MotionEvent): Boolean {
-        if (!external(e, InputDevice.SOURCE_MOUSE)) return false
+        if (!running || !valid() || e.device?.let { it.isExternal && !it.isVirtual } != true) return false
         if (mouseId != null && mouseId != e.deviceId) { stopCheck(10); return false }
-        return true
+        return external(e, InputDevice.SOURCE_MOUSE)
     }
 
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)) {
-            if (!mouse(e)) return true
-            if (steps !in 2..3) { stopCheck(10); return true }
+            if (!mouse(e)) {
+                if (running && e.actionMasked == MotionEvent.ACTION_DOWN) stopCheck(10)
+                return true
+            }
+            if (step !in 2..3) { stopCheck(10); return true }
+            observe(e)
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    if (e.buttonState != MotionEvent.BUTTON_PRIMARY) stopCheck(10)
-                    else if (!at(e, 0.5f)) stopCheck(9)
-                    else down = true
+                    if (e.buttonState != MotionEvent.BUTTON_PRIMARY || down) stopCheck(10)
+                    else if (risk() != 0) stopCheck(9)
+                    else {
+                        down = true; startX = pointerX; startY = pointerY
+                        render("自动测试  ${step + 1}/5")
+                    }
                 }
                 MotionEvent.ACTION_MOVE -> if (down && e.buttonState == MotionEvent.BUTTON_PRIMARY) {
-                    if (steps == 2 && !at(e, 0.5f)) stopCheck(9)
-                    if (steps == 3 && at(e, 0.65f)) moved = true
+                    if (pointerX - startX >= 2f) moved = true
+                    if (step == 2 && (abs(pointerX - startX) > 2f || abs(pointerY - startY) > 2f)) stopCheck(9)
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!down || e.buttonState != 0) stopCheck(10)
-                    else if (!at(e, if (steps == 2) 0.5f else 0.65f)) stopCheck(9)
-                    else if (steps == 3 && !moved) stopCheck(8)
-                    else advance()
+                    val wasDown = down
+                    down = false
+                    if (!wasDown || e.buttonState != 0) stopCheck(10)
+                    else if (step == 2 && (abs(pointerX - startX) > 2f || abs(pointerY - startY) > 2f)) complete(9)
+                    else if (step == 3 && (!moved || pointerX - startX < 2f)) complete(8)
+                    else complete(0)
                 }
                 MotionEvent.ACTION_CANCEL -> stopCheck(10)
             }
@@ -184,14 +270,24 @@ class HidCheckActivity : Activity() {
     }
 
     override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
-        if (mouse(e) && e.buttonState == 0) {
-            if (steps == 1 && e.actionMasked in listOf(MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER)) {
-                if (at(e, 0.5f)) { mouseId = e.deviceId; advance() } else misplaced = true
-            } else if (steps == 4 && e.actionMasked == MotionEvent.ACTION_SCROLL) {
-                if (e.getAxisValue(MotionEvent.AXIS_VSCROLL) <= 0f) stopCheck(10)
-                else if (!at(e, 0.5f)) stopCheck(9)
-                else advance()
+        if (!running || !e.isFromSource(InputDevice.SOURCE_MOUSE)) return true
+        val accepted = mouse(e)
+        if (!running) return true
+        if (e.actionMasked == MotionEvent.ACTION_HOVER_EXIT) {
+            seenAt = -1
+            if (step >= 2 && armedAt < 0 && skip == 0) stopCheck(9)
+        } else if (e.buttonState == 0 && (e.actionMasked == MotionEvent.ACTION_HOVER_MOVE ||
+                e.actionMasked == MotionEvent.ACTION_HOVER_ENTER)) {
+            if (accepted && step == 1) {
+                mouseId = e.deviceId
+                observe(e)
+                complete(0)
+            } else if (mouseId == e.deviceId && e.eventTime >= seenAt) {
+                observe(e)
+                if (step >= 2 && armedAt < 0 && skip == 0 && risk() != 0) stopCheck(9)
             }
+        } else if (accepted && step == 4 && e.actionMasked == MotionEvent.ACTION_SCROLL) {
+            complete(if (e.getAxisValue(MotionEvent.AXIS_VSCROLL) > 0f && e.buttonState == 0) 0 else 10)
         }
         return true
     }
@@ -199,11 +295,15 @@ class HidCheckActivity : Activity() {
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         if (e.keyCode == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(e)
         if (external(e, InputDevice.SOURCE_KEYBOARD)) {
-            if (steps != 0 || e.keyCode != KeyEvent.KEYCODE_SHIFT_LEFT || e.isCtrlPressed ||
+            if (step != 0 || e.keyCode != KeyEvent.KEYCODE_SHIFT_LEFT || e.isCtrlPressed ||
                 e.isAltPressed || e.isMetaPressed || e.isCanceled) stopCheck(10)
-            else if (!down && e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) down = true
-            else if (down && e.action == KeyEvent.ACTION_UP) advance()
-            else stopCheck(10)
+            else if (!down && e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
+                down = true
+                render("左 Shift 已按下")
+            } else if (down && e.action == KeyEvent.ACTION_UP) {
+                down = false
+                complete(0)
+            } else stopCheck(10)
         }
         return true
     }

@@ -115,7 +115,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.15-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.16-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("chart_v", 2)
                     .put("control_v", 1)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
@@ -186,19 +186,20 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     fun supportsAuto(id: Int): Boolean = synchronized(lock) {
         id > 0 && activeGrant() == id && auto != null && negotiated.containsAll(listOf("aoa_keyboard", "aoa_mouse"))
     }
-    fun pulse(id: Int, step: Int): Int = synchronized(lock) {
+    fun pulse(id: Int, step: Int, skip: Int): Int = synchronized(lock) {
         if (!supportsAuto(id)) return@synchronized -1
         val test = checkNotNull(auto)
-        val nonce = test.pulse(step)
-        val data = JSONObject().put("v", 1).put("id", id).put("step", step)
+        val nonce = test.pulse(step, skip)
+        val data = JSONObject().put("v", 2).put("id", id).put("step", step).put("skip", skip)
             .put("seq", test.seq).put("nonce", nonce)
         sendJson(16, session().put("enabled", true).put("reason", "user")
             .put("control_id", id).put("hid_auto", data))
         nonce
     }
-    fun endCheck(id: Int, steps: Int, result: Int, cause: Int) = synchronized(lock) {
+    fun endCheck(id: Int, report: HidReport, cause: Int) = synchronized(lock) {
         if (id > 0 && activeGrant() == id) control(false, "user", summary =
-            JSONObject().put("v",1).put("steps",steps).put("result",result).put("cause", cause))
+            JSONObject().put("v",2).put("steps",report.passed).put("result",report.result(cause))
+                .put("cause", cause).put("items",JSONArray(report.items.toList())).put("ms", JSONArray(report.ms.toList())))
     }
     fun control(enabled: Boolean, reason: String, ticket: Any? = null, summary: JSONObject? = null): Unit = synchronized(lock) {
         if ((enabled || ticket != null) && (ticket == null || ticket !== pendingControl)) return@synchronized
@@ -445,7 +446,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                             else Any().also {
                                 pendingControl = it
                                 controlId = next
-                                auto = if (json.opt("hid_auto_v") == 1L) HidAuto() else null
+                                auto = if (json.opt("hid_auto_v") == 2L) HidAuto() else null
                             }
                         }
                         if (ticket != null) post {

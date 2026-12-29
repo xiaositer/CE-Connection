@@ -154,7 +154,7 @@ class AoaWindow(QMainWindow):
         layout.addWidget(self.qr)
         self.control = QCheckBox('启用 AOA2 HID 键鼠（默认关闭，需手机本次确认）')
         layout.addWidget(self.control)
-        semantics = QLabel('手机 v3 主界面确认后，在投屏窗口操作。F8 退出控制，切换窗口也会关闭。\n支持鼠标点击、拖动、滚轮和物理键盘组合键。绝对坐标精度及键位取决于手机。')
+        semantics = QLabel('手机 v3 主界面确认后，在投屏窗口操作。F8 退出控制，切换窗口也会关闭。\n相对鼠标请看手机指针，电脑指针靠边自动回中。手机决定指针速度及键盘布局。')
         semantics.setWordWrap(True);layout.addWidget(semantics)
         self.status = QLabel('未连接；请点击刷新，明确选择设备。')
         self.status.setWordWrap(True);self.status.setTextFormat(Qt.TextFormat.PlainText)
@@ -286,7 +286,7 @@ class AoaWindow(QMainWindow):
         if self.session and state=='streaming' and not self.capabilities:
             self.control.setText('AOA2 HID 不可用（设备/手机未协商键鼠能力）')
         else:
-            self.control.setText('键鼠控制中 · 在投屏窗口按 F8 退出' if self.control_allowed else
+            self.control.setText('相对鼠标 · 请看手机指针 · F8 退出' if self.control_allowed else
                                  '已允许，请在 8 秒内聚焦投屏窗口' if self.focus_deadline else
                                  '等待确认，请在手机前台的 v3 应用中允许本次控制' if self.control.isChecked() else
                                  '启用 AOA2 HID 键鼠（默认关闭，请先将手机 v3 应用切到前台）')
@@ -442,7 +442,7 @@ class AoaWindow(QMainWindow):
 
     def disable_control(self, notify_core=True):
         if self.auto_step is not None:
-            self.hid_summary(2,self.auto_step,2 if not self.display.hasFocus() else 3)
+            self.hid_summary(2,0,2 if not self.display.hasFocus() else 3)
             self.auto_step=None
         self.control_id=None
         self.focus_deadline=0
@@ -581,13 +581,17 @@ class AoaWindow(QMainWindow):
         self.manual.setPlainText(payload)
         self.status.setText('请核对所选手机后扫码。配对成功将自动请求投屏，请在手机系统弹窗中确认。')
         return True
-    def hid_summary(self,result,steps,cause=None):
+    def hid_summary(self,result,steps,cause=None,items=None,ms=None):
         labels=('完成','用户取消','失去焦点','控制已停止','挑战超时','无外接键盘','无外接鼠标',
-                '收到触摸源','未收到预期事件','坐标异常','意外事件','信号异常','心跳中断')
+                '收到触摸源','未收到预期事件','坐标异常','意外事件','信号异常','心跳中断','未测','未见安全指针','边缘风险')
         label=labels[cause] if cause is not None else {1:'观察到全部事件',2:'已取消',3:'超时或意外操作'}[result]
         self.logs.appendPlainText(f"手机外接键鼠实测 · {label} · {steps}/5")
         fields=dict(hid_result=result,hid_steps=steps)
         if cause is not None:fields['hid_cause']=cause
+        if items is not None and ms is not None:
+            fields.update(hid_items=items,hid_ms=ms)
+            for name,code,elapsed in zip(('左 Shift','移动','单击','拖动','滚轮'),items,ms):
+                self.logs.appendPlainText(f"  {name} · {labels[code]} · {elapsed} ms")
         if self.monitor:self.monitor.record('hid_test',fields)
 
     def handle_event(self,event):
@@ -629,7 +633,8 @@ class AoaWindow(QMainWindow):
         elif event.kind=='hid_progress':
             if data['control_id']!=self.control_id:return
             self.auto_step=step=data['hid_step']
-            label=('左 Shift','移动定位','单击','拖动','向上滚轮')[step]
+            label=('左 Shift','向右移动','单击','拖动','向上滚轮')[step]
+            if data.get('hid_skip'):label+='（安全跳过）'
             self.logs.appendPlainText(f"手机自动实测 · {step+1}/5 · {label} · F8 停止")
             if self.monitor:self.monitor.record('hid_progress',dict(hid_step=step))
             d=self.display
@@ -637,6 +642,8 @@ class AoaWindow(QMainWindow):
                     and not self.closing and d.hasFocus() and d.isVisible() and d.isActiveWindow()
                     and QApplication.applicationState()==Qt.ApplicationState.ApplicationActive
                     and not (d.buttons or d.usages or d.modifiers)):
+                d.automatic=True
+                d.release_all()
                 self.session.confirm_hid_focus(self.control_id,step)
             else:
                 self.disable_control()
@@ -660,7 +667,8 @@ class AoaWindow(QMainWindow):
             else:
                 if ('hid_result' in data and data.get('enabled') is False and self.control_allowed
                         and number==self.control_id and self.display.hasFocus()):
-                    self.hid_summary(data['hid_result'],data['hid_steps'],data.get('hid_cause'))
+                    self.hid_summary(data['hid_result'],data['hid_steps'],data.get('hid_cause'),
+                                     data.get('hid_items'),data.get('hid_ms'))
                     self.auto_step=None
                 self.disable_control(notify_core=data.get('enabled') is True)
                 if data.get('reason')=='denied':

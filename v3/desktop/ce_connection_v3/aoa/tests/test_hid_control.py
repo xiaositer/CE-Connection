@@ -19,23 +19,33 @@ class ControlQueue(unittest.TestCase):
         s._send=Mock()
         self.assertEqual(s.set_control_enabled(True),1)
         s._control_tick()
-        s._send.assert_called_with(15,dict(session_id='test',enabled=True,control_id=1,hid_auto_v=1))
+        s._send.assert_called_with(15,dict(session_id='test',enabled=True,control_id=1,hid_auto_v=2))
         s._remote_control=True
         s._input_deadline=float('inf')
 
     def test_motion_burst(self):
         s=self.s
-        s.mouse_report(1,1,1)
-        for x in range(2,1002):s.mouse_report(x,1,1)
+        s.mouse_report(0,0,1)
+        for _ in range(1000):s.mouse_report(1,0,1)
+        s._control_tick()
         s.keyboard_report(1,(4,))
-        s.mouse_report(1002,1,1)
-        s.mouse_report(1003,1,1,1)
-        s.mouse_report(1004,1,0)
-        s.mouse_report(1005,1,0)
+        s.mouse_report(-3,1,1)
+        s.mouse_report(3,1,1)
+        s.mouse_report(0,0,1,1)
+        s.mouse_report(0,0,0)
+        s.mouse_report(1,0,0)
         s._control_tick()
         self.assertEqual([c.args[0] for c in s._hid.mouse.call_args_list],
-                         [mouse_bytes(i,1,int(i<1004),int(i==1003)) for i in (1,1001,1002,1003,1004,1005)])
-        self.assertEqual(s._hid.method_calls[2][0],'keyboard')
+                         [mouse_bytes(0,0,1)]+[mouse_bytes(127,0,1)]*7+[mouse_bytes(111,0,1),
+                         mouse_bytes(-3,1,1),mouse_bytes(3,1,1),mouse_bytes(0,0,1,1),
+                         mouse_bytes(0,0),mouse_bytes(1,0)])
+        self.assertEqual(s._hid.method_calls[9][0],'keyboard')
+        m=s._io_metrics
+        self.assertEqual(m['control_wait_count'],15)
+        self.assertEqual(m['control_merged'],992)
+        self.assertEqual(m['keyboard_wait_count'],1)
+        self.assertEqual(m['control_depth_peak'],9)
+        self.assertGreaterEqual(m['control_wait_max_ms'],m['keyboard_wait_max_ms'])
 
     def test_release_preempts_pending(self):
         s=self.s
@@ -47,7 +57,7 @@ class ControlQueue(unittest.TestCase):
         self.assertEqual(s.set_control_enabled(True),2)
 
     def signal(self,step,seq,nonce=0,**extra):
-        data=dict(v=1,id=1,step=step,seq=seq,nonce=nonce)
+        data=dict(v=2,id=1,step=step,seq=seq,nonce=nonce,skip=0)
         data.update(extra)
         self.s._control_state(dict(enabled=True,reason='user',control_id=1,hid_auto=data))
 
@@ -67,13 +77,55 @@ class ControlQueue(unittest.TestCase):
         self.assertEqual([c.args[0] for c in s._hid.keyboard.call_args_list],
                          [keyboard_bytes(2,()),keyboard_bytes(0,())])
         self.assertEqual([c.args[0] for c in s._hid.mouse.call_args_list],
-                         [mouse_bytes(x,16384,b,w) for x,b,w in
-                          [(13762,0,0),(16384,0,0),(16384,1,0),(16384,0,0),
-                           (16384,1,0),(21299,1,0),(21299,0,0),(16384,0,1)]])
+                         [mouse_bytes(x,0,b,w) for x,b,w in
+                          [(30,0,0),(0,1,0),(0,0,0),(0,1,0),(32,1,0),(0,0,0),(0,0,1)]])
+        cancelled=dict(v=2,steps=5,result=2,cause=1,items=[0]*5,ms=[21]*5)
+        self.assertEqual(s._auto.summary(cancelled)['hid_steps'],5)
         s._control_state(dict(enabled=False,reason='user',control_id=1,
-                              hid_test=dict(v=1,steps=5,result=1,cause=0)))
+                              hid_test=dict(v=2,steps=5,result=1,cause=0,items=[0]*5,ms=[21]*5)))
         self.assertEqual(s.drain_events()[-1].metadata['hid_result'],1)
         self.assertFalse(s._remote_control)
+
+    def test_auto_partial_skips_without_clicks(self):
+        s=self.s
+        nonce=0
+        for step in range(5):
+            skip=14 if step>=2 else 0
+            self.signal(step,2*step+1,nonce,skip=skip)
+            nonce=s._auto.nonce
+            if not skip:s.confirm_hid_focus(1,step)
+            self.signal(step,2*step+2,nonce,skip=skip)
+            s._control_tick()
+        s._hid.mouse.assert_called_once_with(mouse_bytes(30,0))
+        test=dict(v=2,steps=1,result=3,cause=6,items=[0,6,14,14,14],ms=[10,2500,150,150,150])
+        for wrong in (dict(items=[0,6,0,14,14],steps=2),dict(items=[0]*5),dict(ms=[True]*5),
+                      dict(v=1),dict(steps=5),dict(cause=13),dict(items=[0])):
+            self.assertEqual(s._auto.summary(dict(test,**wrong)),{})
+        s._control_state(dict(enabled=False,reason='user',control_id=1,hid_test=test))
+        out=s.drain_events()[-1].metadata
+        self.assertEqual(out['hid_steps'],1)
+        self.assertEqual(out['hid_ms'],tuple(test['ms']))
+        self.assertEqual(out['hid_items'],tuple(test['items']))
+
+    def test_skip_cannot_change_midstep(self):
+        self.signal(0,1)
+        self.signal(0,2,self.s._auto.nonce,skip=14)
+        self.assertFalse(self.s._remote_control)
+        self.s._hid.keyboard.assert_not_called()
+
+    def test_cancel_before_first_pulse(self):
+        s=self.s
+        test=dict(v=2,steps=0,result=2,cause=2,items=[2,13,13,13,13],ms=[5,0,0,0,0])
+        s._control_state(dict(enabled=False,reason='user',control_id=1,hid_test=test))
+        self.assertEqual(s.drain_events()[-1].metadata['hid_cause'],2)
+        s._hid.keyboard.assert_not_called()
+
+    def test_reject_unbound_completion(self):
+        s=self.s
+        for test in (dict(v=1,result=1,steps=5),dict(v=2,result=1,steps=5,cause=0,items=[0]*5,ms=[1]*5)):
+            s._remote_control=s._control_requested=True
+            s._control_state(dict(enabled=False,reason='user',control_id=1,hid_test=test))
+            self.assertNotIn('hid_result',s.drain_events()[-1].metadata)
 
     def test_auto_no_focus_no_input(self):
         s=self.s

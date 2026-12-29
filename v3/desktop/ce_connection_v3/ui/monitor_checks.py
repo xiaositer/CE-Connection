@@ -19,6 +19,13 @@ class MonitorTests(unittest.TestCase):
                    chart_v=1,chart_id=1,chart_step=step,chart_ms=elapsed,private='SECRET')
         return row
 
+    def test_control_summary_fields(self):
+        fields=dict(control_wait_count=5,control_wait_max_ms=18,control_wait_total_ms=25,
+                    control_merged=12,control_depth_peak=2,keyboard_wait_count=3,keyboard_wait_max_ms=9,
+                    hid_items=[0,8,14,15,15],hid_ms=[40,4000,150,150,150])
+        self.assertEqual(safe_fields(dict(**fields,secret='ignored')),fields)
+        self.assertEqual(safe_fields(dict(hid_items=[False]*5,hid_ms=[1]*4,keyboard_wait_count=True)),{})
+
     def test_chart_completion(self):
         from .chart_report import ChartReport
         chart=ChartReport()

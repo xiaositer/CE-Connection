@@ -8,6 +8,7 @@ class AutoCheck:
         self.step = -1
         self.seq = self.nonce = self.previous = 0
         self.used = set()
+        self.skips = []
         self.deadline = self.pulse = self.step_deadline = float('inf')
         self.echoed = self.focused = self.sent = False
 
@@ -19,9 +20,10 @@ class AutoCheck:
         return 0
 
     def accept(self, signal, control_id, now):
-        if (type(signal) is not dict or signal.keys() != {'v','id','step','seq','nonce'}
+        if (type(signal) is not dict or signal.keys() != {'v','id','step','seq','nonce','skip'}
                 or any(type(n) is not int or not 0 <= n <= 2147483647 for n in signal.values())
-                or signal['v'] != 1 or not 0 < signal['id'] == control_id
+                or signal['v'] != 2 or not 0 < signal['id'] == control_id
+                or signal['skip'] not in (0,14,15) or (signal['step']<2 and signal['skip'])
                 or signal['seq'] != self.seq + 1 or signal['step'] > 4 or self.expired(now)):
             return False
         self.pulse = now + .5
@@ -32,6 +34,7 @@ class AutoCheck:
                     or signal['nonce'] != self.nonce):
                 return False
             self.step = step
+            self.skips.append(signal['skip'])
             self.previous = self.nonce
             self.nonce = secrets.randbelow(2147483647) + 1
             while self.nonce in self.used:
@@ -40,8 +43,14 @@ class AutoCheck:
             self.deadline = now + .3
             self.step_deadline = now + 5
             self.echoed = self.focused = self.sent = False
+        elif signal['skip'] != self.skips[-1]:
+            return False
         elif signal['nonce'] == self.nonce:
             self.echoed = True
+            # A skipped step has no HID side effects and needs no UI dispatch.
+            if self.skips[-1]:
+                self.sent = True
+                self.deadline = float('inf')
         elif self.echoed or signal['nonce'] != self.previous:
             return False
         return True
@@ -50,25 +59,51 @@ class AutoCheck:
         if self.sent or not self.focused or not self.echoed or not valid():
             return
         self.sent = True
-        center = 16384
-        if self.step == 0:
+        if self.skips[-1]:
+            pass
+        elif self.step == 0:
             try:
                 hid.keyboard(keyboard_bytes(2, ()))
             finally:
                 hid.keyboard(keyboard_bytes(0, ()))
         elif self.step == 1:
-            hid.mouse(mouse_bytes(13762, center))
-            if valid():
-                hid.mouse(mouse_bytes(center, center))
+            hid.mouse(mouse_bytes(30, 0))
         elif self.step in (2,3):
-            x = center
             try:
-                hid.mouse(mouse_bytes(x, center, 1))
+                hid.mouse(mouse_bytes(0, 0, 1))
                 if self.step == 3 and valid():
-                    x = 21299
-                    hid.mouse(mouse_bytes(x, center, 1))
+                    hid.mouse(mouse_bytes(32, 0, 1))
             finally:
-                hid.mouse(mouse_bytes(x, center))
+                hid.mouse(mouse_bytes(0, 0))
         elif self.step == 4:
-            hid.mouse(mouse_bytes(center, center, 0, 1))
+            hid.mouse(mouse_bytes(0, 0, 0, 1))
         self.deadline = float('inf')
+
+    def summary(self, test):
+        if (type(test) is not dict or test.keys() != {'v','steps','result','cause','items','ms'}
+                or any(type(test[k]) is not int for k in ('v','steps','result','cause'))
+                or test['v']!=2 or test['result'] not in (1,2,3)):
+            return {}
+        items, ms = test['items'], test['ms']
+        for values, limit in ((items,15),(ms,60000)):
+            if (type(values) is not list or len(values)!=5
+                    or any(type(n) is not int or not 0<=n<=limit for n in values)):
+                return {}
+        cause, result = test['cause'], test['result']
+        if (test['steps']!=items.count(0) or (result==1 and test['steps']!=5)
+                or cause not in (*range(11),14,15) or (result==1)!=(cause==0)
+                or (result==2)!=(cause in (1,2,3))
+                or (result==1 and (self.step!=4 or not self.sent))):
+            return {}
+        for index, code in enumerate(items):
+            if index>self.step:
+                if code==13 or (result==2 and code==cause and index==self.step+1):continue
+                return {}
+            if index<self.step and code==13:return {}
+            if self.skips[index] and code!=self.skips[index] and not (index==self.step and result!=1):
+                return {}
+            if code==0 and (self.skips[index] or (index==self.step and not self.sent)):return {}
+            if code in (14,15) and code!=self.skips[index] and not (index==self.step and cause==15):
+                return {}
+        return dict(hid_result=result,hid_steps=test['steps'],hid_cause=cause,
+                    hid_items=tuple(items),hid_ms=tuple(ms))

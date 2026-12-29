@@ -135,7 +135,7 @@ class AoaSession:
         self._quit = threading.Event()
         self._socket = self._thread = None
         self._bulk = self._hid = None
-        self._input_commands = queue.Queue(maxsize=32)
+        self._input_commands = queue.Queue(maxsize=64)
         self._control_id = 0
         self._auto = None
         self._last_buttons = 0
@@ -197,6 +197,9 @@ class AoaSession:
         self._phone = None
         self._io_metrics = dict(drop_superseded=0, drop_overflow=0, drop_wait_idr=0)
         self._io_metrics.update(bp_frames=0, bp_bytes=0, bp_age=0, bp_stale=0)
+        self._io_metrics.update(control_wait_count=0,control_wait_total_ms=0,
+                                control_wait_max_ms=0,control_depth_peak=0,control_merged=0,
+                                keyboard_wait_count=0,keyboard_wait_max_ms=0)
         self._end_reason = 'network'
         self._pending_bytes = self._buffered_bytes = 0
         self._rx_ping = self._rx_pong = self._tx_ping = self._tx_pong = 0
@@ -460,11 +463,19 @@ class AoaSession:
         # The producer and dequeue both hold _lock. Never move a button edge.
         motion = kind=='mouse' and data[0]==self._last_buttons and not data[-1]
         if motion and self._motion is not None:
-            self._motion[1]=data
-            return
+            # Sum relative displacement without losing direction reversals or wrapping int8.
+            x,y=struct.unpack('bb',self._motion[1][1:3])
+            dx,dy=struct.unpack('bb',data[1:3])
+            if x*dx>=0 and y*dy>=0 and max(abs(x+dx),abs(y+dy))<=127:
+                self._motion[1]=mouse_bytes(x+dx,y+dy,data[0])
+                self._io_metrics['control_merged']+=1
+                return
         item=[kind,data,time.monotonic_ns()]
         try:
             self._input_commands.put_nowait(item)
+            if kind!='enable':
+                self._io_metrics['control_depth_peak']=max(self._io_metrics['control_depth_peak'],
+                                                            self._input_commands.qsize())
             self._motion=item if motion else None
             if kind=='mouse':self._last_buttons=data[0]
         except queue.Full:
@@ -545,7 +556,7 @@ class AoaSession:
                 and {'aoa_mouse','aoa_keyboard'}.issubset(self._control_caps))
 
     def _abort_auto(self,cause):
-        self._disable_control('stopped',hid_result=3,hid_steps=max(0,self._auto.step),hid_cause=cause)
+        self._disable_control('stopped',hid_result=3,hid_steps=0,hid_cause=cause)
         self._send(15,dict(session_id=self._peer.session_id,enabled=False))
 
     def _auto_signal(self,signal):
@@ -559,7 +570,7 @@ class AoaSession:
         if not valid:
             self._abort_auto(check.expired(time.monotonic()) or 11)
         elif check.step!=previous:
-            self._event('hid_progress',control_id=self._control_id,hid_step=check.step)
+            self._event('hid_progress',control_id=self._control_id,hid_step=check.step,hid_skip=check.skips[-1])
             self._send(15,dict(session_id=self._peer.session_id,enabled=True,
                                control_id=self._control_id,hid_auto_nonce=check.nonce))
 
@@ -587,25 +598,19 @@ class AoaSession:
         if type(number) is int and number<self._control_id and not self._remote_control:return
         result={}
         test=obj.get('hid_test')
-        if (matched and self._remote_control and self._granted and self._state=='streaming'
-                and time.monotonic()<self._input_deadline and not self._input_release.is_set()
-                and obj['reason']=='user' and type(test) is dict
-                and test.keys() in ({'v','steps','result'},{'v','steps','result','cause'})
-                and all(type(n) is int for n in test.values())
-                and 0<=test.get('cause',0)<=10
-                and test['v']==1 and 0<=test['steps']<=5 and test['result'] in (1,2,3)
-                and (test['result']==1)==(test['steps']==5)
-                and ('cause' not in test or (test['result']==1)==(test['cause']==0))
-                and (test['result']!=1 or (self._auto is None and 'cause' not in test)
-                     or (self._auto_valid() and self._auto.step==4 and self._auto.sent))):
-            result=dict(hid_result=test['result'],hid_steps=test['steps'])
-            if 'cause' in test:result['hid_cause']=test['cause']
+        if matched and obj['reason']=='user' and self._auto_valid():
+            result=self._auto.summary(test)
+        elif (matched and self._auto is None and self._remote_control and self._granted
+                and self._state=='streaming' and time.monotonic()<self._input_deadline
+                and obj['reason']=='user' and type(test) is dict and test.get('result')==2):
+            # A cancellation can overtake the first pulse when the phone drains its queue.
+            result=AutoCheck().summary(test)
         self._disable_control(obj['reason'],**result)
 
     def _disable_control(self, reason, **summary):
         with self._lock:
             if self._auto is not None and not summary:
-                summary=dict(hid_result=2,hid_steps=max(0,self._auto.step),hid_cause=3)
+                summary=dict(hid_result=2,hid_steps=0,hid_cause=3)
             self._auto=None
             changed = self._control_requested or self._remote_control or self._enable_queued or bool(self._hid and self._hid.registered)
             self._control_requested = self._remote_control = False
@@ -639,7 +644,16 @@ class AoaSession:
                     item=self._input_commands.get_nowait()
                     if item is self._motion:self._motion=None
                     kind,data,queued=item
-                self._io_metrics['control_wait_ms'] = (time.monotonic_ns()-queued)//1000000
+                if kind!='enable':
+                    wait=(time.monotonic_ns()-queued)//1000000
+                    metrics=self._io_metrics
+                    metrics['control_wait_ms']=wait
+                    metrics['control_wait_max_ms']=max(metrics['control_wait_max_ms'],wait)
+                    metrics['control_wait_total_ms']+=wait
+                    metrics['control_wait_count']+=1
+                    if kind=='keyboard':
+                        metrics['keyboard_wait_max_ms']=max(metrics['keyboard_wait_max_ms'],wait)
+                        metrics['keyboard_wait_count']+=1
             except queue.Empty:
                 break
             if kind=='enable':
@@ -649,7 +663,7 @@ class AoaSession:
                         continue
                     self._control_requested = True
                     self._remote_control = False
-                self._send(15,dict(session_id=self._peer.session_id,enabled=True,control_id=data,hid_auto_v=1))
+                self._send(15,dict(session_id=self._peer.session_id,enabled=True,control_id=data,hid_auto_v=2))
             elif self._control_requested and self._remote_control and self._granted and self._state=='streaming':
                 if kind=='keyboard' and 'aoa_keyboard' in self._control_caps:
                     self._hid.keyboard(data)

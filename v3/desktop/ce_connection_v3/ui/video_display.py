@@ -1,8 +1,8 @@
 """Qt input intent collection. USB HID report encoding belongs to the core."""
 import time
 from PySide6.QtCore import Qt, Signal, QEvent, QPointF, QSize
-from PySide6.QtGui import QPainter, QPixmap
-from PySide6.QtWidgets import QLabel
+from PySide6.QtGui import QCursor, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication, QLabel
 from .quality import physical_size
 
 
@@ -28,7 +28,10 @@ class VideoDisplay(QLabel):
         self.usages = set()
         self.buttons = 0
         self.wheel_delta = 0
-        self.hid_position = (16384, 16384)
+        self._anchor = None
+        self._remainder = QPointF()
+        self._pressed = {}
+        self.automatic = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -36,7 +39,7 @@ class VideoDisplay(QLabel):
         self.resize(600, 800)
 
     def _title(self):
-        control = '键鼠控制中 · F8 退出' if self.input_enabled else '只投屏'
+        control = '相对鼠标 · 看手机指针 · F8 退出' if self.input_enabled else '只投屏'
         view = '1:1 · 中键拖动 · F9 适应窗口' if self.pixel_view else '适应窗口 · F9 原像素 1:1'
         self.setWindowTitle(f'{view} · {control} · CE-Connection AOA v3')
 
@@ -138,6 +141,7 @@ class VideoDisplay(QLabel):
 
     def enable_input(self, enabled):
         if not enabled:
+            self.automatic = False
             self._activation_press = False
             self._activation_until = 0
             self.release_all()
@@ -145,6 +149,10 @@ class VideoDisplay(QLabel):
         self._title()
 
     def release_all(self):
+        self._anchor = None
+        self._remainder = QPointF()
+        self._pressed.clear()
+        self.unsetCursor()
         had_keys = bool(self.modifiers or self.usages)
         had_mouse = bool(self.buttons)
         self.modifiers = 0
@@ -154,7 +162,7 @@ class VideoDisplay(QLabel):
         if had_keys:
             self.keyboard_report.emit(0, ())
         if had_mouse:
-            self.mouse_report.emit(*self.hid_position, 0, 0)
+            self.mouse_report.emit(0, 0, 0, 0)
 
     @staticmethod
     def usage(key):
@@ -189,6 +197,9 @@ class VideoDisplay(QLabel):
             if pressed and not event.isAutoRepeat():self.release_requested.emit()
             event.accept()
             return
+        if self.automatic:
+            event.accept()
+            return
         if event.key()==Qt.Key.Key_F9.value:
             if pressed and not event.isAutoRepeat() and self._source is not None:
                 self.set_pixel_view(not self.pixel_view)
@@ -207,22 +218,29 @@ class VideoDisplay(QLabel):
         modifier = {Qt.Key.Key_Control.value:1, Qt.Key.Key_Shift.value:2,
                     Qt.Key.Key_Alt.value:4, Qt.Key.Key_Meta.value:8,
                     Qt.Key.Key_AltGr.value:64}.get(key)
-        if modifier is not None:
-            self.modifiers = (self.modifiers | modifier) if pressed else (self.modifiers & ~modifier)
-        else:
-            usage = self.usage(key)
-            if usage is None:
+        usage = None if modifier else self.usage(key)
+        scan = getattr(event,'nativeScanCode',lambda:0)()
+        # A release may have a different Qt symbol after Shift was released.
+        token = ('scan',scan) if scan else ('usage',modifier,usage)
+        before=(self.modifiers,tuple(sorted(self.usages)))
+        if pressed:
+            if not modifier and usage is None:
                 event.ignore()
                 return
-            if pressed:
-                if len(self.usages) >= 6 and usage not in self.usages:
-                    self.input_error.emit()
-                    event.accept()
-                    return
-                self.usages.add(usage)
-            else:
-                self.usages.discard(usage)
-        self.keyboard_report.emit(self.modifiers, tuple(sorted(self.usages)))
+            if usage and len(self.usages)>=6 and usage not in self.usages:
+                self.input_error.emit()
+                event.accept()
+                return
+            self._pressed.setdefault(token,(modifier,usage))
+        else:
+            self._pressed.pop(token,None)
+        self.modifiers=0
+        self.usages.clear()
+        for mask,code in self._pressed.values():
+            if mask:self.modifiers |= mask
+            if code:self.usages.add(code)
+        after=(self.modifiers,tuple(sorted(self.usages)))
+        if before!=after:self.keyboard_report.emit(*after)
         event.accept()
 
     def focusNextPrevChild(self, next):
@@ -235,6 +253,9 @@ class VideoDisplay(QLabel):
         self.key_event(event, False)
 
     def mouse_button(self, event, pressed):
+        if self.automatic:
+            event.accept()
+            return
         if (self.pixel_view or self._pan_held) and event.button()==Qt.MouseButton.MiddleButton:
             self.release_all()
             self._pan_held = pressed
@@ -251,7 +272,7 @@ class VideoDisplay(QLabel):
         if point is None:
             self.release_all()
             return
-        self.hid_position = point
+        self._anchor = event.position()
         bit = {Qt.MouseButton.LeftButton:1, Qt.MouseButton.RightButton:2,
                Qt.MouseButton.MiddleButton:4}.get(event.button())
         if bit:
@@ -259,7 +280,7 @@ class VideoDisplay(QLabel):
                 event.accept()
                 return
             self.buttons = self.buttons | bit if pressed else self.buttons & ~bit
-            self.mouse_report.emit(*self.hid_position, self.buttons, 0)
+            self.mouse_report.emit(0, 0, self.buttons, 0)
         event.accept()
 
     def mousePressEvent(self, event):
@@ -291,10 +312,41 @@ class VideoDisplay(QLabel):
         x,y = point.x(),point.y()
         if not (0 <= x < size.width() and 0 <= y < size.height()):
             return None
-        return (min(32767, int(x * 32767 / max(1, size.width() - 1))),
-                min(32767, int(y * 32767 / max(1, size.height() - 1))))
+        return x,y
+
+    def _relative_move(self,pos):
+        if self._anchor is not None:
+            total=pos-self._anchor+self._remainder
+            dx,dy=round(total.x()),round(total.y())
+            self._remainder=total-QPointF(dx,dy)
+            count=(max(abs(dx),abs(dy))+126)//127
+            last_x=last_y=0
+            for i in range(1,count+1):
+                if not self.input_enabled or self.automatic or not self.hasFocus():return
+                x,y=round(dx*i/count),round(dy*i/count)
+                self.mouse_report.emit(x-last_x,y-last_y,self.buttons,0)
+                last_x,last_y=x,y
+        self._anchor=pos
+        if QApplication.platformName()!='windows' or not self.isActiveWindow() or not self.isVisible():return
+        # Rebase before warping so the center event contributes no displacement.
+        p=self.pixmap()
+        origin=self._origin(p)
+        size=p.deviceIndependentSize()
+        rect=self.contentsRect()
+        left,top=max(rect.x(),origin.x()),max(rect.y(),origin.y())
+        right=min(rect.x()+rect.width(),origin.x()+size.width())
+        bottom=min(rect.y()+rect.height(),origin.y()+size.height())
+        if min(right-left,bottom-top)<64:return
+        self.setCursor(Qt.CursorShape.BlankCursor)
+        if min(pos.x()-left,pos.y()-top,right-pos.x(),bottom-pos.y())<24:
+            center=QPointF((left+right)/2,(top+bottom)/2).toPoint()
+            self._anchor=QPointF(center)
+            QCursor.setPos(self.mapToGlobal(center))
 
     def mouseMoveEvent(self, event):
+        if self.automatic:
+            event.accept()
+            return
         if self._drag is not None:
             start,(x,y)=self._drag
             delta=(event.position()-start)*self.devicePixelRatioF()
@@ -311,11 +363,13 @@ class VideoDisplay(QLabel):
         if self.input_enabled and point is None:
             self.release_all()
         elif self.input_enabled and self.hasFocus():
-            self.hid_position = point
-            self.mouse_report.emit(*point, self.buttons, 0)
+            self._relative_move(event.position())
         event.accept()
 
     def wheelEvent(self, event):
+        if self.automatic:
+            event.accept()
+            return
         if self._pan_held:
             event.accept()
             return
@@ -325,13 +379,13 @@ class VideoDisplay(QLabel):
                 self.release_all()
                 event.accept()
                 return
-            self.hid_position = point
+            self._anchor = event.position()
             self.wheel_delta += event.angleDelta().y()
             steps = int(self.wheel_delta / 120)
             self.wheel_delta -= steps * 120
             wheel = max(-127, min(127, steps))
             if wheel:
-                self.mouse_report.emit(*self.hid_position, self.buttons, wheel)
+                self.mouse_report.emit(0, 0, self.buttons, wheel)
             event.accept()
         else:
             event.ignore()

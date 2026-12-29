@@ -3,7 +3,7 @@ import os
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from PySide6.QtCore import Qt, QPointF, QPoint, QEvent
 from PySide6.QtGui import QPixmap, QFocusEvent, QImage
 from PySide6.QtWidgets import QApplication
@@ -23,7 +23,7 @@ class HidChecks(unittest.TestCase):
         self.assertEqual(devices.disable(), ())
         calls = bulk.hid_request.call_args_list
         self.assertEqual([c.args[0] for c in calls], [54,56,54,56,57,57,57,55,57,55])
-        self.assertIn(mouse_bytes(2, 3),[c.kwargs.get('data') for c in calls[-4:]])
+        self.assertIn(mouse_bytes(0, 0),[c.kwargs.get('data') for c in calls[-4:]])
         self.assertFalse(devices.registered)
 
     def test_failed_register_rolls_back(self):
@@ -82,7 +82,7 @@ class InputChecks(unittest.TestCase):
             left=(round(200*ratio)-p.width())//2/ratio
             self.assertIsNone(d.mapped_point(self.event(left-1/ratio,0)))
             self.assertEqual(d.mapped_point(self.event(left,0)),(0,0))
-            self.assertEqual(d.mapped_point(self.event(left+99,99)),(32767,32767))
+            self.assertEqual(d.mapped_point(self.event(left+99,99)),(99,99))
             self.assertIsNone(d.mapped_point(self.event(left+100,99)))
         d.show()
         d.resize(200,200)
@@ -254,9 +254,9 @@ class InputChecks(unittest.TestCase):
         d.mouse_button(self.event(50,0),True)
         report.assert_called_with(0,0,buttons=1,wheel=0)
         d.mouseMoveEvent(self.event(149,99))
-        report.assert_called_with(32767,32767,buttons=1,wheel=0)
+        report.assert_called_with(99,99,buttons=1,wheel=0)
         d.mouseMoveEvent(self.event(150,99))
-        report.assert_called_with(32767,32767,buttons=0,wheel=0)
+        report.assert_called_with(0,0,buttons=0,wheel=0)
         d.wheelEvent(self.event(50,0))
         d.wheelEvent(self.event(50,0))
         report.assert_called_with(0,0,buttons=0,wheel=1)
@@ -267,6 +267,65 @@ class InputChecks(unittest.TestCase):
         d.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
         self.assertFalse(d.input_enabled)
         self.view.session.release_inputs.assert_called_once()
+
+    def test_relative_fractional_motion_and_reverse(self):
+        d=self.display
+        d.enable_input(True)
+        reports=[]
+        d.mouse_report.connect(lambda *args:reports.append(args))
+        d.resize(600,200)
+        d.setPixmap(QPixmap(600,200))
+        for x in (50,50.25,50.5,50.75,51,351,51):
+            d.mouseMoveEvent(self.event(x,50))
+        self.assertEqual([r[0] for r in reports],[1,100,100,100,-100,-100,-100])
+        d.release_all()
+        d.mouseMoveEvent(self.event(301,50))
+        self.assertEqual(len(reports),7)
+
+    def test_windows_edge_rebase_without_physical_warp(self):
+        d=self.display
+        d.enable_input(True)
+        d.isActiveWindow=lambda:True
+        d.isVisible=lambda:True
+        reports=[]
+        d.mouse_report.connect(lambda *args:reports.append(args))
+        with patch.object(QApplication,'platformName',return_value='windows'), \
+                patch('ce_connection_v3.ui.video_display.QCursor.setPos') as warp:
+            d.mouseMoveEvent(self.event(100,50))
+            d.mouseMoveEvent(self.event(145,50))
+            warp.assert_called_once()
+            self.assertEqual(d.cursor().shape(),Qt.CursorShape.BlankCursor)
+            d.mouseMoveEvent(self.event(100,50))
+            d.mouseMoveEvent(self.event(110,50))
+            self.assertEqual(reports,[(45,0,0,0),(10,0,0,0)])
+            d.automatic=True
+            d.release_all()
+            d.mouseMoveEvent(self.event(145,50))
+            warp.assert_called_once()
+            d.enable_input(False)
+            self.assertNotEqual(d.cursor().shape(),Qt.CursorShape.BlankCursor)
+
+    def test_physical_combo_shift_release_and_duplicate(self):
+        d=self.display
+        d.enable_input(True)
+        reports=[]
+        d.keyboard_report.connect(lambda *args:reports.append(args))
+        def key(code,scan,down):
+            d.key_event(NS(key=lambda:code,nativeScanCode=lambda:scan,
+                           isAutoRepeat=lambda:False,accept=lambda:None),down)
+        shift=Qt.Key.Key_Shift.value
+        key(shift,42,True)
+        key(shift,54,True)
+        key(ord('!'),2,True)
+        key(ord('!'),2,True)
+        key(shift,42,False)
+        key(shift,54,False)
+        key(ord('1'),2,False)
+        self.assertEqual(reports,[(2,()),(2,(30,)),(0,(30,)),(0,())])
+        key(ord('A'),30,True)
+        d.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+        self.assertFalse(d.usages)
+        self.assertFalse(d._pressed)
 
     def test_keyboard_and_leave(self):
         d = self.display

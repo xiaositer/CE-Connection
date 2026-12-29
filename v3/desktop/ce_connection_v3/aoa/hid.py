@@ -5,10 +5,10 @@ from ..protocol.wire import NetworkError
 KEYBOARD = bytes.fromhex(
     '05010906a101050719e029e715002501750195088102950175088101'
     '95067508150026e7000507190029e78100c0')
-# Eight buttons, absolute 16-bit X/Y (logical 0..32767), signed relative wheel.
+# Standard three buttons, five padding bits and signed relative X/Y/wheel.
 MOUSE = bytes.fromhex(
-    '05010902a1010901a10005091901290815002501750195088102'
-    '05010930093116000026ff7f75109502810209381581257f750895018106c0c0')
+    '05010902a1010901a10005091901290315002501950375018102950175058101'
+    '05010930093109381581257f750895038106c0c0')
 
 
 def keyboard_bytes(modifiers, keys):
@@ -20,17 +20,16 @@ def keyboard_bytes(modifiers, keys):
 
 
 def mouse_bytes(x,y,buttons=0,wheel=0):
-    if (any(type(v) is not int for v in (x,y,buttons,wheel)) or not 0<=x<=32767
-            or not 0<=y<=32767 or not 0<=buttons<=255 or not -127<=wheel<=127):
+    if (any(type(v) is not int for v in (x,y,buttons,wheel)) or not 0<=buttons<=7
+            or any(not -127<=v<=127 for v in (x,y,wheel))):
         raise NetworkError('bad_input')
-    return struct.pack('<BHHb',buttons,x,y,wheel)
+    return struct.pack('<Bbbb',buttons,x,y,wheel)
 
 
 class HidDevices:
     def __init__(self, bulk):
         self.bulk = bulk
         self.registered = set()
-        self.position = (0,0)
 
     def enable(self, caps):
         if self.bulk.protocol_version<2:
@@ -61,15 +60,14 @@ class HidDevices:
     def mouse(self, data):
         if 2 not in self.registered:
             raise NetworkError('control_disabled')
-        if self.bulk.hid_request(57,2,data=data)!=6:
+        if self.bulk.hid_request(57,2,data=data)!=4:
             raise NetworkError('usb_disconnected')
-        self.position = struct.unpack('<BHHb',data)[1:3]
 
     def disable(self):
         errors = []
         for hid_id in tuple(self.registered):
             try:
-                zero = b'\0'*8 if hid_id==1 else mouse_bytes(*self.position)
+                zero = b'\0'*8 if hid_id==1 else mouse_bytes(0,0)
                 if self.bulk.hid_request(57,hid_id,data=zero,cleanup=True)!=len(zero):
                     errors.append('hid_release_failed')
             except Exception:
