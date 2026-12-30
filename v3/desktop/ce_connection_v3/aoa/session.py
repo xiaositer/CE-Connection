@@ -17,7 +17,7 @@ from ..protocol.wire import HEADER, NetworkError, decode_json, encode, integer, 
 from ..protocol.certificates import verify_private_permissions
 from ..protocol.identity import prepare_context
 from .usb import AccessoryIdentity, BulkTransport, DeviceSelector
-from .tls import BioTLS
+from .tls import BioTLS, ControlWake
 from .phone_quality import parse_phone_quality, chart_fields
 from .hid import HidDevices, keyboard_bytes, mouse_bytes
 from .hid_auto import AutoCheck
@@ -197,6 +197,9 @@ class AoaSession:
         self._phone = None
         self._io_metrics = dict(drop_superseded=0, drop_overflow=0, drop_wait_idr=0)
         self._io_metrics.update(bp_frames=0, bp_bytes=0, bp_age=0, bp_stale=0)
+        self._last_move_ns=0
+        self._io_metrics.update(control_wakes=0,control_wait_total_us=0,control_wait_max_us=0,
+                                move_sent=0,move_gap_count=0,move_gap_total_us=0,move_gap_max_us=0)
         self._io_metrics.update(control_wait_count=0,control_wait_total_ms=0,
                                 control_wait_max_ms=0,control_depth_peak=0,control_merged=0,
                                 keyboard_wait_count=0,keyboard_wait_max_ms=0)
@@ -451,6 +454,7 @@ class AoaSession:
         self._socket.settimeout(.1)
 
     def _clear_inputs(self):
+        self._last_move_ns=0
         self._motion = None
         self._last_buttons = 0
         while True:
@@ -459,10 +463,15 @@ class AoaSession:
             except queue.Empty:
                 return
 
+    def _wake_control(self):
+        reader=getattr(self._socket,'reader',None)
+        if reader is not None:reader.wake_control()
+
     def _queue_input(self, kind, data):
         # The producer and dequeue both hold _lock. Never move a button edge.
         motion = kind=='mouse' and data[0]==self._last_buttons and not data[-1]
-        if motion and self._motion is not None:
+        now=time.monotonic_ns()
+        if motion and self._motion is not None and now-self._motion[2]<2_000_000:
             # Sum relative displacement without losing direction reversals or wrapping int8.
             x,y=struct.unpack('bb',self._motion[1][1:3])
             dx,dy=struct.unpack('bb',data[1:3])
@@ -470,9 +479,10 @@ class AoaSession:
                 self._motion[1]=mouse_bytes(x+dx,y+dy,data[0])
                 self._io_metrics['control_merged']+=1
                 return
-        item=[kind,data,time.monotonic_ns()]
+        item=[kind,data,now]
         try:
             self._input_commands.put_nowait(item)
+            self._wake_control()
             if kind!='enable':
                 self._io_metrics['control_depth_peak']=max(self._io_metrics['control_depth_peak'],
                                                             self._input_commands.qsize())
@@ -539,6 +549,7 @@ class AoaSession:
             self._disable_needed = self._disable_needed or active
             self._control_requested = False
             self._input_release.set()
+            self._wake_control()
 
     def confirm_hid_focus(self, control_id, step):
         """Only the UI thread can confirm an active, focused display for this step."""
@@ -645,8 +656,11 @@ class AoaSession:
                     if item is self._motion:self._motion=None
                     kind,data,queued=item
                 if kind!='enable':
-                    wait=(time.monotonic_ns()-queued)//1000000
+                    wait_us=(time.monotonic_ns()-queued)//1000
+                    wait=wait_us//1000
                     metrics=self._io_metrics
+                    metrics['control_wait_total_us']+=wait_us
+                    metrics['control_wait_max_us']=max(metrics['control_wait_max_us'],wait_us)
                     metrics['control_wait_ms']=wait
                     metrics['control_wait_max_ms']=max(metrics['control_wait_max_ms'],wait)
                     metrics['control_wait_total_ms']+=wait
@@ -669,6 +683,16 @@ class AoaSession:
                     self._hid.keyboard(data)
                 elif kind=='mouse' and 'aoa_mouse' in self._control_caps:
                     self._hid.mouse(data)
+                    if data[1] or data[2]:
+                        now=time.monotonic_ns()
+                        gap=(now-self._last_move_ns)//1000
+                        metrics['move_sent']+=1
+                        if self._last_move_ns and gap<=50000:
+                            metrics['move_gap_count']+=1
+                            metrics['move_gap_total_us']+=gap
+                            metrics['move_gap_max_us']=max(metrics['move_gap_max_us'],gap)
+                        self._last_move_ns=now
+        if not self._input_commands.empty():self._wake_control()
 
     def _drain_reconnect(self):
         # Only before publishing pairing material. Never classify/discard TLS records.
@@ -915,13 +939,16 @@ class AoaSession:
                         self._set_state('awaiting_projection')
                         self._phase = 'awaiting_projection'
             try:
-                # Only the TLS owner polls faster. Keep the USB reader and write timeout unchanged.
+                # Input wakes the condition immediately. Timeout remains a safety backstop.
                 self._socket.settimeout(.008 if self._remote_control else .1)
                 chunk = self._socket.recv(65536)
                 if not chunk:
                     self._failure_point = 'peer_eof'
                     self._stop_source = 'local_stop' if stop_deadline or self._quit.is_set() else 'peer_eof'
                     return
+            except ControlWake:
+                self._io_metrics['control_wakes']+=1
+                continue
             except socket.timeout:
                 self._rx_polls_expired += 1
                 continue

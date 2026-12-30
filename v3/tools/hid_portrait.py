@@ -2,12 +2,15 @@
 import os
 import struct
 import unittest
+from unittest.mock import patch
+
 
 os.environ["QT_SCALE_FACTOR"] = "1.25"
 from hid_benchmark import VirtualSession
 from PySide6.QtCore import Qt, QPoint, QPointF, QEvent
 from PySide6.QtGui import QImage, QWheelEvent, QMouseEvent, QKeyEvent
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
 
 
 class Portrait(VirtualSession):
@@ -113,6 +116,44 @@ class Portrait(VirtualSession):
         self.assertEqual(self.reports(), [(0, 0, 4) + (0,) * 5])
         QTest.keyRelease(d, Qt.Key.Key_A)
         self.assertEqual(self.reports(), [(0,) * 8])
+
+
+    def test_09_windows_speed_and_return(self):
+        """Windows 物理位移：慢移快移往返，125% 缩放无累计偏差"""
+        d = self.display
+        with patch.object(QApplication, 'platformName', return_value='windows'), \
+                patch.object(d, '_native_position') as position, \
+                patch.object(d, '_native_warp') as warp:
+            position.return_value = QPointF(275, 500)
+            self.move(220, 400)
+            for stride in (1, 20, 100):
+                for start, sign in ((275, 1), (475, -1)):
+                    for delta in range(stride, 201, stride):
+                        position.return_value = QPointF(start + sign*delta, 500)
+                        self.move(round(position.return_value.x()/1.25), 400)
+                    reports = self.reports()
+                    self.assertEqual(sum(r[1] for r in reports), sign*200)
+                    self.assertTrue(all(r[0] == r[2] == r[3] == 0 for r in reports))
+            warp.assert_not_called()
+
+
+    def test_10_windows_late_edge_and_overshoot(self):
+        """Windows 回中：迟到边缘事件不重复发送，越过黑边保留末段"""
+        d = self.display
+        for edge, queued in ((466, [470, 300]), (490, [300])):
+            d.release_all()
+            samples = [QPointF(375, 500), QPointF(round(edge*1.25), 500),
+                       QPointF(375, 500)] + [QPointF(375, 500)]*len(queued) + [QPointF(368, 500)]
+            with patch.object(QApplication, 'platformName', return_value='windows'), \
+                    patch.object(d, '_native_position', side_effect=samples), \
+                    patch.object(d, '_native_warp', return_value=True) as warp:
+                for x in (300, edge, *queued, 294):
+                    self.move(x, 400)
+                    if x == edge:
+                        forward = self.reports()
+                        self.assertEqual(sum(r[1] for r in forward), round(edge*1.25)-375)
+                self.assertEqual(self.reports(), [(0, -7, 0, 0)])
+                warp.assert_called_once()
 
 
 if __name__ == "__main__":

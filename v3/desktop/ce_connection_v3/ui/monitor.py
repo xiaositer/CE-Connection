@@ -17,6 +17,7 @@ METRICS = ('epoch generation video_bytes_received backpressure_events idr_reques
            'peak_au decoded_mfps presented_mfps received_mfps decode_us convert_us present_us').split()
 COUNTS += 'control_depth control_wait_ms ping_rtt_ms idr_bytes drop_superseded drop_overflow drop_wait_idr tls_in_bytes tls_out_bytes'.split()
 COUNTS += 'control_wait_count control_wait_total_ms control_wait_max_ms control_depth_peak control_merged keyboard_wait_count keyboard_wait_max_ms'.split()
+COUNTS += 'control_wakes control_wait_total_us control_wait_max_us move_sent move_gap_count move_gap_total_us move_gap_max_us'.split()
 COUNTS += 'bp_frames bp_bytes bp_age bp_stale'.split()
 COUNTS += ['usb_'+direction+'_'+field for direction in ('read', 'write')
            for field in ('last_us','peak_us','busy_ms','ok_age_ms')]

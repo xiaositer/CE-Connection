@@ -8,6 +8,10 @@ from collections import deque
 from ..protocol.wire import NetworkError
 
 
+class ControlWake(socket.timeout):
+    """Interrupt an idle receive only, without touching the TLS state."""
+
+
 class CipherReader:
     """One producer. Reserve a full read, charge delivered bytes until BIO consumes them."""
     def __init__(self, bulk, initial):
@@ -18,6 +22,7 @@ class CipherReader:
         self.stalls = 0
         self.error = None
         self.closed = False
+        self.control_pending = False
         self.thread = threading.Thread(target=self._run, name='aoa-usb-reader', daemon=True)
         self.thread.start()
 
@@ -62,16 +67,25 @@ class CipherReader:
                 self.delivered = pending
                 self.cv.notify_all()
 
-    def take(self, deadline):
+    def wake_control(self):
+        with self.cv:
+            self.control_pending = True
+            self.cv.notify_all()
+
+    def take(self, deadline, *, interruptible=True):
         with self.cv:
             if self.delivered > 262144-16384:
                 raise NetworkError('limit')
-            if not self.cv.wait_for(lambda: self.closed or self.queue or self.error,
+            if not self.cv.wait_for(lambda: self.closed or self.queue or self.error or
+                                    (interruptible and self.control_pending),
                                     max(0, deadline-time.monotonic())):
                 raise socket.timeout()
             if self.closed:
                 raise NetworkError('usb_cancelled')
             if not self.queue:
+                if self.control_pending and not self.error:
+                    self.control_pending = False
+                    raise ControlWake()
                 raise NetworkError(self.error)
             chunk = self.queue.popleft()
             self.delivered += len(chunk)
@@ -117,9 +131,9 @@ class BioTLS:
                 self.write_failed = True
                 raise
 
-    def _feed(self, deadline):
+    def _feed(self, deadline, *, interruptible=False):
         if self.reader:
-            self.incoming.write(self.reader.take(deadline))
+            self.incoming.write(self.reader.take(deadline,interruptible=interruptible))
             return
         while time.monotonic()<deadline:
             try:
@@ -159,7 +173,7 @@ class BioTLS:
                 return data
             except ssl.SSLWantReadError:
                 self._flush(time.monotonic()+2)
-                self._feed(deadline)
+                self._feed(deadline,interruptible=True)
             except ssl.SSLWantWriteError:
                 self._flush(time.monotonic()+2)
             except ssl.SSLZeroReturnError:

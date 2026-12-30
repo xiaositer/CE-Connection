@@ -290,19 +290,62 @@ class InputChecks(unittest.TestCase):
         reports=[]
         d.mouse_report.connect(lambda *args:reports.append(args))
         with patch.object(QApplication,'platformName',return_value='windows'), \
-                patch('ce_connection_v3.ui.video_display.QCursor.setPos') as warp:
+                patch.object(d,'_native_position',side_effect=[
+                    QPointF(100,50),QPointF(145,50),QPointF(100,50),
+                    QPointF(100,50),QPointF(110,50)]), \
+                patch.object(d,'_native_warp',return_value=True) as warp:
             d.mouseMoveEvent(self.event(100,50))
             d.mouseMoveEvent(self.event(145,50))
             warp.assert_called_once()
             self.assertEqual(d.cursor().shape(),Qt.CursorShape.BlankCursor)
+            # Queued pre-warp position and a late synthetic center event.
+            d.mouseMoveEvent(self.event(145,50))
             d.mouseMoveEvent(self.event(100,50))
-            d.mouseMoveEvent(self.event(110,50))
             self.assertEqual(reports,[(45,0,0,0),(10,0,0,0)])
             d.automatic=True
             d.release_all()
             d.mouseMoveEvent(self.event(145,50))
             warp.assert_called_once()
             d.enable_input(False)
+            self.assertNotEqual(d.cursor().shape(),Qt.CursorShape.BlankCursor)
+
+    def test_windows_drag_fast_edge_dpi_and_release(self):
+        d=self.display
+        d.enable_input(True)
+        d.isActiveWindow=lambda:True
+        d.isVisible=lambda:True
+        d.devicePixelRatioF=lambda:1.25
+        reports=[]
+        d.mouse_report.connect(lambda *args:reports.append(args))
+        positions=[QPointF(125,63),QPointF(200,63),QPointF(125,63),
+                   QPointF(125,63),QPointF(124,63)]
+        with patch.object(QApplication,'platformName',return_value='windows'), \
+                patch.object(d,'_native_position',side_effect=positions), \
+                patch.object(d,'_native_warp',return_value=True) as warp:
+            d.mouse_button(self.event(100,50),True)
+            for x in (160,160,100):
+                d.mouseMoveEvent(self.event(x,50))
+            d.mouse_button(self.event(99,50),False)
+            self.assertEqual(reports,[(0,0,1,0),(75,0,1,0),(-1,0,1,0),(0,0,0,0)])
+            warp.assert_called_once()
+            d.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+            self.assertIsNone(d._anchor)
+            self.assertFalse(d.input_enabled)
+
+    def test_windows_warp_failure_releases_drag(self):
+        d=self.display
+        d.enable_input(True)
+        d.isActiveWindow=lambda:True
+        d.isVisible=lambda:True
+        reports=[]
+        d.mouse_report.connect(lambda *args:reports.append(args))
+        with patch.object(QApplication,'platformName',return_value='windows'), \
+                patch.object(d,'_native_position',side_effect=[QPointF(100,50),QPointF(145,50)]), \
+                patch.object(d,'_native_warp',return_value=False):
+            d.mouse_button(self.event(100,50),True)
+            d.mouseMoveEvent(self.event(145,50))
+            self.assertEqual(reports,[(0,0,1,0),(45,0,1,0),(0,0,0,0)])
+            self.assertIsNone(d._anchor)
             self.assertNotEqual(d.cursor().shape(),Qt.CursorShape.BlankCursor)
 
     def test_physical_combo_shift_release_and_duplicate(self):

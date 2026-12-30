@@ -1,7 +1,9 @@
 """Qt input intent collection. USB HID report encoding belongs to the core."""
 import time
+import ctypes
+from ctypes import wintypes
 from PySide6.QtCore import Qt, Signal, QEvent, QPointF, QSize
-from PySide6.QtGui import QCursor, QPainter, QPixmap
+from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel
 from .quality import physical_size
 
@@ -272,7 +274,7 @@ class VideoDisplay(QLabel):
         if point is None:
             self.release_all()
             return
-        self._anchor = event.position()
+        self._button_anchor(event)
         bit = {Qt.MouseButton.LeftButton:1, Qt.MouseButton.RightButton:2,
                Qt.MouseButton.MiddleButton:4}.get(event.button())
         if bit:
@@ -327,21 +329,72 @@ class VideoDisplay(QLabel):
                 self.mouse_report.emit(x-last_x,y-last_y,self.buttons,0)
                 last_x,last_y=x,y
         self._anchor=pos
-        if QApplication.platformName()!='windows' or not self.isActiveWindow() or not self.isVisible():return
-        # Rebase before warping so the center event contributes no displacement.
-        p=self.pixmap()
-        origin=self._origin(p)
-        size=p.deviceIndependentSize()
-        rect=self.contentsRect()
-        left,top=max(rect.x(),origin.x()),max(rect.y(),origin.y())
-        right=min(rect.x()+rect.width(),origin.x()+size.width())
-        bottom=min(rect.y()+rect.height(),origin.y()+size.height())
-        if min(right-left,bottom-top)<64:return
+
+    def _windows_ready(self):
+        return (QApplication.platformName() == 'windows' and self.input_enabled
+                and not self.automatic and self.hasFocus() and self.isActiveWindow()
+                and self.isVisible())
+
+    def _native_position(self):
+        # Per-monitor DPI aware Qt window. Sample the current Windows cursor,
+        # never the potentially stale coordinates from a queued WM_MOUSEMOVE.
+        point = wintypes.POINT()
+        api = ctypes.windll.user32
+        hwnd = wintypes.HWND(int(self.winId()))
+        if not api.GetCursorPos(ctypes.byref(point)) or not api.ScreenToClient(hwnd, ctypes.byref(point)):
+            return None
+        return QPointF(point.x, point.y)
+
+    def _native_warp(self, center):
+        point = wintypes.POINT(center.x(), center.y())
+        api = ctypes.windll.user32
+        hwnd = wintypes.HWND(int(self.winId()))
+        # A native window can lose foreground before Qt dispatches focusOut.
+        foreground = ctypes.WINFUNCTYPE(wintypes.HWND)(("GetForegroundWindow", api))
+        return (foreground() == hwnd.value and api.ClientToScreen(hwnd, ctypes.byref(point))
+                and api.SetCursorPos(point.x, point.y))
+
+    def _button_anchor(self, event):
+        if QApplication.platformName() != 'windows':
+            self._anchor = event.position()
+        elif self._windows_ready() and self._anchor is None:
+            self._anchor = self._native_position()
+
+    def _windows_move(self):
+        if not self._windows_ready():
+            self.release_all()
+            return
+        pos = self._native_position()
+        p = self.pixmap()
+        if pos is None or p.isNull():
+            self.release_all()
+            return
+        dpr = self.devicePixelRatioF()
+        rect = self.contentsRect()
+        origin = self._origin(p) * dpr
+        left = max(rect.x()*dpr, origin.x())
+        top = max(rect.y()*dpr, origin.y())
+        right = min((rect.x()+rect.width())*dpr, origin.x()+p.deviceIndependentSize().width()*dpr)
+        bottom = min((rect.y()+rect.height())*dpr, origin.y()+p.deviceIndependentSize().height()*dpr)
+        inside = left <= pos.x() < right and top <= pos.y() < bottom
+        in_window = 0 <= pos.x() < self.width()*dpr and 0 <= pos.y() < self.height()*dpr
+        if not inside and (self._anchor is None or (not in_window and not self.buttons)):
+            self.release_all()
+            return
+        # Preserve the final delta when an anchored cursor overshoots into a
+        # letterbox or crosses an edge under Qt implicit drag capture.
+        self._relative_move(pos)
+        if not self._windows_ready() or min(right-left, bottom-top) < 64*dpr:
+            return
         self.setCursor(Qt.CursorShape.BlankCursor)
-        if min(pos.x()-left,pos.y()-top,right-pos.x(),bottom-pos.y())<24:
-            center=QPointF((left+right)/2,(top+bottom)/2).toPoint()
-            self._anchor=QPointF(center)
-            QCursor.setPos(self.mapToGlobal(center))
+        if min(pos.x()-left,pos.y()-top,right-pos.x(),bottom-pos.y()) < 24*dpr:
+            center = QPointF((left+right)/2, (top+bottom)/2).toPoint()
+            if not self._native_warp(center):
+                self.release_all()
+                return
+            self._anchor = self._native_position()
+            if self._anchor is None or (self._anchor-QPointF(center)).manhattanLength() > 8*dpr:
+                self.release_all()
 
     def mouseMoveEvent(self, event):
         if self.automatic:
@@ -357,6 +410,10 @@ class VideoDisplay(QLabel):
             return
         # Resize, DPR changes or F9 can interrupt a drag before release.
         if self._pan_held:
+            event.accept()
+            return
+        if self.input_enabled and QApplication.platformName() == 'windows':
+            self._windows_move()
             event.accept()
             return
         point = self.mapped_point(event)
@@ -379,7 +436,7 @@ class VideoDisplay(QLabel):
                 self.release_all()
                 event.accept()
                 return
-            self._anchor = event.position()
+            self._button_anchor(event)
             self.wheel_delta += event.angleDelta().y()
             steps = int(self.wheel_delta / 120)
             self.wheel_delta -= steps * 120
@@ -409,8 +466,9 @@ class VideoDisplay(QLabel):
         super().focusOutEvent(event)
 
     def leaveEvent(self, event):
-        # Pointer exit releases held inputs. Actual focus loss revokes control.
-        self.release_all()
+        # Windows supplies an implicit grab during a drag; focus loss still revokes.
+        if not (self.buttons and self._windows_ready() and QApplication.mouseButtons()):
+            self.release_all()
         super().leaveEvent(event)
 
     def closeEvent(self, event):

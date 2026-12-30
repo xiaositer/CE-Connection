@@ -47,8 +47,19 @@ def summary(lines):
         if all(type(row.get(k)) is int and row[k] >= 0 for k in keys):
             count, total, peak, depth, merged = (row[k] for k in keys)
             mean = f"{total/count:.1f} ms" if count else "无数据"
+            if count and type(row.get("control_wait_total_us")) is int and row["control_wait_total_us"]>=0:
+                mean=f"{row['control_wait_total_us']/count/1000:.3f} ms"
+            if type(row.get("control_wait_max_us")) is int and row["control_wait_max_us"]>=0:
+                peak=f"{row['control_wait_max_us']/1000:.3f}"
             output.append(f"控制排队累计 {count} 条，平均 {mean}，最长 {peak} ms，"
                           f"峰值深度 {depth} 条，合并 {merged} 次")
+            break
+    for row in reversed(samples):
+        keys=("control_wakes","move_sent","move_gap_count","move_gap_total_us","move_gap_max_us")
+        if all(type(row.get(k)) is int and row[k]>=0 for k in keys):
+            wakes,sent,n,total,peak=(row[k] for k in keys)
+            gap=f"平均 {total/n/1000:.3f} ms，最长 {peak/1000:.3f} ms" if n else "无连续移动样本"
+            output.append(f"等待唤醒 {wakes} 次，移动报告 {sent} 份，发送间隔（≤50 ms）{gap}")
             break
     for row in reversed(samples):
         n, delay = row.get("keyboard_wait_count"), row.get("keyboard_wait_max_ms")
