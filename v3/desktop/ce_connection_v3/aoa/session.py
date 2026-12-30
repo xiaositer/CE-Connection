@@ -198,6 +198,8 @@ class AoaSession:
         self._io_metrics = dict(drop_superseded=0, drop_overflow=0, drop_wait_idr=0)
         self._io_metrics.update(bp_frames=0, bp_bytes=0, bp_age=0, bp_stale=0)
         self._last_move_ns=0
+        self._io_metrics.update(control_requests=0,control_grants=0,control_releases=0,
+                                control_expired=0,control_stale=0,control_overflow=0)
         self._io_metrics.update(control_wakes=0,control_wait_total_us=0,control_wait_max_us=0,
                                 move_sent=0,move_gap_count=0,move_gap_total_us=0,move_gap_max_us=0)
         self._io_metrics.update(control_wait_count=0,control_wait_total_ms=0,
@@ -470,7 +472,7 @@ class AoaSession:
     def _queue_input(self, kind, data):
         # The producer and dequeue both hold _lock. Never move a button edge.
         motion = kind=='mouse' and data[0]==self._last_buttons and not data[-1]
-        now=time.monotonic_ns()
+        now=time.perf_counter_ns()
         if motion and self._motion is not None and now-self._motion[2]<2_000_000:
             # Sum relative displacement without losing direction reversals or wrapping int8.
             x,y=struct.unpack('bb',self._motion[1][1:3])
@@ -489,6 +491,7 @@ class AoaSession:
             self._motion=item if motion else None
             if kind=='mouse':self._last_buttons=data[0]
         except queue.Full:
+            self._io_metrics['control_overflow']+=1
             self.release_inputs()
             raise NetworkError('busy') from None
 
@@ -497,7 +500,8 @@ class AoaSession:
             raise NetworkError('bad_input')
         if enabled:
             with self._lock:
-                if self._state!='streaming' or not self._peer or not self._granted or not self._control_caps:
+                if (self._state!='streaming' or not self._peer or not self._granted or not self._control_caps
+                        or getattr(self,'_stop_requested',False) or self._quit.is_set()):
                     raise NetworkError('control_disabled')
                 if self._input_release.is_set():
                     raise NetworkError('busy')
@@ -590,6 +594,9 @@ class AoaSession:
             raise NetworkError('bad_frame')
         if self._stop_requested:return
         number=obj.get('control_id')
+        if type(number) is int and 0<number<self._control_id:
+            self._io_metrics['control_stale']+=1
+            return
         matched=type(number) is int and number==self._control_id and self._control_requested and not self._input_release.is_set()
         if obj['enabled']:
             if 'hid_auto' in obj:
@@ -604,6 +611,15 @@ class AoaSession:
             self._remote_control = True
             self._hid.enable(self._control_caps)
             self._input_deadline = time.monotonic()+2
+            self._io_metrics['control_grants']+=1
+            # Status is coalesced and drained after ordered events. A pre-grant
+            # false flag must not undo a newer grant in the same UI batch.
+            with self._lock:
+                status=self._critical.get('status')
+                if status and status.metadata.get('user_control_enabled') is False:
+                    fields=dict(status.metadata)
+                    fields.pop('user_control_enabled')
+                    self._event('status',**fields)
             self._event('control',enabled=True,reason='user',control_id=self._control_id)
             return
         if type(number) is int and number<self._control_id and not self._remote_control:return
@@ -634,6 +650,7 @@ class AoaSession:
             self._cleanup_failed = True
             self._event('error',code='hid_release_failed')
         if changed or errors:
+            self._io_metrics['control_releases']+=1
             self._event('control',enabled=False,reason=reason,control_id=control_id,**summary)
 
     def _control_tick(self):
@@ -645,7 +662,9 @@ class AoaSession:
         if self._input_release.is_set() or (self._remote_control and time.monotonic()>=self._input_deadline):
             with self._lock:
                 notify = self._disable_needed or self._control_requested or self._remote_control or bool(self._hid and self._hid.registered)
-            self._disable_control('stopped')
+            expired=not self._input_release.is_set() and self._remote_control
+            if expired:self._io_metrics['control_expired']+=1
+            self._disable_control('expired' if expired else 'stopped')
             if notify:
                 self._send(15,dict(session_id=self._peer.session_id,enabled=False))
         for _ in range(8):
@@ -656,7 +675,7 @@ class AoaSession:
                     if item is self._motion:self._motion=None
                     kind,data,queued=item
                 if kind!='enable':
-                    wait_us=(time.monotonic_ns()-queued)//1000
+                    wait_us=(time.perf_counter_ns()-queued)//1000
                     wait=wait_us//1000
                     metrics=self._io_metrics
                     metrics['control_wait_total_us']+=wait_us
@@ -678,13 +697,14 @@ class AoaSession:
                     self._control_requested = True
                     self._remote_control = False
                 self._send(15,dict(session_id=self._peer.session_id,enabled=True,control_id=data,hid_auto_v=2))
+                self._io_metrics['control_requests']+=1
             elif self._control_requested and self._remote_control and self._granted and self._state=='streaming':
                 if kind=='keyboard' and 'aoa_keyboard' in self._control_caps:
                     self._hid.keyboard(data)
                 elif kind=='mouse' and 'aoa_mouse' in self._control_caps:
                     self._hid.mouse(data)
                     if data[1] or data[2]:
-                        now=time.monotonic_ns()
+                        now=time.perf_counter_ns()
                         gap=(now-self._last_move_ns)//1000
                         metrics['move_sent']+=1
                         if self._last_move_ns and gap<=50000:
@@ -940,7 +960,10 @@ class AoaSession:
                         self._phase = 'awaiting_projection'
             try:
                 # Input wakes the condition immediately. Timeout remains a safety backstop.
-                self._socket.settimeout(.008 if self._remote_control else .1)
+                timeout=.008 if self._auto is not None else .1
+                if self._remote_control:
+                    timeout=min(timeout,max(.001,self._input_deadline-time.monotonic()))
+                self._socket.settimeout(timeout)
                 chunk = self._socket.recv(65536)
                 if not chunk:
                     self._failure_point = 'peer_eof'

@@ -17,6 +17,7 @@ METRICS = ('epoch generation video_bytes_received backpressure_events idr_reques
            'peak_au decoded_mfps presented_mfps received_mfps decode_us convert_us present_us').split()
 COUNTS += 'control_depth control_wait_ms ping_rtt_ms idr_bytes drop_superseded drop_overflow drop_wait_idr tls_in_bytes tls_out_bytes'.split()
 COUNTS += 'control_wait_count control_wait_total_ms control_wait_max_ms control_depth_peak control_merged keyboard_wait_count keyboard_wait_max_ms'.split()
+COUNTS += 'control_requests control_grants control_releases control_expired control_stale control_overflow'.split()
 COUNTS += 'control_wakes control_wait_total_us control_wait_max_us move_sent move_gap_count move_gap_total_us move_gap_max_us'.split()
 COUNTS += 'bp_frames bp_bytes bp_age bp_stale'.split()
 COUNTS += ['usb_'+direction+'_'+field for direction in ('read', 'write')
@@ -59,7 +60,7 @@ def safe_fields(data, codes=()):
         value=data.get(key)
         if type(value) is int and 0<=value<=bound:
             fields[key]=value
-    for key,bound in (('hid_result',3),('hid_steps',5),('hid_step',4),('hid_cause',15)):
+    for key,bound in (('control_stage',11),('hid_result',3),('hid_steps',5),('hid_step',4),('hid_cause',15)):
         value=data.get(key)
         if type(value) is int and 0<=value<=bound:fields[key]=value
     for key,bound in (('hid_items',15),('hid_ms',60000)):
@@ -98,7 +99,7 @@ class Monitor:
             self.pending.put_nowait(item)
 
     def record(self, kind, data):
-        if type(kind) is not str or kind not in ('sample','error','stopped','segment','hid_test','hid_progress'):
+        if type(kind) is not str or kind not in ('sample','error','stopped','segment','hid_test','hid_progress','hid_control'):
             return
         row = dict(kind=kind,t_ms=time.monotonic_ns()//1_000_000,**safe_fields(data,self.codes))
         line=(json.dumps(row,separators=(',',':'))+'\n').encode('ascii')
@@ -131,7 +132,7 @@ class Monitor:
                     epoch=session
                 row=json.loads(line)
                 try:
-                    if row['kind'] not in ('hid_test','hid_progress'):self._report(self.chart.accept(row))
+                    if row['kind'] not in ('hid_test','hid_progress','hid_control'):self._report(self.chart.accept(row))
                 except (KeyError,TypeError,ValueError,ArithmeticError,AttributeError,IndexError):
                     self.failed=True
                     self.chart=ChartReport()

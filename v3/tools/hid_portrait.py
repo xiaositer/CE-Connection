@@ -2,7 +2,6 @@
 import os
 import struct
 import unittest
-from unittest.mock import patch
 
 
 os.environ["QT_SCALE_FACTOR"] = "1.25"
@@ -10,7 +9,6 @@ from hid_benchmark import VirtualSession
 from PySide6.QtCore import Qt, QPoint, QPointF, QEvent
 from PySide6.QtGui import QImage, QWheelEvent, QMouseEvent, QKeyEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
 
 
 class Portrait(VirtualSession):
@@ -49,12 +47,12 @@ class Portrait(VirtualSession):
         for i in range(1, 201):
             self.move(140 + i, 100 + i * .5)
         reports = self.reports()
-        self.assertEqual(sum(r[1] for r in reports), 200)
-        self.assertEqual(sum(r[2] for r in reports), 100)
+        self.assertEqual(sum(r[1] for r in reports), 250)
+        self.assertEqual(sum(r[2] for r in reports), 125)
         self.assertTrue(all(b == wheel == 0 and 0 <= x <= 127 and 0 <= y <= 127
                             for b, x, y, wheel in reports))
         self.move(140, 100)
-        self.assertEqual(self.reports(), [(0, -100, -50, 0)] * 2)
+        self.assertEqual(self.reports(), [(0, -125, -62, 0), (0, -125, -63, 0)])
 
     def test_02_click(self):
         """单击：黑边不发送，按下与释放均不移动"""
@@ -72,8 +70,8 @@ class Portrait(VirtualSession):
         QTest.mousePress(d, self.left, pos=QPoint(150, 400))
         self.move(300, 400, self.left)
         QTest.mouseRelease(d, self.left, pos=self.center)
-        self.assertEqual(self.reports(), [(1, 0, 0, 0), (1, 75, 0, 0),
-                                         (1, 75, 0, 0), (0, 0, 0, 0)])
+        self.assertEqual(self.reports(), [(1, 0, 0, 0), (1, 94, 0, 0),
+                                         (1, 94, 0, 0), (0, 0, 0, 0)])
 
     def test_04_scroll(self):
         """滚轮：两次半格合并，反向一格"""
@@ -88,11 +86,13 @@ class Portrait(VirtualSession):
 
     def test_05_shift(self):
         """左 Shift：修饰位按下后归零"""
+        self.move(300,400)
         QTest.keyClick(self.display, Qt.Key.Key_Shift)
         self.assertEqual(self.reports(), [(2,) + (0,) * 7, (0,) * 8])
 
     def test_06_chord(self):
         """组合键：Ctrl+A 依次按下并逆序释放"""
+        self.move(300,400)
         QTest.keyClick(self.display, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
         ctrl = (1,) + (0,) * 7
         self.assertEqual(self.reports(), [ctrl, (1, 0, 4) + (0,) * 5, ctrl, (0,) * 8])
@@ -100,6 +100,7 @@ class Portrait(VirtualSession):
 
     def test_07_fast_keys(self):
         """快速输入：连续 12 键按下与松开均按序出队"""
+        self.move(300,400)
         expected = []
         for i in range(12):
             QTest.keyClick(self.display, Qt.Key(Qt.Key.Key_A.value + i))
@@ -108,6 +109,7 @@ class Portrait(VirtualSession):
 
     def test_08_hold(self):
         """长按：主机自动重复不触发额外报告，最终松开归零"""
+        self.move(300,400)
         d = self.display
         QTest.keyPress(d, Qt.Key.Key_A)
         for kind in (QEvent.Type.KeyRelease, QEvent.Type.KeyPress):
@@ -118,42 +120,33 @@ class Portrait(VirtualSession):
         self.assertEqual(self.reports(), [(0,) * 8])
 
 
-    def test_09_windows_speed_and_return(self):
-        """Windows 物理位移：慢移快移往返，125% 缩放无累计偏差"""
-        d = self.display
-        with patch.object(QApplication, 'platformName', return_value='windows'), \
-                patch.object(d, '_native_position') as position, \
-                patch.object(d, '_native_warp') as warp:
-            position.return_value = QPointF(275, 500)
-            self.move(220, 400)
-            for stride in (1, 20, 100):
-                for start, sign in ((275, 1), (475, -1)):
-                    for delta in range(stride, 201, stride):
-                        position.return_value = QPointF(start + sign*delta, 500)
-                        self.move(round(position.return_value.x()/1.25), 400)
-                    reports = self.reports()
-                    self.assertEqual(sum(r[1] for r in reports), sign*200)
-                    self.assertTrue(all(r[0] == r[2] == r[3] == 0 for r in reports))
-            warp.assert_not_called()
+    def test_09_speed_and_return(self):
+        """慢移快移往返，125% 缩放无累计偏差"""
+        self.move(220, 400)
+        for stride in (1, 20, 80):
+            for start, sign in ((220, 1), (380, -1)):
+                for delta in range(stride, 161, stride):
+                    self.move(start + sign*delta, 400)
+                reports = self.reports()
+                self.assertEqual(sum(r[1] for r in reports), sign*200)
+                self.assertTrue(all(r[0] == r[2] == r[3] == 0 for r in reports))
 
-
-    def test_10_windows_late_edge_and_overshoot(self):
-        """Windows 回中：迟到边缘事件不重复发送，越过黑边保留末段"""
+    def test_10_pause_and_resume(self):
+        """拖出黑边释放并暂停键鼠，跨边移入不跳变"""
         d = self.display
-        for edge, queued in ((466, [470, 300]), (490, [300])):
-            d.release_all()
-            samples = [QPointF(375, 500), QPointF(round(edge*1.25), 500),
-                       QPointF(375, 500)] + [QPointF(375, 500)]*len(queued) + [QPointF(368, 500)]
-            with patch.object(QApplication, 'platformName', return_value='windows'), \
-                    patch.object(d, '_native_position', side_effect=samples), \
-                    patch.object(d, '_native_warp', return_value=True) as warp:
-                for x in (300, edge, *queued, 294):
-                    self.move(x, 400)
-                    if x == edge:
-                        forward = self.reports()
-                        self.assertEqual(sum(r[1] for r in forward), round(edge*1.25)-375)
-                self.assertEqual(self.reports(), [(0, -7, 0, 0)])
-                warp.assert_called_once()
+        self.move(300, 400)
+        QTest.mousePress(d, self.left, pos=self.center)
+        QTest.keyPress(d, Qt.Key.Key_Shift)
+        self.move(490, 400, self.left)
+        self.assertEqual(self.reports(), [(1,0,0,0),(2,)+(0,)*7,(0,)*8,(0,)*4])
+        QTest.keyClick(d, Qt.Key.Key_A)
+        self.move(100, 400)
+        self.move(130, 400, self.left)
+        QTest.mouseRelease(d, self.left, pos=QPoint(130,400))
+        self.assertEqual(self.reports(), [])
+        self.move(134, 400)
+        QTest.keyClick(d, Qt.Key.Key_Shift)
+        self.assertEqual(self.reports(), [(0,5,0,0),(2,)+(0,)*7,(0,)*8])
 
 
 if __name__ == "__main__":

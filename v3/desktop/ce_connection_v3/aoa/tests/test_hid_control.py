@@ -30,7 +30,7 @@ class ControlQueue(unittest.TestCase):
     def test_motion_burst(self):
         s=self.s
         s.mouse_report(0,0,1)
-        with patch('time.monotonic_ns',return_value=time.monotonic_ns()):
+        with patch('time.perf_counter_ns',return_value=time.perf_counter_ns()):
             for _ in range(1000):s.mouse_report(1,0,1)
         s._control_tick()
         s.keyboard_report(1,(4,))
@@ -51,6 +51,23 @@ class ControlQueue(unittest.TestCase):
         self.assertEqual(m['keyboard_wait_count'],1)
         self.assertEqual(m['control_depth_peak'],9)
         self.assertGreaterEqual(m['control_wait_max_ms'],m['keyboard_wait_max_ms'])
+
+    def test_regrant_ignores_old_disable_and_status(self):
+        s=self.s
+        s.release_inputs()
+        s._control_tick()
+        self.assertEqual(s.set_control_enabled(True),2)
+        s._control_tick()
+        s._event('status',state='streaming',user_control_enabled=False,projection_granted=True)
+        s._control_state(dict(enabled=True,control_id=2,reason='user'))
+        s._control_state(dict(enabled=False,control_id=1,reason='user'))
+        self.assertTrue(s._remote_control)
+        self.assertEqual(s._io_metrics['control_stale'],1)
+        status=s.drain_events()[-1].metadata
+        self.assertNotIn('user_control_enabled',status)
+        self.assertTrue(status['projection_granted'])
+        s._control_state(dict(enabled=False,control_id=2,reason='user'))
+        self.assertFalse(s._remote_control)
 
     def test_release_preempts_pending(self):
         s=self.s
@@ -88,7 +105,7 @@ class ControlQueue(unittest.TestCase):
 
     def test_timed_merge_and_send_gaps(self):
         s=self.s
-        with patch('time.monotonic_ns',side_effect=[0,500000,2200000,3000000,3100000,3200000,3300000]):
+        with patch('time.perf_counter_ns',side_effect=[0,500000,2200000,3000000,3100000,3200000,3300000]):
             for _ in range(3):s.mouse_report(1,0)
             s._control_tick()
         self.assertEqual([c.args[0] for c in s._hid.mouse.call_args_list],
