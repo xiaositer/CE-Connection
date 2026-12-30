@@ -35,9 +35,18 @@ internal class HidAuto {
     }
 }
 
+internal val targets = listOf(.5f to .5f, .3f to .3f, .7f to .3f, .3f to .7f, .7f to .7f)
+
+internal fun touchError(step: Int, x: Float, y: Float): Int {
+    if (x !in 0f..1f || y !in 0f..1f) return 10000
+    val (tx, ty) = targets[step]
+    return kotlin.math.round(maxOf(kotlin.math.abs(x - tx), kotlin.math.abs(y - ty)) * 10000).toInt()
+}
+
 internal class HidReport {
     val items = IntArray(5) { 13 }
     val ms = IntArray(5)
+    val errorBp = IntArray(5) { -1 }
     val passed get() = items.count { it == 0 }
     val firstFailure get() = items.firstOrNull { it != 0 && it != 13 } ?: 0
 

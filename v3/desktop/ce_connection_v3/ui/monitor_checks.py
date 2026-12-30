@@ -19,6 +19,14 @@ class MonitorTests(unittest.TestCase):
                    chart_v=1,chart_id=1,chart_step=step,chart_ms=elapsed,private='SECRET')
         return row
 
+    def test_touch_summary_fields(self):
+        fields=dict(touch_v=1,hid_error_bp=[1,10000,0,-1,230],touch_sent=10,touch_wait_count=10,
+                    touch_wait_total_us=129,touch_wait_max_us=70,touch_failed=0)
+        self.assertEqual(safe_fields(dict(**fields,x=123,y=456)),fields)
+        self.assertEqual(safe_fields(dict(touch_v=True,hid_error_bp=[1]*5)),{})
+        for bad in ([10001]*5,[-2]*5,[False]*5,[1]*6):
+            self.assertEqual(safe_fields(dict(touch_v=1,hid_error_bp=bad)),dict(touch_v=1))
+
     def test_control_summary_fields(self):
         fields=dict(control_wait_count=5,control_wait_max_ms=18,control_wait_total_ms=25,
                     control_merged=12,control_depth_peak=2,keyboard_wait_count=3,keyboard_wait_max_ms=9,

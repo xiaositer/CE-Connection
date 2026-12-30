@@ -9,6 +9,7 @@ from .quality import physical_size
 class VideoDisplay(QLabel):
     dismissed = Signal()
     keyboard_report = Signal(int, object)
+    touch_report = Signal(int, int, bool)
     mouse_report = Signal(int, int, int, int)
     input_error = Signal()
     release_requested = Signal()
@@ -26,6 +27,8 @@ class VideoDisplay(QLabel):
         self._drag = None
         self.modifiers = 0
         self.usages = set()
+        self.touch_mode = False
+        self._contact = None
         self.buttons = 0
         self.wheel_delta = 0
         self._anchor = None
@@ -39,7 +42,8 @@ class VideoDisplay(QLabel):
         self.resize(600, 800)
 
     def _title(self):
-        control = '画面内控制 · 移出暂停 · 相对鼠标 · F8 退出' if self.input_enabled else '只投屏'
+        mode = '实验单指触控' if self.touch_mode else '相对鼠标'
+        control = f'画面内控制 · 移出暂停 · {mode} · F8 退出' if self.input_enabled else '只投屏'
         view = '1:1 · 中键拖动 · F9 适应窗口' if self.pixel_view else '适应窗口 · F9 原像素 1:1'
         self.setWindowTitle(f'{view} · {control} · CE-Connection AOA v3')
 
@@ -162,7 +166,10 @@ class VideoDisplay(QLabel):
         self.wheel_delta = 0
         if had_keys:
             self.keyboard_report.emit(0, ())
-        if had_mouse:
+        if self._contact is not None:
+            point, self._contact = self._contact, None
+            self.touch_report.emit(*point, False)
+        elif had_mouse:
             self.mouse_report.emit(0, 0, 0, 0)
 
     @staticmethod
@@ -278,6 +285,11 @@ class VideoDisplay(QLabel):
             self.release_all()
             return
         self._anchor = event.position() * self.devicePixelRatioF()
+        if self.touch_mode:
+            if event.button() == Qt.MouseButton.LeftButton and pressed != bool(self.buttons):
+                self._touch(point, pressed)
+            event.accept()
+            return
         bit = {Qt.MouseButton.LeftButton:1, Qt.MouseButton.RightButton:2,
                Qt.MouseButton.MiddleButton:4}.get(event.button())
         if bit:
@@ -319,6 +331,19 @@ class VideoDisplay(QLabel):
             return None
         return x,y
 
+    def _touch(self, point, down):
+        # mapped_point already subtracts the actual origin including 1:1 pan.
+        pixmap = self.pixmap()
+        def axis(value, pixels):
+            physical = value * pixmap.devicePixelRatio()
+            return min(32767, round(32767 * physical / max(1, pixels-1)))
+        xy = axis(point[0], pixmap.width()), axis(point[1], pixmap.height())
+        if down and self._contact == xy:
+            return
+        self.buttons = int(down)
+        self._contact = xy if down else None
+        self.touch_report.emit(*xy, down)
+
     def _relative_move(self,pos):
         if self._anchor is not None:
             total=pos-self._anchor+self._remainder
@@ -353,7 +378,12 @@ class VideoDisplay(QLabel):
         if self.input_enabled and point is None:
             self.release_all()
         elif self.input_enabled and self.hasFocus():
-            self._relative_move(event.position() * self.devicePixelRatioF())
+            if self.touch_mode:
+                self._anchor = event.position() * self.devicePixelRatioF()
+                if self._contact is not None:
+                    self._touch(point, True)
+            else:
+                self._relative_move(event.position() * self.devicePixelRatioF())
         event.accept()
 
     def wheelEvent(self, event):
@@ -370,6 +400,9 @@ class VideoDisplay(QLabel):
                 event.accept()
                 return
             self._anchor = event.position() * self.devicePixelRatioF()
+            if self.touch_mode:
+                event.accept()
+                return
             self.wheel_delta += event.angleDelta().y()
             steps = int(self.wheel_delta / 120)
             self.wheel_delta -= steps * 120

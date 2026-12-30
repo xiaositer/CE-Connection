@@ -17,6 +17,7 @@ METRICS = ('epoch generation video_bytes_received backpressure_events idr_reques
            'peak_au decoded_mfps presented_mfps received_mfps decode_us convert_us present_us').split()
 COUNTS += 'control_depth control_wait_ms ping_rtt_ms idr_bytes drop_superseded drop_overflow drop_wait_idr tls_in_bytes tls_out_bytes'.split()
 COUNTS += 'control_wait_count control_wait_total_ms control_wait_max_ms control_depth_peak control_merged keyboard_wait_count keyboard_wait_max_ms'.split()
+COUNTS += 'touch_sent touch_wait_count touch_wait_total_us touch_wait_max_us touch_failed'.split()
 COUNTS += 'control_requests control_grants control_releases control_expired control_stale control_overflow'.split()
 COUNTS += 'control_wakes control_wait_total_us control_wait_max_us move_sent move_gap_count move_gap_total_us move_gap_max_us'.split()
 COUNTS += 'bp_frames bp_bytes bp_age bp_stale'.split()
@@ -63,6 +64,12 @@ def safe_fields(data, codes=()):
     for key,bound in (('control_stage',11),('hid_result',3),('hid_steps',5),('hid_step',4),('hid_cause',15)):
         value=data.get(key)
         if type(value) is int and 0<=value<=bound:fields[key]=value
+    if type(data.get('touch_v')) is int and data['touch_v']==1:
+        fields['touch_v']=1
+        errors=data.get('hid_error_bp')
+        if (type(errors) in (list,tuple) and len(errors)==5
+                and all(type(n) is int and -1<=n<=10000 for n in errors)):
+            fields['hid_error_bp']=list(errors)
     for key,bound in (('hid_items',15),('hid_ms',60000)):
         values=data.get(key)
         if (type(values) in (list,tuple) and len(values)==5

@@ -1,10 +1,11 @@
 """Fixed, one-shot reports. Neither coordinates nor keys come from the peer."""
 import secrets
-from .hid import keyboard_bytes, mouse_bytes
+from .hid import keyboard_bytes, mouse_bytes, touch_bytes
 
 
 class AutoCheck:
-    def __init__(self):
+    def __init__(self,touch=False):
+        self.touch=touch
         self.step = -1
         self.seq = self.nonce = self.previous = 0
         self.used = set()
@@ -23,7 +24,7 @@ class AutoCheck:
         if (type(signal) is not dict or signal.keys() != {'v','id','step','seq','nonce','skip'}
                 or any(type(n) is not int or not 0 <= n <= 2147483647 for n in signal.values())
                 or signal['v'] != 2 or not 0 < signal['id'] == control_id
-                or signal['skip'] not in (0,14,15) or (signal['step']<2 and signal['skip'])
+                or signal['skip'] not in (0,14,15) or ((self.touch or signal['step']<2) and signal['skip'])
                 or signal['seq'] != self.seq + 1 or signal['step'] > 4 or self.expired(now)):
             return False
         self.pulse = now + .5
@@ -59,7 +60,13 @@ class AutoCheck:
         if self.sent or not self.focused or not self.echoed or not valid():
             return
         self.sent = True
-        if self.skips[-1]:
+        if self.touch:
+            x,y=((16384,16384),(9830,9830),(22937,9830),(9830,22937),(22937,22937))[self.step]
+            try:
+                hid.touch(touch_bytes(x,y,True))
+            finally:
+                hid.touch(touch_bytes(x,y,False))
+        elif self.skips[-1]:
             pass
         elif self.step == 0:
             try:
@@ -80,7 +87,9 @@ class AutoCheck:
         self.deadline = float('inf')
 
     def summary(self, test):
-        if (type(test) is not dict or test.keys() != {'v','steps','result','cause','items','ms'}
+        keys={'v','steps','result','cause','items','ms'}
+        if self.touch:keys.add('error_bp')
+        if (type(test) is not dict or test.keys()!=keys
                 or any(type(test[k]) is not int for k in ('v','steps','result','cause'))
                 or test['v']!=2 or test['result'] not in (1,2,3)):
             return {}
@@ -105,5 +114,14 @@ class AutoCheck:
             if code==0 and (self.skips[index] or (index==self.step and not self.sent)):return {}
             if code in (14,15) and code!=self.skips[index] and not (index==self.step and cause==15):
                 return {}
-        return dict(hid_result=result,hid_steps=test['steps'],hid_cause=cause,
+        extra={}
+        if self.touch:
+            errors=test['error_bp']
+            if (type(errors) is not list or len(errors)!=5
+                    or any(type(n) is not int or not -1<=n<=10000 for n in errors)
+                    or any(code==0 and not 0<=n<=300 for code,n in zip(items,errors))
+                    or any(code==13 and n!=-1 for code,n in zip(items,errors))):
+                return {}
+            extra['hid_error_bp']=tuple(errors)
+        return dict(**extra,hid_result=result,hid_steps=test['steps'],hid_cause=cause,
                     hid_items=tuple(items),hid_ms=tuple(ms))

@@ -68,6 +68,37 @@ class InputChecks(unittest.TestCase):
         return NS(position=lambda:QPointF(x,y), button=lambda:Qt.MouseButton.LeftButton,
                   angleDelta=lambda:QPoint(0,60),accept=lambda:None,ignore=lambda:None)
 
+    def test_touch_fit_pan_and_exit(self):
+        d=self.display
+        d.touch_mode=True
+        d.enable_input(True)
+        d.devicePixelRatioF=lambda:1.25
+        source=QImage(400,400,QImage.Format.Format_RGB888)
+        source.fill(Qt.GlobalColor.red)
+        d.present(source)
+        reports=[]
+        d.touch_report.connect(lambda *args:reports.append(args))
+        d.mouseMoveEvent(self.event(100,50))
+        d.wheelEvent(self.event(100,50))
+        d.mouse_button(self.event(0,0),True)
+        self.assertFalse(reports)
+        d.mouse_button(self.event(62/1.25,0),True)
+        d.mouseMoveEvent(self.event(186/1.25,124/1.25))
+        d.mouseMoveEvent(self.event(175,99))
+        self.assertEqual(reports,[(0,0,True),(32767,32767,True),(32767,32767,False)])
+        d.set_pixel_view(True)
+        d._offset=(75,138)
+        d._clamp()
+        d.mouse_button(self.event(0,0),True)
+        self.assertEqual(reports[-1],(0,0,True))
+        d.release_all()
+        self.assertEqual(reports[-1],(0,0,False))
+        d._offset=(0,0)
+        d.mouse_button(self.event(0,0),True)
+        self.assertEqual(reports[-1],(round(75*32767/399),round(138*32767/399),True))
+        d.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+        self.assertFalse(reports[-1][2])
+
     def test_physical_scaling_resize_and_hid(self):
         d=self.display
         source=QImage(400,400,QImage.Format.Format_RGB888)

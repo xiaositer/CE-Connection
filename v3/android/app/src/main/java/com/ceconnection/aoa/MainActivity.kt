@@ -77,11 +77,11 @@ class MainActivity : Activity() {
         button("高级手动配置") { manual() }
         button("手动申请屏幕共享") { requestProjection(manual = true) }
         button("关闭本次控制") { client?.control(false, "user"); show("已关闭本次控制") }
-        button("键鼠自动测试") {
+        button("键鼠 / 触控自动测试") {
             val current = client
             if (foreground && current === ActiveConnection.client && current?.controlActive == true) {
                 if (current.supportsAuto(current.activeGrant())) startActivity(Intent(this, HidCheckActivity::class.java))
-                else show("请使用桌面 2113 或更新版本，并授权键盘和鼠标")
+                else show("请使用桌面 2116 或更新版本，并授权键盘和鼠标")
             } else show("请先在电脑勾选键鼠控制，在手机允许并保持投屏窗口聚焦")
         }
         button("停止并断开") { end("已停止，需重新配对") }
@@ -199,14 +199,31 @@ class MainActivity : Activity() {
             if (!eligible()) c.control(false, "denied", ticket)
             else {
                 controlTicket = ticket
-                controlPrompt = AlertDialog.Builder(this).setTitle("允许本次电脑控制？")
-                .setMessage("允许这次已配对连接通过 USB 键盘和鼠标操作手机。锁屏、停止或断开后结束。")
+                val touch = c.touchMode
+                controlPrompt = AlertDialog.Builder(this).setTitle(if (touch) "允许外接触控实验模式？" else "允许本次电脑控制？")
+                .setMessage(if (touch) "允许已配对电脑通过 USB 模拟单指触控和键盘。触控可能落在其他应用，请用手机手指确认。锁屏、停止或断开后结束。"
+                    else "允许这次已配对连接通过 USB 键盘和鼠标操作手机。锁屏、停止或断开后结束。")
                 .setNegativeButton("拒绝") { _, _ -> c.control(false, "denied", ticket) }
                 .setOnCancelListener { c.control(false, "denied", ticket) }
-                .setPositiveButton("本次允许") { _, _ ->
-                    val grant = eligible()
-                    c.control(grant, if (grant) "user" else "denied", ticket)
-                }.show()
+                .setPositiveButton("本次允许", null).show()
+                val dialog = checkNotNull(controlPrompt)
+                var fingerId = -1
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnTouchListener { button, event ->
+                    val clean = internalFinger(event) && event.x >= 0 && event.x < button.width &&
+                        event.y >= 0 && event.y < button.height && dialog.window?.decorView?.hasWindowFocus() == true
+                    when {
+                        !clean || event.actionMasked == android.view.MotionEvent.ACTION_CANCEL -> fingerId = -1
+                        event.actionMasked == android.view.MotionEvent.ACTION_DOWN -> fingerId = event.deviceId
+                        event.actionMasked == android.view.MotionEvent.ACTION_UP && fingerId == event.deviceId -> {
+                            fingerId = -1
+                            val grant = eligible() && controlPrompt === dialog
+                            c.control(grant, if (grant) "user" else "denied", ticket)
+                            dialog.dismiss()
+                        }
+                    }
+                    true
+                }
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { /* Touch-only consent. */ }
                 controlPrompt?.setOnDismissListener {
                     if (controlTicket === ticket) { controlTicket = null; controlPrompt = null }
                 }

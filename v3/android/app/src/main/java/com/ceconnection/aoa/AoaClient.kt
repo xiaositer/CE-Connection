@@ -115,7 +115,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.16-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.17-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("chart_v", 2)
                     .put("control_v", 1)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
@@ -181,6 +181,9 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     val controlActive get() = controlGranted && isStreaming
     private fun capabilities() = JSONArray().put("aoa_keyboard").put("aoa_mouse")
     fun activeGrant(): Int = synchronized(lock) { if (controlActive) controlId else 0 }
+    @Volatile var touchMode = false
+        private set
+    private fun controlMessage() = session().apply { if (touchMode) put("touch_v", 1) }
     private var auto: HidAuto? = null
     @Volatile var onAutoChallenge: (() -> Unit)? = null
     fun supportsAuto(id: Int): Boolean = synchronized(lock) {
@@ -192,14 +195,15 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
         val nonce = test.pulse(step, skip)
         val data = JSONObject().put("v", 2).put("id", id).put("step", step).put("skip", skip)
             .put("seq", test.seq).put("nonce", nonce)
-        sendJson(16, session().put("enabled", true).put("reason", "user")
+        sendJson(16, controlMessage().put("enabled", true).put("reason", "user")
             .put("control_id", id).put("hid_auto", data))
         nonce
     }
     fun endCheck(id: Int, report: HidReport, cause: Int) = synchronized(lock) {
         if (id > 0 && activeGrant() == id) control(false, "user", summary =
             JSONObject().put("v",2).put("steps",report.passed).put("result",report.result(cause))
-                .put("cause", cause).put("items",JSONArray(report.items.toList())).put("ms", JSONArray(report.ms.toList())))
+                .put("cause", cause).put("items",JSONArray(report.items.toList())).put("ms", JSONArray(report.ms.toList()))
+                .apply { if (touchMode) put("error_bp", JSONArray(report.errorBp.toList())) })
     }
     fun control(enabled: Boolean, reason: String, ticket: Any? = null, summary: JSONObject? = null): Unit = synchronized(lock) {
         if ((enabled || ticket != null) && (ticket == null || ticket !== pendingControl)) return@synchronized
@@ -211,7 +215,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
         }
         controlGranted = grant
         pendingControl = null
-        sendJson(16, session().put("enabled", grant).put("reason", if (grant) "user" else reason)
+        sendJson(16, controlMessage().put("enabled", grant).put("reason", if (grant) "user" else reason)
             .put("control_id", controlId).put("hid_test", summary))
         status(state, projectionGranted, "none")
     }
@@ -438,12 +442,18 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                         val ticket = synchronized(lock) {
                             if (json.has("hid_auto_nonce")) {
                                 if (activeGrant() == next) {
+                                    if (json.has("touch_v") != touchMode || (touchMode && json.opt("touch_v") != 1L)) {
+                                        control(false, "denied")
+                                        return@synchronized null
+                                    }
                                     auto?.challenge(V3Wire.integer(json, "hid_auto_nonce", 1, Int.MAX_VALUE))
                                     onAutoChallenge?.let { post(it) }
                                 }
                                 null
                             } else if (next <= controlId || pendingControl != null || controlGranted) null
                             else Any().also {
+                                touchMode = json.has("touch_v")
+                                require(!touchMode || (json.opt("touch_v") == 1L && json.opt("hid_auto_v") == 2L))
                                 pendingControl = it
                                 controlId = next
                                 auto = if (json.opt("hid_auto_v") == 2L) HidAuto() else null

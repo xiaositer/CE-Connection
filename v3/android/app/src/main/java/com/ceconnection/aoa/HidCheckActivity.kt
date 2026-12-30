@@ -16,6 +16,11 @@ import android.view.WindowManager
 import android.widget.TextView
 import kotlin.math.abs
 
+internal fun internalFinger(e: MotionEvent): Boolean =
+    e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) && e.device?.let { !it.isExternal && !it.isVirtual } == true &&
+    e.deviceId > 0 && e.pointerCount == 1 && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
+    e.flags and (MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) == 0
+
 /** Consumes real Android events in this window only. Never injects or logs input. */
 class HidCheckActivity : Activity() {
     private inner class Panel : TextView(this@HidCheckActivity) {
@@ -35,6 +40,14 @@ class HidCheckActivity : Activity() {
         fun clearTrail() { trail.reset(); invalidate() }
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            if (touch && running) {
+                val origin = IntArray(2)
+                getLocationOnScreen(origin)
+                val bounds = windowManager.currentWindowMetrics.bounds
+                val (x, y) = targets[step]
+                canvas.drawCircle(x * bounds.width() - origin[0], y * bounds.height() - origin[1],
+                    ink.strokeWidth * 7, ink)
+            }
             if (!trail.isEmpty) {
                 canvas.drawPath(trail, ink)
                 canvas.drawCircle(pointerX, pointerY, ink.strokeWidth * (if (down) 6 else 4), ink)
@@ -60,7 +73,9 @@ class HidCheckActivity : Activity() {
     private var pointerY = 0f
     private var seenAt = -1L
     private val report = HidReport()
-    private val prompts = listOf("左 Shift", "向右移动", "左键单击", "向右拖动", "滚轮向上")
+    private var touch = false
+    private var touchDevice = -1
+    private var prompts = listOf("左 Shift", "向右移动", "左键单击", "向右拖动", "滚轮向上")
     private val reasons = listOf("通过", "手动停止", "页面失焦", "授权或连接结束", "桌面验证超时",
         "无外接键盘", "无外接鼠标", "外接触摸源", "未收到预期输入", "指针轨迹异常", "意外输入",
         "信号异常", "心跳中断", "未测", "跳过，未确认指针", "跳过，靠近边缘")
@@ -84,13 +99,16 @@ class HidCheckActivity : Activity() {
             finish()
             return
         }
+        touch = owner?.touchMode == true
+        if (touch) prompts = listOf("中心", "左上", "右上", "左下", "右下")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         panel = Panel().apply {
             gravity = Gravity.CENTER
             textSize = 18f
             setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
             setPadding(28, 16, 28, 16)
-            text = "键鼠自动测试\n\n电脑将自动发送左 Shift、移动、单击、拖动和滚轮。请勿操作键鼠或切换应用，已发出的系统输入可能落到其他窗口。\n\n保持投屏窗口聚焦，移除其他外接键鼠。\n\n用手指轻触此页允许本次测试\n再次轻触或按 F8 停止"
+            text = if (touch) "外接触控实验模式\n\n电脑将自动点击中心和四象限，核对实际落点。请勿切换应用或操作外接设备，已发出的触控可能落到其他窗口。\n\n保持投屏聚焦，用手机手指轻触此页允许本次五点测试。再次轻触或按 F8 停止。"
+            else "键鼠自动测试\n\n电脑将自动发送左 Shift、移动、单击、拖动和滚轮。请勿操作键鼠或切换应用，已发出的系统输入可能落到其他窗口。\n\n保持投屏窗口聚焦，移除其他外接键鼠。\n\n用手指轻触此页允许本次测试\n再次轻触或按 F8 停止"
         }
         setContentView(panel)
     }
@@ -104,6 +122,7 @@ class HidCheckActivity : Activity() {
 
     private fun timeout() {
         if (armedAt < 0) { stopCheck(4); return }
+        if (touch) { stopCheck(8); return }
         val source = if (step == 0) InputDevice.SOURCE_KEYBOARD else InputDevice.SOURCE_MOUSE
         val found = InputDevice.getDeviceIds().any { id ->
             InputDevice.getDevice(id)?.let { it.isExternal && !it.isVirtual && it.supportsSource(source) } == true
@@ -114,7 +133,7 @@ class HidCheckActivity : Activity() {
     }
 
     private fun risk(): Int {
-        if (step < 2) return 0
+        if (touch || step < 2) return 0
         val id = mouseId ?: return 14
         val device = InputDevice.getDevice(id) ?: return 14
         if (!device.isExternal || device.isVirtual || !device.supportsSource(InputDevice.SOURCE_MOUSE)) return 14
@@ -159,10 +178,13 @@ class HidCheckActivity : Activity() {
                 code == 13 -> reasons[code]
                 else -> "${reasons[code]}   ${report.ms[i]} ms"
             }
-            "$name    $status"
+            val error = if (touch && report.errorBp[i] >= 0) "   偏差 ${report.errorBp[i] / 100.0}%" else ""
+            "$name    $status$error"
         }.joinToString("\n\n")
         val hint = if (running) "无需操作，轻触或 F8 停止" else "本次控制已结束，手指轻触返回"
-        panel.text = "$title\n\n$rows\n\n$hint"
+        val errors = report.errorBp.filter { it >= 0 }
+        val summary = if (touch && errors.isNotEmpty()) "  最大偏差 ${errors.max() / 100.0}%" else ""
+        panel.text = "$title$summary\n\n$rows\n\n$hint"
     }
 
     private fun complete(code: Int) {
@@ -211,7 +233,37 @@ class HidCheckActivity : Activity() {
         return external(e, InputDevice.SOURCE_MOUSE)
     }
 
+    private fun touchPoint(e: MotionEvent) {
+        if (!external(e, InputDevice.SOURCE_TOUCHSCREEN) || e.pointerCount != 1 ||
+            e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER || (touchDevice >= 0 && touchDevice != e.deviceId) ||
+            e.flags and (MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0) {
+            stopCheck(10)
+            return
+        }
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val error = touchError(step, e.rawX / bounds.width(), e.rawY / bounds.height())
+        report.errorBp[step] = maxOf(report.errorBp[step], error)
+        if (error > 300) { stopCheck(9); return }
+        observe(e)
+        when {
+            !down && e.actionMasked == MotionEvent.ACTION_DOWN -> {
+                touchDevice = e.deviceId
+                down = true
+            }
+            down && e.actionMasked == MotionEvent.ACTION_MOVE -> Unit
+            down && e.actionMasked == MotionEvent.ACTION_UP -> {
+                down = false
+                complete(0)
+            }
+            else -> stopCheck(10)
+        }
+    }
+
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        if (touch && running) {
+            if (internalFinger(e)) stopCheck(1) else touchPoint(e)
+            return true
+        }
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)) {
             if (!mouse(e)) {
                 if (running && e.actionMasked == MotionEvent.ACTION_DOWN) stopCheck(10)
@@ -249,8 +301,7 @@ class HidCheckActivity : Activity() {
                 if (running && device?.isExternal == true) stopCheck(7)
                 return true
             }
-            val clean = e.pointerCount == 1 && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
-                e.flags and (MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) == 0
+            val clean = internalFinger(e)
             if (running && e.actionMasked == MotionEvent.ACTION_DOWN) { stopCheck(1); return true }
             when {
                 !clean || e.actionMasked == MotionEvent.ACTION_CANCEL -> finger = false
@@ -270,6 +321,10 @@ class HidCheckActivity : Activity() {
     }
 
     override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
+        if (touch && running) {
+            if (e.device?.isExternal == true) stopCheck(10)
+            return true
+        }
         if (!running || !e.isFromSource(InputDevice.SOURCE_MOUSE)) return true
         val accepted = mouse(e)
         if (!running) return true
@@ -293,6 +348,7 @@ class HidCheckActivity : Activity() {
     }
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        if (touch && running && e.device?.isExternal == true) { stopCheck(10); return true }
         if (e.keyCode == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(e)
         if (external(e, InputDevice.SOURCE_KEYBOARD)) {
             if (step != 0 || e.keyCode != KeyEvent.KEYCODE_SHIFT_LEFT || e.isCtrlPressed ||

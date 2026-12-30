@@ -18,7 +18,7 @@ from ce_connection_v3.aoa.usb import DeviceSelector
 from ce_connection_v3.aoa.hid import HidDevices
 from ce_connection_v3.ui.window import AoaWindow
 from ce_connection_v3.ui.monitor import safe_fields
-from hid_summary import summary
+from hid_summary import summary, comparison
 
 
 class VirtualUSB:
@@ -32,6 +32,7 @@ class VirtualUSB:
 
 
 class VirtualSession(unittest.TestCase):
+    touch = False
     def setUp(self):
         self.app=QApplication.instance() or QApplication([])
         self.view=v=AoaWindow()
@@ -57,12 +58,15 @@ class VirtualSession(unittest.TestCase):
         d.activateWindow()
         d.setFocus()
         self.app.processEvents()
+        self.tag=dict(touch_v=1) if self.touch else {}
+        v.touch_option.setChecked(self.touch)
         v.control.setChecked(True)
+        self.assertFalse(v.touch_option.isEnabled())
         s._control_tick()
-        s._send.assert_called_once_with(15,dict(session_id='offline',enabled=True,control_id=1,hid_auto_v=2))
+        s._send.assert_called_once_with(15,dict(session_id='offline',enabled=True,control_id=1,hid_auto_v=2,**self.tag))
         s._control_state(dict(enabled=True,control_id=2,reason='user'))
         self.assertFalse(self.usb.calls)
-        s._control_state(dict(enabled=True,control_id=1,reason='user'))
+        s._control_state(dict(enabled=True,control_id=1,reason='user',**self.tag))
         for event in s.drain_events():v.handle_event(event)
         self.assertTrue(d.input_enabled)
         self.assertEqual([r for r,_,_ in self.usb.calls],[54,56,54,56])
@@ -71,6 +75,52 @@ class VirtualSession(unittest.TestCase):
         self.view.session=None
         self.view.close_ready=True
         self.view.close()
+
+
+    def run_auto(self, skips=(0,0,0,0,0)):
+        s=self.view.session
+        nonce=0
+        for step,skip in enumerate(skips):
+            before=len(self.usb.calls)
+            for phase in (1,2):
+                signal=dict(v=2,id=1,step=step,seq=2*step+phase,nonce=nonce,skip=skip)
+                s._control_state(dict(enabled=True,reason='user',control_id=1,hid_auto=signal,**self.tag))
+                if phase==1:
+                    nonce=s._send.call_args.args[1]['hid_auto_nonce']
+                    for event in s.drain_events():self.view.handle_event(event)
+                s._control_tick()
+            self.assertTrue(s._auto.sent)
+            if skip:
+                self.assertEqual(len(self.usb.calls),before)
+
+class OfflineTouch(VirtualSession):
+    touch=True
+
+    def test_click(self):
+        d=self.view.display
+        QTest.mouseMove(d,QPoint(90,20))
+        QTest.mouseClick(d,Qt.MouseButton.RightButton,pos=QPoint(50,20))
+        QTest.mouseClick(d,Qt.MouseButton.LeftButton,pos=QPoint(199,99))
+        self.view.session._control_tick()
+        reports=[(h,data) for req,h,data in self.usb.calls if req==57]
+        self.assertEqual(reports,[(3,bytes.fromhex("01 ff7f ff7f")),(3,bytes.fromhex("00 ff7f ff7f"))])
+        self.view.control.setChecked(False)
+        self.assertTrue(self.view.touch_option.isEnabled())
+
+    def test_five_points(self):
+        self.run_auto()
+        self.assertEqual(len([1 for req,h,_ in self.usb.calls if req==57 and h==3]),10)
+        test=dict(v=2,steps=5,result=1,cause=0,items=[0]*5,ms=[80]*5,error_bp=[1,2,3,4,200])
+        s=self.view.session
+        s._control_state(dict(enabled=False,reason='user',control_id=1,hid_test=test,touch_v=1))
+        event=s.drain_events()[-1]
+        self.view.handle_event(event)
+        self.assertIn('偏差 2.00%',self.view.logs.toPlainText())
+        record=dict(kind='hid_test',t_ms=100,**safe_fields(event.metadata))
+        stop=dict(kind='stopped',t_ms=150,run_ms=100,touch_sent=0)
+        lines=list(map(json.dumps,[dict(kind='stopped',t_ms=20,run_ms=10),record,stop]))
+        self.assertIn('右下：完成，80 ms，偏差 2.00%',summary(lines))
+        self.assertIn('手动触控报告 | 未测 | 0',comparison(lines))
 
 
 class OfflineHid(VirtualSession):
@@ -101,22 +151,6 @@ class OfflineHid(VirtualSession):
         s._control_tick()
         self.assertEqual(self.usb.calls[-4:],[(57,1,bytes(8)),(55,1,b''),(57,2,released),(55,2,b'')])
         self.assertFalse(s._hid.registered)
-
-    def run_auto(self, skips=(0,0,0,0,0)):
-        s=self.view.session
-        nonce=0
-        for step,skip in enumerate(skips):
-            before=len(self.usb.calls)
-            for phase in (1,2):
-                signal=dict(v=2,id=1,step=step,seq=2*step+phase,nonce=nonce,skip=skip)
-                s._control_state(dict(enabled=True,reason='user',control_id=1,hid_auto=signal))
-                if phase==1:
-                    nonce=s._send.call_args.args[1]['hid_auto_nonce']
-                    for event in s.drain_events():self.view.handle_event(event)
-                s._control_tick()
-            self.assertTrue(s._auto.sent)
-            if skip:
-                self.assertEqual(len(self.usb.calls),before)
 
     def test_result_binding(self):
         self.run_auto()

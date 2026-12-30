@@ -1,6 +1,12 @@
 package com.ceconnection.aoa
 
 fun main() {
+    for ((i, target) in targets.withIndex()) {
+        check(touchError(i, target.first, target.second) == 0)
+        check(touchError(i, target.first + .03f, target.second) == 300)
+        check(touchError(i, target.first, target.second - .04f) == 400)
+        check(touchError(i, Float.NaN, target.second) == 10000)
+    }
     val test = HidAuto()
     test.challenge(5) // A challenge before local consent has no effect.
     check(runCatching { test.pulse(1) }.isFailure)

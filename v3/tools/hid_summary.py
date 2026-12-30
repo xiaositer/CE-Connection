@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 STEPS = ("左 Shift", "移动", "单击", "拖动", "滚轮")
+POINTS = ("中心","左上","右上","左下","右下")
 CAUSES = ("完成", "用户取消", "失焦", "撤权", "挑战超时", "无外接键盘",
           "无外接鼠标", "外接触摸源", "未收到预期事件", "坐标异常",
           "意外事件", "信号异常", "心跳中断", "未测",
@@ -75,7 +76,7 @@ def summary(lines):
         if row.get("kind") == "hid_progress":
             step = row.get("hid_step")
             if type(step) is int and 0 <= step < len(STEPS):
-                progress = STEPS[step]
+                progress = (POINTS if row.get("touch_v")==1 else STEPS)[step]
             continue
         if row.get("kind") != "hid_test":
             continue
@@ -84,8 +85,13 @@ def summary(lines):
         result, steps = row.get("hid_result"), row.get("hid_steps")
         cause = row.get("hid_cause")
         items, times = row.get("hid_items"), row.get("hid_ms")
+        touch = row.get("touch_v") == 1
+        errors = row.get("hid_error_bp")
         detailed = "hid_items" in row or "hid_ms" in row
         if (type(result) is not int or type(steps) is not int or not 0 <= steps <= 5
+                or (errors is not None and (not touch or not isinstance(errors,list)
+                    or len(errors)!=5 or not all(type(e) is int and -1<=e<=10000 for e in errors)))
+                or (touch and result==1 and (not detailed or not errors or not all(0<=e<=300 for e in errors)))
                 or result not in (1, 2, 3) or (result == 1 and steps != 5)
                 or (detailed and (not valid_array(items, len(CAUSES)-1)
                     or not valid_array(times, 60000) or steps != items.count(0)))
@@ -98,8 +104,11 @@ def summary(lines):
         reason = f"，{CAUSES[cause]}" if cause else ""
         output.append(f"回执 {i}：{status}，通过 {steps}/5{reason}")
         if detailed:
-            for label, code, ms in zip(STEPS, items, times):
-                output.append(f"  {label}：{CAUSES[code]}，{ms} ms")
+            for idx,(label, code, ms) in enumerate(zip(POINTS if touch else STEPS, items, times)):
+                detail = ""
+                if touch:
+                    detail = f"，偏差 {errors[idx]/100:.2f}%" if errors and errors[idx]>=0 else "，偏差未测"
+                output.append(f"  {label}：{CAUSES[code]}，{ms} ms{detail}")
     if progress:
         output.append(f"末次进度为{progress}，未见后续结果，无法判定。")
     elif not i:
@@ -107,10 +116,73 @@ def summary(lines):
     return "\n".join(output)
 
 
+def comparison(lines):
+    """Use only terminal counters and bounded events within the last two runs."""
+    runs, pending = [], []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            return "监控记录不完整，无法比较。"
+        if not isinstance(row, dict):
+            return "监控格式异常，无法比较。"
+        pending.append(row)
+        if row.get("kind") == "stopped":
+            runs = (runs + [pending])[-2:]
+            pending = []
+    if not runs:
+        return "无已停止会话。"
+
+    def metrics(run):
+        stop = run[-1]
+        def number(key):
+            n = stop.get(key)
+            return n if type(n) is int and n>=0 else None
+        end, duration = number("t_ms"), number("run_ms")
+        events = [r for r in run if end is not None and duration is not None
+                  and type(r.get("t_ms")) is int and end-duration <= r["t_ms"] <= end]
+        modes, deviations = set(), []
+        for event in events:
+            if event.get("kind") not in ("hid_test","hid_progress","hid_control"):
+                continue
+            if event.get("touch_v")==1:
+                modes.add("绝对触控")
+                errors = event.get("hid_error_bp")
+                if isinstance(errors,list) and len(errors)==5 and all(type(e) is int and -1<=e<=10000 for e in errors):
+                    deviations.extend(e for e in errors if e>=0)
+            elif event.get("kind")!="hid_control" or event.get("control_stage")==4:
+                modes.add("相对鼠标")
+        count = number("control_wait_count")
+        peak = number("control_wait_max_us")
+        wait = peak/1000 if peak is not None else number("control_wait_max_ms")
+        touch_n = number("touch_wait_count")
+        touch_sum = number("touch_wait_total_us")
+        touch_max = number("touch_wait_max_us")
+        return (number("quality_build"),duration,"/".join(sorted(modes)) or None,
+                number("touch_sent"),number("touch_failed"),
+                round(touch_sum/touch_n/1000,3) if touch_n and touch_sum is not None else None,
+                touch_max/1000 if touch_n and touch_max is not None else None,
+                f"{max(deviations)/100:.2f}%" if deviations else None,
+                count,wait if count else None,number("run_gap_p95_ms"),number("run_gap_p99_ms"),
+                number("backpressure_events"))
+
+    rows = [metrics(r) for r in runs]
+    names = ("桌面版本","时长 ms","控制模式记录","手动触控报告","触控失败","触控平均等待 ms","触控最长等待 ms","五点最大已测偏差",
+             "控制出队条数","控制最长等待 ms","呈现间隔 P95 ms","呈现间隔 P99 ms","背压次数")
+    output = ["指标 | 前次 | 最近" if len(rows)==2 else "指标 | 最近（无前次记录）"]
+    for name, values in zip(names,zip(*rows)):
+        output.append(" | ".join([name]+[str(v) if v is not None else "未测" for v in values]))
+    return "\n".join(output)
+
+
 if __name__ == "__main__":
     path = Path(__file__).resolve().parents[1] / ".runtime" / "monitor" / "aoa.jsonl"
     try:
-        with path.open("rb") as lines:
-            print(summary(lines))
+        lines = []
+        for source in (path.with_suffix(".jsonl.2"), path.with_suffix(".jsonl.1"), path):
+            if source == path or source.exists():
+                lines.extend(source.read_bytes().splitlines())
+        print(comparison(lines))
+        print(summary(lines))
     except OSError:
         print("无法读取本地监控，无法判定。")

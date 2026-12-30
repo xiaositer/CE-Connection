@@ -19,7 +19,7 @@ from ..protocol.identity import prepare_context
 from .usb import AccessoryIdentity, BulkTransport, DeviceSelector
 from .tls import BioTLS, ControlWake
 from .phone_quality import parse_phone_quality, chart_fields
-from .hid import HidDevices, keyboard_bytes, mouse_bytes
+from .hid import HidDevices, keyboard_bytes, mouse_bytes, touch_bytes
 from .hid_auto import AutoCheck
 
 
@@ -137,6 +137,8 @@ class AoaSession:
         self._bulk = self._hid = None
         self._input_commands = queue.Queue(maxsize=64)
         self._control_id = 0
+        self._touch_mode=self._contact=False
+        self._touch_motion=None
         self._auto = None
         self._last_buttons = 0
         self._motion = None
@@ -198,6 +200,8 @@ class AoaSession:
         self._io_metrics = dict(drop_superseded=0, drop_overflow=0, drop_wait_idr=0)
         self._io_metrics.update(bp_frames=0, bp_bytes=0, bp_age=0, bp_stale=0)
         self._last_move_ns=0
+        self._io_metrics.update(touch_sent=0,touch_wait_count=0,touch_wait_total_us=0,
+                                touch_wait_max_us=0,touch_failed=0)
         self._io_metrics.update(control_requests=0,control_grants=0,control_releases=0,
                                 control_expired=0,control_stale=0,control_overflow=0)
         self._io_metrics.update(control_wakes=0,control_wait_total_us=0,control_wait_max_us=0,
@@ -456,6 +460,8 @@ class AoaSession:
         self._socket.settimeout(.1)
 
     def _clear_inputs(self):
+        self._contact=False
+        self._touch_motion=None
         self._last_move_ns=0
         self._motion = None
         self._last_buttons = 0
@@ -473,6 +479,11 @@ class AoaSession:
         # The producer and dequeue both hold _lock. Never move a button edge.
         motion = kind=='mouse' and data[0]==self._last_buttons and not data[-1]
         now=time.perf_counter_ns()
+        drag=kind=='touch' and self._contact and data[0]
+        if drag and self._touch_motion is not None and now-self._touch_motion[2]<2_000_000:
+            self._touch_motion[1]=data
+            self._io_metrics['control_merged']+=1
+            return
         if motion and self._motion is not None and now-self._motion[2]<2_000_000:
             # Sum relative displacement without losing direction reversals or wrapping int8.
             x,y=struct.unpack('bb',self._motion[1][1:3])
@@ -489,14 +500,15 @@ class AoaSession:
                 self._io_metrics['control_depth_peak']=max(self._io_metrics['control_depth_peak'],
                                                             self._input_commands.qsize())
             self._motion=item if motion else None
+            self._touch_motion=item if drag else None
             if kind=='mouse':self._last_buttons=data[0]
         except queue.Full:
             self._io_metrics['control_overflow']+=1
             self.release_inputs()
             raise NetworkError('busy') from None
 
-    def set_control_enabled(self, enabled):
-        if type(enabled) is not bool:
+    def set_control_enabled(self, enabled, *, touch=False):
+        if type(enabled) is not bool or type(touch) is not bool:
             raise NetworkError('bad_input')
         if enabled:
             with self._lock:
@@ -506,7 +518,10 @@ class AoaSession:
                 if self._input_release.is_set():
                     raise NetworkError('busy')
                 if self._control_requested or self._remote_control or self._enable_queued:
+                    if touch!=self._touch_mode:raise NetworkError('busy')
                     return self._control_id
+                if touch and 'aoa_mouse' not in self._control_caps:raise NetworkError('unsupported')
+                self._touch_mode=touch
                 self._control_id += 1
                 self._enable_queued = True
                 try:
@@ -537,7 +552,25 @@ class AoaSession:
         with self._lock:
             self._require_control('aoa_mouse')
             if self._auto is not None:return
+            if self._touch_mode:raise NetworkError('control_disabled')
             self._queue_input('mouse',data)
+
+    def touch_report(self,x,y,down):
+        data=touch_bytes(x,y,down)
+        with self._lock:
+            self._require_control('aoa_mouse')
+            if not self._touch_mode:raise NetworkError('control_disabled')
+            if self._auto is not None or (not down and not self._contact):return
+            self._queue_input('touch',data)
+            self._contact=down
+
+    def _touch_tag(self):
+        return dict(touch_v=1) if self._touch_mode else {}
+
+    def _touch_failed(self):
+        self._io_metrics['touch_failed']+=1
+        self._disable_control('touch_unavailable')
+        self._send(15,dict(session_id=self._peer.session_id,enabled=False))
 
     def input_keepalive(self):
         with self._lock:
@@ -576,18 +609,20 @@ class AoaSession:
 
     def _auto_signal(self,signal):
         with self._lock:
+            held=False
             if self._auto is None:
-                self._auto=AutoCheck()
+                self._auto=AutoCheck(self._touch_mode)
+                held=self._touch_mode and (self._contact or self._hid.contact is not None)
                 self._clear_inputs()
             check=self._auto
             previous=check.step
-            valid=self._auto_valid() and check.accept(signal,self._control_id,time.monotonic())
+            valid=not held and self._auto_valid() and check.accept(signal,self._control_id,time.monotonic())
         if not valid:
             self._abort_auto(check.expired(time.monotonic()) or 11)
         elif check.step!=previous:
-            self._event('hid_progress',control_id=self._control_id,hid_step=check.step,hid_skip=check.skips[-1])
+            self._event('hid_progress',control_id=self._control_id,hid_step=check.step,hid_skip=check.skips[-1],**self._touch_tag())
             self._send(15,dict(session_id=self._peer.session_id,enabled=True,
-                               control_id=self._control_id,hid_auto_nonce=check.nonce))
+                               control_id=self._control_id,hid_auto_nonce=check.nonce,**self._touch_tag()))
 
     def _control_state(self,obj):
         if type(obj.get('enabled')) is not bool or obj.get('reason') not in ('user','denied','locked','stopped'):
@@ -598,7 +633,11 @@ class AoaSession:
             self._io_metrics['control_stale']+=1
             return
         matched=type(number) is int and number==self._control_id and self._control_requested and not self._input_release.is_set()
+        mode_ok=(type(obj.get('touch_v')) is int and obj['touch_v']==1) if self._touch_mode else 'touch_v' not in obj
         if obj['enabled']:
+            if matched and not mode_ok:
+                self._touch_failed()
+                return
             if 'hid_auto' in obj:
                 if matched and self._remote_control and obj['reason']=='user':
                     self._auto_signal(obj['hid_auto'])
@@ -609,7 +648,16 @@ class AoaSession:
             if obj['reason']!='user' or not self._granted or self._state!='streaming':
                 raise NetworkError('bad_state')
             self._remote_control = True
-            self._hid.enable(self._control_caps)
+            if self._touch_mode:
+                try:self._hid.enable(self._control_caps,touch=True)
+                except NetworkError as exc:
+                    if str(exc)=='hid_release_failed':
+                        self._cleanup_failed=True
+                        self._event('error',code='hid_release_failed')
+                    self._touch_failed()
+                    return
+            else:
+                self._hid.enable(self._control_caps)
             self._input_deadline = time.monotonic()+2
             self._io_metrics['control_grants']+=1
             # Status is coalesced and drained after ordered events. A pre-grant
@@ -620,24 +668,26 @@ class AoaSession:
                     fields=dict(status.metadata)
                     fields.pop('user_control_enabled')
                     self._event('status',**fields)
-            self._event('control',enabled=True,reason='user',control_id=self._control_id)
+            self._event('control',enabled=True,reason='user',control_id=self._control_id,**self._touch_tag())
             return
         if type(number) is int and number<self._control_id and not self._remote_control:return
         result={}
         test=obj.get('hid_test')
-        if matched and obj['reason']=='user' and self._auto_valid():
+        if mode_ok and matched and obj['reason']=='user' and self._auto_valid():
             result=self._auto.summary(test)
-        elif (matched and self._auto is None and self._remote_control and self._granted
+        elif (mode_ok and matched and self._auto is None and self._remote_control and self._granted
                 and self._state=='streaming' and time.monotonic()<self._input_deadline
                 and obj['reason']=='user' and type(test) is dict and test.get('result')==2):
             # A cancellation can overtake the first pulse when the phone drains its queue.
-            result=AutoCheck().summary(test)
+            result=AutoCheck(self._touch_mode).summary(test)
         self._disable_control(obj['reason'],**result)
 
     def _disable_control(self, reason, **summary):
         with self._lock:
             if self._auto is not None and not summary:
                 summary=dict(hid_result=2,hid_steps=0,hid_cause=3)
+            summary.update(self._touch_tag())
+            self._touch_mode=False
             self._auto=None
             changed = self._control_requested or self._remote_control or self._enable_queued or bool(self._hid and self._hid.registered)
             self._control_requested = self._remote_control = False
@@ -658,7 +708,11 @@ class AoaSession:
             if not self._auto_valid():
                 self._abort_auto(self._auto.expired(time.monotonic()) or 3)
                 return
-            self._auto.perform(self._hid,self._auto_valid)
+            try:self._auto.perform(self._hid,self._auto_valid)
+            except NetworkError:
+                if not self._touch_mode:raise
+                self._touch_failed()
+                return
         if self._input_release.is_set() or (self._remote_control and time.monotonic()>=self._input_deadline):
             with self._lock:
                 notify = self._disable_needed or self._control_requested or self._remote_control or bool(self._hid and self._hid.registered)
@@ -673,6 +727,7 @@ class AoaSession:
                     if self._input_release.is_set():break
                     item=self._input_commands.get_nowait()
                     if item is self._motion:self._motion=None
+                    if item is self._touch_motion:self._touch_motion=None
                     kind,data,queued=item
                 if kind!='enable':
                     wait_us=(time.perf_counter_ns()-queued)//1000
@@ -684,6 +739,10 @@ class AoaSession:
                     metrics['control_wait_max_ms']=max(metrics['control_wait_max_ms'],wait)
                     metrics['control_wait_total_ms']+=wait
                     metrics['control_wait_count']+=1
+                    if kind=='touch':
+                        metrics['touch_wait_count']+=1
+                        metrics['touch_wait_total_us']+=wait_us
+                        metrics['touch_wait_max_us']=max(metrics['touch_wait_max_us'],wait_us)
                     if kind=='keyboard':
                         metrics['keyboard_wait_max_ms']=max(metrics['keyboard_wait_max_ms'],wait)
                         metrics['keyboard_wait_count']+=1
@@ -696,12 +755,18 @@ class AoaSession:
                         continue
                     self._control_requested = True
                     self._remote_control = False
-                self._send(15,dict(session_id=self._peer.session_id,enabled=True,control_id=data,hid_auto_v=2))
+                self._send(15,dict(session_id=self._peer.session_id,enabled=True,control_id=data,hid_auto_v=2,**self._touch_tag()))
                 self._io_metrics['control_requests']+=1
             elif self._control_requested and self._remote_control and self._granted and self._state=='streaming':
                 if kind=='keyboard' and 'aoa_keyboard' in self._control_caps:
                     self._hid.keyboard(data)
-                elif kind=='mouse' and 'aoa_mouse' in self._control_caps:
+                elif kind=='touch' and self._touch_mode:
+                    try:self._hid.touch(data)
+                    except NetworkError:
+                        self._touch_failed()
+                        return
+                    metrics['touch_sent']+=1
+                elif kind=='mouse' and not self._touch_mode and 'aoa_mouse' in self._control_caps:
                     self._hid.mouse(data)
                     if data[1] or data[2]:
                         now=time.perf_counter_ns()
