@@ -18,6 +18,8 @@ class VideoDisplay(QLabel):
     input_error = Signal()
     release_requested = Signal()
     grant_requested = Signal()
+    focus_lost = Signal()
+    paused = False
     grant_pending = False
     focused = Signal()
 
@@ -62,7 +64,7 @@ class VideoDisplay(QLabel):
         control = f'画面内控制 · 移出暂停 · {mode} · F8 退出' if self.input_enabled else '只投屏'
         view = '1:1 · 中键拖动 · F9 适应窗口' if self.pixel_view else '适应窗口 · F9 原像素 1:1'
         if not self.input_enabled:
-            control = '等待手机 v3 主界面确认 · F8 取消' if self.grant_pending else 'F7 申请控制 · 只投屏'
+            control = '控制暂停 · 聚焦恢复 · F8 退出' if self.paused else ('等待控制 · F8 取消' if self.grant_pending else '只投屏 · F7 手动申请')
         self.setWindowTitle(f'{control} · {view} · CE-Connection AOA v3')
 
     def pending_control(self, pending):
@@ -541,7 +543,7 @@ class VideoDisplay(QLabel):
         self._drag = None
         self._pan_held = False
         if self.input_enabled or self.grant_pending:
-            self.release_requested.emit()
+            self.focus_lost.emit()
         self.release_all()
         super().focusOutEvent(event)
 

@@ -99,3 +99,46 @@ class Regrant(unittest.TestCase):
         self.drain()
         self.assertTrue(self.s._input_release.is_set())
         self.assertIn('手机 v3 主界面',self.v.status.text())
+
+    def test_scan_grant_pause_resume_stop(self):
+        s,v=self.s,self.v
+        v.disable_control()
+        s._control_tick()
+        self.drain()
+        v.update_controls()
+        v.control_attempted=False
+        v.accepting=True
+        v.presented=1
+        v.maybe_request_control()
+        self.assertFalse(v.control.isChecked())
+        s.scan_control=True
+        v.presented=0
+        v.maybe_request_control()
+        self.assertFalse(v.control.isChecked())
+        v.presented=1
+        v.maybe_request_control()
+        s._control_tick()
+        self.assertEqual(s._send.call_args.args[1]['scan_control_v'],1)
+        number=v.control_id
+        s._control_state(dict(enabled=True,reason='user',control_id=number))
+        self.drain()
+        self.assertTrue(v.control_allowed)
+        s._control_tick()
+        s._hid.reset_mock()
+        s.mouse_report(12,5,1)
+        s.keyboard_report(2,())
+        v.display.clearFocus()
+        self.assertTrue(v.display.paused)
+        self.assertFalse(v.control_allowed)
+        s._control_tick()
+        s._hid.mouse.assert_called_once_with(bytes(4))
+        s._hid.keyboard.assert_called_once_with(bytes(8))
+        s._hid.disable.assert_not_called()
+        self.assertTrue(s._remote_control)
+        v.display.setFocus()
+        self.assertTrue(v.control_allowed)
+        self.assertEqual(number,v.control_id)
+        QTest.keyClick(v.display,Qt.Key.Key_F8)
+        self.assertFalse(v.control.isChecked())
+        v.maybe_request_control()
+        self.assertFalse(v.control.isChecked())

@@ -17,6 +17,8 @@ internal data class CaptureOptions(val maxSize: Int, val fps: Int, val bitRate: 
 
 /** One pairing and one projection; bounded video, heartbeats and explicit per-session HID permission. */
 internal class AoaClient(private val instanceId: String, private val event: (String) -> Unit,
+    private val scanned: Boolean = false,
+    private val unlocked: () -> Boolean = { false },
     private val dispatch: ((() -> Unit) -> Unit) = { Handler(Looper.getMainLooper()).post(it) }) {
     private fun post(action: () -> Unit) = dispatch(action)
     private val lock = Object()
@@ -115,9 +117,9 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.19-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.20-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("chart_v", 2)
-                    .put("control_v", 1)
+                    .put("control_v", 1).apply { if (scanned) put("scan_control_v", 1) }
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
                 val hello = readMessage(2)
                 require(hello.getString("version") == "3.0-AOA-M1" && hello.getString("auth_method") == "one_time_token")
@@ -176,8 +178,11 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     @Volatile private var pendingControl: Any? = null
     private var numberedControl = false
     private var controlId = 0
-    @Volatile var onControlRequest: ((Any, Long) -> Unit)? = null
-    fun awaitingControl(ticket: Any) = pendingControl === ticket && isStreaming
+    private var scanRevoked = false
+    fun revokeScanControl() = synchronized(lock) {
+        scanRevoked = true
+        control(false, "user")
+    }
     val controlActive get() = controlGranted && isStreaming
     private fun capabilities() = JSONArray().put("aoa_keyboard").put("aoa_mouse")
     fun activeGrant(): Int = synchronized(lock) { if (controlActive) controlId else 0 }
@@ -216,7 +221,8 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     fun control(enabled: Boolean, reason: String, ticket: Any? = null, summary: JSONObject? = null, diagnostics: JSONObject? = null): Unit = synchronized(lock) {
         if ((enabled || ticket != null) && (ticket == null || ticket !== pendingControl)) return@synchronized
         if (!authenticated || closed) { controlGranted = false; return }
-        val grant = enabled && isStreaming && negotiated.isNotEmpty()
+        val grant = enabled && scanned && !scanRevoked && isStreaming && negotiated.isNotEmpty() &&
+            ActiveConnection.client === this && unlocked()
         if (!grant) {
             auto = null
             controls.removeAll { it.autoPulse }
@@ -468,10 +474,8 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                             }
                         }
                         if (ticket != null) {
-                            val deadline = android.os.SystemClock.elapsedRealtime() + 25_000L
-                            post {
-                                if (awaitingControl(ticket)) onControlRequest?.invoke(ticket, deadline) ?: control(false, "denied", ticket)
-                            }
+                            val compatible = json.opt("scan_control_v") == 1L
+                            control(compatible, "denied", ticket)
                         }
                     }
                     else control(false, "denied")
@@ -485,8 +489,9 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     fun stop(reason: String) {
         if (closed || stopping) return
         if (!authenticated) { close(); return }
+        stopping = true
         control(false, if (reason == "locked") "locked" else "stopped")
-        stopping = true; clearVideo()
+        clearVideo()
         synchronized(lock) {
             controls.clear()
             sendJson(12, session().put("reason", reason))

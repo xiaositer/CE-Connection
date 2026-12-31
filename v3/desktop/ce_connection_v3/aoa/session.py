@@ -148,6 +148,8 @@ class AoaSession:
         self._enable_queued = self._disable_needed = False
         self._peer_released = False
         self._control_caps = []
+        self.scan_control = False
+        self._paused = self._neutral_pending = False
         self._input_deadline = 0.0
         self._pairing_deadline = 0.0
         self.reconnect = None
@@ -546,7 +548,7 @@ class AoaSession:
 
     def _require_control(self, capability):
         with self._lock:
-            if (not self._control_requested or not self._remote_control or not self._granted
+            if (self._paused or not self._control_requested or not self._remote_control or not self._granted
                     or self._state!='streaming' or capability not in self._control_caps
                     or self._input_release.is_set()):
                 raise NetworkError('control_disabled')
@@ -589,6 +591,21 @@ class AoaSession:
                 raise NetworkError('control_disabled')
             self._input_deadline = time.monotonic()+2
 
+    def pause_inputs(self, paused):
+        """Queue neutral reports on the USB owner; never resume old queued input."""
+        with self._lock:
+            if not self._remote_control or self._input_release.is_set():
+                return False
+            if paused and self._auto is not None:
+                self.release_inputs()
+                return False
+            if paused and not self._paused:
+                self._clear_inputs()
+                self._neutral_pending=True
+                self._wake_control()
+            self._paused=paused
+            return True
+
     def release_inputs(self):
         with self._lock:
             active = self._control_requested or self._remote_control or bool(self._hid and self._hid.registered)
@@ -608,7 +625,7 @@ class AoaSession:
 
     def _auto_valid(self):
         now=time.monotonic()
-        return (self._auto is not None and not self._auto.expired(now)
+        return (not self._paused and not self._neutral_pending and self._auto is not None and not self._auto.expired(now)
                 and self._remote_control and self._control_requested and self._granted
                 and self._state=='streaming' and not self._stop_requested and not self._quit.is_set()
                 and not self._input_release.is_set() and now<self._input_deadline
@@ -732,6 +749,7 @@ class AoaSession:
             if self._auto is not None and not summary:
                 summary=dict(hid_result=2,hid_steps=0,hid_cause=3)
             summary.update(self._touch_tag())
+            self._paused=self._neutral_pending=False
             self._touch_mode=False
             self._auto=None
             changed = self._control_requested or self._remote_control or self._enable_queued or bool(self._hid and self._hid.registered)
@@ -766,10 +784,23 @@ class AoaSession:
             self._disable_control('expired' if expired else 'stopped')
             if notify:
                 self._send(15,dict(session_id=self._peer.session_id,enabled=False))
+        with self._lock:
+            neutral=self._neutral_pending
+            self._neutral_pending=False
+        if neutral:
+            try:
+                if 1 in self._hid.registered:self._hid.keyboard(bytes(8))
+                if 2 in self._hid.registered:self._hid.mouse(bytes(4))
+                if 3 in self._hid.registered and self._hid.contact is not None:
+                    self._hid.touch(self._hid.contact)
+                    self._diag_contact=False
+            except NetworkError:
+                self.release_inputs()
+                return
         for _ in range(8):
             try:
                 with self._lock:
-                    if self._input_release.is_set():break
+                    if self._input_release.is_set() or self._paused or self._neutral_pending:break
                     item=self._input_commands.get_nowait()
                     if item is self._motion:self._motion=None
                     if item is self._touch_motion:self._touch_motion=None
@@ -800,9 +831,9 @@ class AoaSession:
                         continue
                     self._control_requested = True
                     self._remote_control = False
-                self._send(15,dict(session_id=self._peer.session_id,enabled=True,control_id=data,hid_auto_v=2,**self._touch_tag()))
+                self._send(15,dict(session_id=self._peer.session_id,enabled=True,control_id=data,hid_auto_v=2,**({'scan_control_v':1} if self.scan_control else {}),**self._touch_tag()))
                 self._io_metrics['control_requests']+=1
-            elif self._control_requested and self._remote_control and self._granted and self._state=='streaming':
+            elif not self._paused and not self._neutral_pending and self._control_requested and self._remote_control and self._granted and self._state=='streaming':
                 if kind=='keyboard' and 'aoa_keyboard' in self._control_caps:
                     self._hid.keyboard(data)
                 elif kind=='touch' and self._touch_mode:
@@ -1139,6 +1170,7 @@ class AoaSession:
                             or len(set(caps))!=len(caps) or obj.get('channel_id')!=self._channel_id):
                         raise NetworkError('version')
                     numbered=type(obj.get('control_v')) is int and obj['control_v']==1
+                    self.scan_control = numbered and type(obj.get('scan_control_v')) is int and obj['scan_control_v']==1
                     self._control_caps = caps if numbered and self._bulk.protocol_version>=2 else []
                     instance = valid_uuid(obj['app_instance_id'])
                     app_version = obj['app_version']

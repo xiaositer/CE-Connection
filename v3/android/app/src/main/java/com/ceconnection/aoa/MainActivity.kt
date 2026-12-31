@@ -30,63 +30,7 @@ class MainActivity : Activity() {
     private var foreground = false
     private var permissionPending = false
     private var dialog: AlertDialog? = null
-    private var controlPrompt: AlertDialog? = null
-    private var controlTicket: Any? = null
-    private var controlOwner: AoaClient? = null
-    private var controlDeadline = 0L
-    private val controlTimeout = Runnable { checkRequest() }
-
-    private fun clearRequest() {
-        val ticket = controlTicket ?: return
-        main.removeCallbacks(controlTimeout)
-        controlTicket = null
-        controlOwner?.control(false, "denied", ticket)
-        controlOwner = null
-        controlPrompt?.dismiss()
-        controlPrompt = null
-    }
-
-    private fun checkRequest() {
-        val ticket = controlTicket ?: return
-        val c = controlOwner ?: return
-        fun valid() = !isFinishing && !isDestroyed && client === c &&
-            ActiveConnection.client === c && c.awaitingControl(ticket) &&
-            SystemClock.elapsedRealtime() < controlDeadline &&
-            !getSystemService(KeyguardManager::class.java).isKeyguardLocked &&
-            getSystemService(PowerManager::class.java).isInteractive
-        if (!valid()) { clearRequest(); return }
-        if (!foreground || controlPrompt != null) return
-        fun eligible() = foreground && valid() && controlTicket === ticket
-        val touch = c.touchMode
-        controlPrompt = AlertDialog.Builder(this).setTitle(if (touch) "允许外接触控实验模式？" else "允许本次电脑控制？")
-        .setMessage(if (touch) "允许已配对电脑通过 USB 模拟单指触控和键盘。触控可能落在其他应用，请用手机手指确认。锁屏、停止或断开后结束。"
-            else "允许这次已配对连接通过 USB 键盘和鼠标操作手机。锁屏、停止或断开后结束。")
-        .setNegativeButton("拒绝") { _, _ -> c.control(false, "denied", ticket) }
-        .setOnCancelListener { c.control(false, "denied", ticket) }
-        .setPositiveButton("本次允许", null).show()
-        val dialog = checkNotNull(controlPrompt)
-        var fingerId = -1
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnTouchListener { button, event ->
-            val clean = internalFinger(event) && event.x >= 0 && event.x < button.width &&
-                event.y >= 0 && event.y < button.height && dialog.window?.decorView?.hasWindowFocus() == true
-            when {
-                !clean || event.actionMasked == android.view.MotionEvent.ACTION_CANCEL -> fingerId = -1
-                event.actionMasked == android.view.MotionEvent.ACTION_DOWN -> fingerId = event.deviceId
-                event.actionMasked == android.view.MotionEvent.ACTION_UP && fingerId == event.deviceId -> {
-                    fingerId = -1
-                    val grant = eligible() && controlPrompt === dialog
-                    c.control(grant, if (grant) "user" else "denied", ticket)
-                    dialog.dismiss()
-                }
-            }
-            true
-        }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { /* Touch-only consent. */ }
-        dialog.setOnDismissListener {
-            if (controlTicket === ticket) clearRequest()
-        }
-    }
-
+    private var scanConsent: Pairing? = null
     private val usbPermission = "com.ceconnection.aoa.USB_PERMISSION"
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -104,7 +48,6 @@ class MainActivity : Activity() {
     private val expiry = object : Runnable {
         override fun run() {
             val p = pairing
-            checkRequest()
             if (foreground) diagnostics.text = "最近采集：${ExitHistory.latest(this@MainActivity)}\n" +
                 "上次进程退出：$previousExit（可能与采集无关）\n" +
                 "键鼠控制：" + (if (client?.controlActive == true) "已开启，电脑按 F8 退出" else "未开启") + "\n" +
@@ -123,7 +66,7 @@ class MainActivity : Activity() {
         layout.addView(TextView(this).apply { text = "CE v3 AOA · ${packageManager.getPackageInfo(packageName, 0).versionName}\nUSB 配件连接，无需 IP。每次共享都需系统授权。" })
         text = TextView(this); layout.addView(text)
         fun button(label: String, action: () -> Unit) { layout.addView(Button(this).apply { text = label; setOnClickListener { action() } }) }
-        button("扫码连接并申请投屏") {
+        button("扫码连接并同意本次键鼠控制") {
             if (client?.isClosed == false) { show("请先停止当前连接"); return@button }
             clearPairing()
             if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) scan()
@@ -131,19 +74,19 @@ class MainActivity : Activity() {
         }
         button("高级手动配置") { manual() }
         button("手动申请屏幕共享") { requestProjection(manual = true) }
-        button("关闭本次控制") { client?.control(false, "user"); show("已关闭本次控制") }
+        button("关闭本次控制") { client?.revokeScanControl(); show("已关闭本次控制，恢复需重新扫码") }
         button("键鼠 / 触控自动测试") {
             val current = client
             if (foreground && current === ActiveConnection.client && current?.controlActive == true) {
                 if (current.supportsAuto(current.activeGrant())) startActivity(Intent(this, HidCheckActivity::class.java))
-                else show("请使用桌面 2116 或更新版本，并授权键盘和鼠标")
-            } else show("请先在电脑勾选键鼠控制，在手机允许并保持投屏窗口聚焦")
+                else show("请使用桌面 2121 或更新版本并扫码连接")
+            } else show("请扫码连接并聚焦投屏窗口，确认电脑已开启控制")
         }
         button("外接触控手动诊断") {
             val current = client
             if (foreground && current === ActiveConnection.client && current?.controlActive == true && current.touchMode)
                 startActivity(Intent(this, HidCheckActivity::class.java).putExtra("manualDiagnostic", true))
-            else show("请先在电脑选择外接触控实验模式并在手机授权")
+            else show("请扫码连接并在电脑选择绝对触控")
         }
         button("停止并断开") { end("已停止，需重新配对") }
         button("打开清晰度测试图") {
@@ -152,7 +95,7 @@ class MainActivity : Activity() {
                 startActivity(Intent(this, QualityChartActivity::class.java))
             } else show("请在投屏开始后打开测试图")
         }
-        layout.addView(TextView(this).apply { text = "扫码仅离线解析。相机拒绝时可粘贴电脑提供的配对 JSON；不打开其中的链接。反控还需手机明确许可，中文任意文本不支持。" })
+        layout.addView(TextView(this).apply { text = "扫码仅离线解析。相机拒绝时可粘贴电脑提供的配对 JSON；不打开其中的链接。扫码即同意本次共享期间电脑可操作手机及其他应用。手动粘贴仅投屏。" })
         diagnostics = TextView(this)
         layout.addView(diagnostics)
         setContentView(ScrollView(this).apply { addView(layout) })
@@ -161,7 +104,7 @@ class MainActivity : Activity() {
         show("请在电脑选择 USB 设备并显示 AOA 配对码，然后扫码")
     }
     private fun show(value: String) { if (!isDestroyed) text.text = value }
-    private fun clearPairing() { pairing?.clear(); pairing = null; candidate = null; scannedPairing = false }
+    private fun clearPairing() { pairing?.clear(); pairing = null; scanConsent = null; candidate = null; scannedPairing = false }
     private fun requestProjection(manual: Boolean = false) {
         val c = client
         if (c == null || !c.canAuthorize) {
@@ -207,6 +150,7 @@ class MainActivity : Activity() {
         try {
             val p = Pairing.parse(raw); pairing = p
             if (scanned) {
+                scanConsent = p
                 scannedPairing = true
                 if (foreground) connectMatched()
                 return
@@ -242,7 +186,10 @@ class MainActivity : Activity() {
         }
         captureStarting = false
         if (!p.validNow()) { clearPairing(); show("配对码已过期"); return }
-        val c = AoaClient(UUID.randomUUID().toString(), { message -> show(message) })
+        val c = AoaClient(UUID.randomUUID().toString(), { message -> show(message) },
+            scanned = scanConsent === p,
+            unlocked = { !getSystemService(KeyguardManager::class.java).isKeyguardLocked &&
+                getSystemService(PowerManager::class.java).isInteractive })
         client = c; ActiveConnection.client = c; connected = a
         c.onProjectionRequest = { if (client === c) requestProjection() }
         c.onStop = { reason ->
@@ -250,14 +197,6 @@ class MainActivity : Activity() {
                 if (captureStarting) startService(Intent(this, CaptureService::class.java).setAction("STOP"))
                 else c.released(reason, true)
             }
-        }
-        c.onControlRequest = { ticket, deadline ->
-            clearRequest()
-            controlTicket = ticket
-            controlOwner = c
-            controlDeadline = deadline
-            main.postDelayed(controlTimeout, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
-            checkRequest()
         }
         if (runCatching { a.serial == p.channel }.getOrDefault(false).not()) { c.close(); clearPairing(); show("USB 配件标识与二维码不符，请重新配对"); return }
         val token = p.consumeToken(); val pin = p.pin; val channel = p.channel
@@ -273,6 +212,7 @@ class MainActivity : Activity() {
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         super.onActivityResult(request, result, data)
         if (request == 11) {
+            if (!scanning) return
             scanning = false
             if (result == RESULT_OK) acceptQr(data?.getStringExtra("pairing_qr") ?: "", scanned = true) else show("扫码已取消，可重试或使用高级手动配置")
         } else if (request > 100) {
@@ -314,7 +254,6 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         foreground = true
-        checkRequest()
         if (scannedPairing) connectMatched()
         startGrantedCapture()
         requestProjection()
@@ -325,7 +264,6 @@ class MainActivity : Activity() {
     }
     override fun onPause() {
         foreground = false
-        if (controlPrompt != null) clearRequest()
         super.onPause()
     }
     override fun onStop() {
@@ -338,7 +276,6 @@ class MainActivity : Activity() {
         super.onStop()
     }
     override fun onDestroy() {
-        clearRequest()
         main.removeCallbacks(expiry)
         unregisterReceiver(receiver)
         clearPairing(); dialog?.dismiss()

@@ -25,7 +25,7 @@ class ScanActivity : Activity() {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         scanner = DecoratedBarcodeView(this).apply {
-            setStatusText("请扫描电脑上的v3 AOA配对二维码")
+            setStatusText("仅扫可信电脑。扫码即同意本次共享期间电脑可用键鼠操作手机")
             barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
             barcodeView.addStateListener(object : CameraPreview.StateListener {
                 override fun previewSized() {}
