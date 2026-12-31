@@ -59,6 +59,9 @@ class VirtualSession(unittest.TestCase):
         d.setFocus()
         self.app.processEvents()
         self.tag=dict(touch_v=1) if self.touch else {}
+        self.assertFalse(v.control.isChecked())
+        self.assertTrue(v.touch_option.isChecked())
+        self.assertEqual(v.touch_profile.currentData(),2)
         v.touch_option.setChecked(self.touch)
         v.touch_profile.setCurrentIndex(getattr(self,"profile_index",0))
         v.control.setChecked(True)
@@ -135,6 +138,14 @@ class LegacyTouch(OfflineTouch):
 
 
 class OfflineHid(VirtualSession):
+    def test_wheel_summary(self):
+        old=dict(kind="stopped", t_ms=3000, run_ms=1000)
+        new=dict(kind="stopped", t_ms=6000, run_ms=1000, wheel_started=5,
+                 wheel_completed=4, wheel_cancelled=1, wheel_edge_skip=0)
+        report=comparison(map(json.dumps,[old,new]))
+        for label, count in zip(("开始","完成","取消","边缘跳过"),(5,4,1,0)):
+            self.assertIn(f"桌面滚轮{label} | 未测 | {count}",report)
+
     def test_virtual_usb(self):
         d,s=self.view.display,self.view.session
         left=Qt.MouseButton.LeftButton

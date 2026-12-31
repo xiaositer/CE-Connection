@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
 from .decoder import Decoder
 from .performance import StreamSettings, RateWindow, NetworkRateWindow
 from .qr_image import qr_image
-from .video_display import VideoDisplay
+from .video_display import VideoDisplay, WHEEL_FIELDS
 from .devices import device_entries, phone_model
 from .connection_guide import connection_hint, _global_hint
 
@@ -156,20 +156,21 @@ class AoaWindow(QMainWindow):
         self.qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.qr)
         self.control = QCheckBox('启用 AOA2 HID 键鼠（默认关闭，需手机本次确认）')
-        self.touch_option = QCheckBox('实验性绝对触控 · 仅左键单指点击和拖动，需手机支持')
-        self.touch_option.setToolTip('默认相对鼠标。先停止控制再切换模式。触控无悬停、右键和滚轮，保留键盘。')
+        self.touch_option = QCheckBox('绝对触控 · 左键点击和拖动，MT 支持滚轮滑动')
+        self.touch_option.setToolTip('默认 MT 单触点，取消勾选改为相对鼠标。先停止控制再切换。旧单点无滚轮。')
         self.touch_profile = QComboBox()
-        self.touch_profile.addItem('MT 单触点（实验）',2)
+        self.touch_profile.addItem('MT 单触点（默认）',2)
         self.touch_profile.addItem('旧单点（对照）',1)
         self.touch_profile.setEnabled(False)
         self.touch_option.toggled.connect(lambda value: self.touch_profile.setEnabled(value and self.touch_option.isEnabled()))
+        self.touch_option.setChecked(True)
         touch_row = QHBoxLayout()
         touch_row.addWidget(self.touch_option)
         touch_row.addWidget(self.touch_profile)
         layout.addLayout(touch_row)
         self.active_profile = 0
         layout.addWidget(self.control)
-        semantics = QLabel('手机 v3 主界面确认后，在投屏窗口操作。F8 退出控制，切换窗口也会关闭。\n电脑指针可自由进出画面，仅画面内转发键鼠，实际点击位置请看手机指针。')
+        semantics = QLabel('手机 v3 主界面确认后，在投屏窗口操作。F8 退出控制，切换窗口也会关闭。\n电脑指针可自由进出画面，仅画面内转发键鼠，相对模式请看手机指针，MT 滚轮请避开边缘。')
         semantics.setWordWrap(True);layout.addWidget(semantics)
         self.status = QLabel('未连接；请点击刷新，明确选择设备。')
         self.status.setWordWrap(True);self.status.setTextFormat(Qt.TextFormat.PlainText)
@@ -305,7 +306,7 @@ class AoaWindow(QMainWindow):
         if self.session and state=='streaming' and not self.capabilities:
             self.control.setText('AOA2 HID 不可用（设备/手机未协商键鼠能力）')
         else:
-            self.control.setText(('实验单指触控 · F8 退出' if self.display.touch_mode else '相对鼠标 · 请看手机指针 · F8 退出') if self.control_allowed else
+            self.control.setText(('单指触控 · F8 退出' if self.display.touch_mode else '相对鼠标 · 请看手机指针 · F8 退出') if self.control_allowed else
                                  '已允许，请在 8 秒内聚焦投屏窗口' if self.focus_deadline else
                                  '正在释放上次控制，随后重新申请' if self.retry_until else
                                  '等待确认，请在手机前台的 v3 应用中允许本次控制' if self.control.isChecked() else
@@ -529,6 +530,7 @@ class AoaWindow(QMainWindow):
             self.touch_profile.setEnabled(False)
             self.display.touch_mode = self.touch_option.isChecked()
             self.active_profile = self.touch_profile.currentData() if self.display.touch_mode else 0
+            self.display.touch_wheel = self.active_profile == 2
             self.control_id = (self.session.set_control_enabled(True, touch=True, mt=self.active_profile==2)
                                if self.display.touch_mode else self.session.set_control_enabled(True))
             self.retry_until=0
@@ -841,6 +843,7 @@ class AoaWindow(QMainWindow):
         if not self.quality:return {}
         self.sample_geometry()
         result=self.quality.snapshot(time.perf_counter_ns(),reset)
+        result.update({key:self.display.wheel_metrics[key] for key in WHEEL_FIELDS})
         if self.decoder:
             result.update(overwritten_images=self.decoder.performance_snapshot().overwritten_images,
                           presented=self.presented)
@@ -957,6 +960,7 @@ class AoaWindow(QMainWindow):
                     if isinstance(self.monitor,Monitor):
                         self.monitor.new_session()
                         self.log_location.setText('本机监控日志 · v3/.runtime/monitor/aoa.jsonl')
+                    self.display.wheel_metrics.clear()
                     self.quality=Quality(self.settings,time.perf_counter_ns(),self.scene.currentIndex())
                     self.presented=self.present_ns=0;self.actual_size=None;self.metrics_due=0
                     self.decoder=Decoder(source=self.session.take_video,notify=lambda:self.notice.frame.emit(token),

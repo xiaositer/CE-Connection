@@ -16,6 +16,7 @@ class Regrant(unittest.TestCase):
         fixture.setUp()
         self.s=fixture.s
         self.v=v=AoaWindow(monitor=Mock())
+        v.touch_option.setChecked(False)
         v.timer.stop()
         v.keepalive.stop()
         v.session=self.s

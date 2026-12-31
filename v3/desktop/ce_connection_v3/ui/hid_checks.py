@@ -47,6 +47,7 @@ class InputChecks(unittest.TestCase):
 
     def setUp(self):
         self.view = AoaWindow()
+        self.view.touch_option.setChecked(False)
         self.view.timer.stop()
         self.view.keepalive.stop()
         self.view.session = Mock(state='streaming')

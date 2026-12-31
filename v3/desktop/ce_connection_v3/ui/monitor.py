@@ -13,6 +13,7 @@ from .chart_report import ChartReport
 COUNTS = ('rx_messages tx_messages rx_plain_bytes rx_polls_expired last_message_type '
           'configs frames_received frames_accepted pending_bytes buffered_bytes rx_ping '
           'rx_pong tx_ping tx_pong last_complete_age_ms write_kind').split()
+COUNTS += 'wheel_started wheel_completed wheel_cancelled wheel_edge_skip'.split()
 METRICS = ('epoch generation video_bytes_received backpressure_events idr_requests '
            'idr_received queued_au queued_bytes waiting_idr presented queue_ms idr_ms '
            'peak_au decoded_mfps presented_mfps received_mfps decode_us convert_us present_us').split()

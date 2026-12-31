@@ -248,11 +248,14 @@ def comparison(lines):
                 touch_max/1000 if touch_n and touch_max is not None else None,
                 f"{max(deviations)/100:.2f}%" if deviations else None,
                 count,wait if count else None,number("run_gap_p95_ms"),number("run_gap_p99_ms"),
-                number("backpressure_events"))
+                number("backpressure_events"),
+                number("wheel_started"), number("wheel_completed"),
+                number("wheel_cancelled"), number("wheel_edge_skip"))
 
     rows = [metrics(r) for r in runs]
     names = ("桌面版本","时长 ms","控制模式记录","手动触控报告","触控失败","触控平均等待 ms","触控最长等待 ms","五点最大已测偏差",
-             "控制出队条数","控制最长等待 ms","呈现间隔 P95 ms","呈现间隔 P99 ms","背压次数")
+             "控制出队条数","控制最长等待 ms","呈现间隔 P95 ms","呈现间隔 P99 ms","背压次数",
+             "桌面滚轮开始","桌面滚轮完成","桌面滚轮取消","桌面滚轮边缘跳过")
     output = ["指标 | 前次 | 最近" if len(rows)==2 else "指标 | 最近（无前次记录）"]
     for name, values in zip(names,zip(*rows)):
         output.append(" | ".join([name]+[str(v) if v is not None else "未测" for v in values]))

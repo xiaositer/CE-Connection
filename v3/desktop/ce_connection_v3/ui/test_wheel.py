@@ -1,0 +1,99 @@
+"""Manual wheel input tests, isolated from physical devices."""
+import os
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+import unittest
+from types import SimpleNamespace as NS
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QImage
+from PySide6.QtWidgets import QApplication
+from .window import AoaWindow
+from .monitor import safe_fields
+from .video_display import WHEEL_FIELDS
+
+
+class Wheel(unittest.TestCase):
+    def setUp(self):
+        self.app = QApplication.instance() or QApplication([])
+        v = self.view = AoaWindow()
+        v.timer.stop()
+        v.keepalive.stop()
+        d = self.d = v.display
+        d.hasFocus = lambda: True
+        d.resize(500, 500)
+        img = QImage(200,400,QImage.Format.Format_RGB888)
+        img.fill(Qt.GlobalColor.black)
+        d.present(img)
+        d.touch_mode = d.touch_wheel = True
+        d.enable_input(True)
+        self.reports = []
+        d.touch_report.connect(lambda *r: self.reports.append(r))
+
+    def tearDown(self):
+        self.view.close_ready = True
+        self.view.close()
+
+    def event(self, x=250, y=250, delta=120):
+        return NS(position=lambda: QPointF(x,y), angleDelta=lambda: QPoint(0,delta),
+                  button=lambda: Qt.MouseButton.LeftButton, buttons=lambda: Qt.MouseButton.NoButton,
+                  modifiers=lambda: Qt.KeyboardModifier.NoModifier, accept=lambda:None, ignore=lambda:None)
+
+    def finish(self):
+        for _ in range(40):
+            self.d._wheel_tick()
+        self.assertFalse(self.d._wheel_timer.isActive())
+
+    def test_default(self):
+        self.assertFalse(self.view.control.isChecked())
+        self.assertTrue(self.view.touch_option.isChecked())
+        self.assertEqual(self.view.touch_profile.currentData(),2)
+
+    def test_edges(self):
+        for e in [self.event(1), self.event(128), self.event(y=450), self.event(y=49,delta=-120)]:
+            self.d.wheelEvent(e)
+        self.assertFalse(self.reports)
+        self.assertEqual(self.d.wheel_metrics["wheel_edge_skip"],3)
+
+    def test_reverse_and_limit(self):
+        d = self.d
+        d.wheelEvent(self.event(delta=60))
+        self.assertFalse(self.reports)
+        d.wheelEvent(self.event(delta=60))
+        self.assertGreater(self.reports[1][1],self.reports[0][1])
+        d.wheelEvent(self.event(delta=-2400))
+        self.assertEqual(self.reports[2][2],False)
+        self.finish()
+        self.assertEqual([d.wheel_metrics[k] for k in WHEEL_FIELDS],[5,4,1,0])
+        self.assertEqual(safe_fields(dict(d.wheel_metrics)),dict(d.wheel_metrics))
+
+    def test_click_preempts_and_drag_blocks(self):
+        d = self.d
+        d.wheelEvent(self.event())
+        d.mouse_button(self.event(x=235), True)
+        d.wheelEvent(self.event())
+        d.mouse_button(self.event(x=235), False)
+        self.finish()
+        self.assertEqual([r[2] for r in self.reports],[True,True,False,True,False])
+        self.assertEqual(self.reports[-2][:2],self.reports[-1][:2])
+
+    def test_interruptions(self):
+        d = self.d
+        for stop in [lambda:d.leaveEvent(QEvent(QEvent.Type.Leave)),
+                     lambda:d.mouseMoveEvent(self.event(x=0)),
+                     lambda:d.mouseMoveEvent(self.event(x=180)),
+                     lambda:d.set_pixel_view(True),
+                     lambda:d.enable_input(False)]:
+            self.reports.clear()
+            d.wheelEvent(self.event(delta=360))
+            stop()
+            self.finish()
+            self.assertEqual([r[2] for r in self.reports],[True,True,False])
+            self.assertEqual(self.reports[-1][:2],self.reports[-2][:2])
+
+    def test_inactive_modes(self):
+        d = self.d
+        d.automatic=True
+        d.wheelEvent(self.event())
+        d.automatic=False
+        d.touch_wheel=False
+        d.wheelEvent(self.event())
+        self.assertFalse(self.reports)
