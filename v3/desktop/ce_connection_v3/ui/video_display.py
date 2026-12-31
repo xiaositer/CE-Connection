@@ -16,8 +16,6 @@ class VideoDisplay(QLabel):
     touch_report = Signal(int, int, bool)
     mouse_report = Signal(int, int, int, int)
     input_error = Signal()
-    release_requested = Signal()
-    grant_requested = Signal()
     focus_lost = Signal()
     paused = False
     grant_pending = False
@@ -61,10 +59,10 @@ class VideoDisplay(QLabel):
 
     def _title(self):
         mode = ('MT 触控 · 滚轮滑动' if self.touch_wheel else '旧单点') if self.touch_mode else '相对鼠标'
-        control = f'画面内控制 · 移出暂停 · {mode} · F8 退出' if self.input_enabled else '只投屏'
+        control = f'画面内控制 · 移出暂停 · {mode}' if self.input_enabled else '只投屏'
         view = '1:1 · 中键拖动 · F9 适应窗口' if self.pixel_view else '适应窗口 · F9 原像素 1:1'
         if not self.input_enabled:
-            control = '控制暂停 · 聚焦恢复 · F8 退出' if self.paused else ('等待控制 · F8 取消' if self.grant_pending else '只投屏 · F7 手动申请')
+            control = '控制暂停 · 聚焦恢复' if self.paused else ('等待控制' if self.grant_pending else '只投屏')
         self.setWindowTitle(f'{control} · {view} · CE-Connection AOA v3')
 
     def pending_control(self, pending):
@@ -227,15 +225,6 @@ class VideoDisplay(QLabel):
 
     def key_event(self, event, pressed):
         if pressed:self._stop_wheel()
-        if event.key()==Qt.Key.Key_F7.value and not self.input_enabled:
-            if pressed and not event.isAutoRepeat() and not event.modifiers():
-                self.grant_requested.emit()
-            event.accept()
-            return
-        if event.key()==Qt.Key.Key_F8.value:
-            if pressed and not event.isAutoRepeat():self.release_requested.emit()
-            event.accept()
-            return
         if self.automatic:
             event.accept()
             return

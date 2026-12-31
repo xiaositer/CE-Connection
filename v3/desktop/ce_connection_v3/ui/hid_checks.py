@@ -47,10 +47,11 @@ class InputChecks(unittest.TestCase):
 
     def setUp(self):
         self.view = AoaWindow()
-        self.view.touch_option.setChecked(False)
+        self.view.display.touch_mode=False
+        self.view.display.touch_wheel=False
         self.view.timer.stop()
         self.view.keepalive.stop()
-        self.view.session = Mock(state='streaming')
+        self.view.session = Mock(state='streaming',scan_control=True)
         self.view.capabilities = {'aoa_mouse','aoa_keyboard'}
         self.view.update_controls()
         self.display = self.view.display
@@ -172,14 +173,14 @@ class InputChecks(unittest.TestCase):
 
     def test_pending_and_late_grant(self):
         v = self.view
-        v.control.setChecked(True)
-        v.session.set_control_enabled.assert_called_once_with(True)
+        v.request_scan_control()
+        v.session.set_control_enabled.assert_called_once_with(True,touch=True,mt=True)
         v.handle_event(NS(kind='status',metadata=dict(state='streaming',
                        projection_granted=True,user_control_enabled=False)))
-        self.assertTrue(v.control.isChecked())
+        self.assertIsNotNone(v.control_id)
         self.display.mouse_button(self.event(60,10),True)
         v.session.mouse_report.assert_not_called()
-        v.control.setChecked(False)
+        v.disable_control()
         v.session.release_inputs.reset_mock()
         v.handle_event(NS(kind='control',metadata=dict(enabled=True)))
         self.assertFalse(self.display.input_enabled)
@@ -189,14 +190,15 @@ class InputChecks(unittest.TestCase):
         v=self.view
         d=self.display
         v.session.set_control_enabled.side_effect=[1,2]
-        v.control.setChecked(True)
-        v.control.setChecked(False)
-        v.control.setChecked(True)
+        v.request_scan_control()
+        v.disable_control()
+        v.request_scan_control()
         v.handle_event(NS(kind='control',metadata=dict(enabled=True,control_id=1)))
         self.assertFalse(d.input_enabled)
         self.assertEqual(v.control_id,2)
-        self.assertTrue(v.control.isChecked())
-        v.focus_deadline=float('inf')
+        self.assertIsNotNone(v.control_id)
+        d.paused=True
+        d.isVisible=lambda:True
         d.isActiveWindow=lambda:True
         d.focusInEvent(QFocusEvent(QEvent.Type.FocusIn,Qt.FocusReason.MouseFocusReason))
         self.assertTrue(d.input_enabled)
@@ -205,7 +207,7 @@ class InputChecks(unittest.TestCase):
         v.session.mouse_report.assert_not_called()
         d.mousePressEvent(self.event(80,10))
         v.session.mouse_report.assert_called_once()
-        d.keyPressEvent(NS(key=lambda:Qt.Key.Key_F8.value,isAutoRepeat=lambda:False,accept=lambda:None))
+        d.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
         self.assertFalse(v.control_allowed)
         self.assertFalse(d.buttons)
 
@@ -213,11 +215,12 @@ class InputChecks(unittest.TestCase):
         v=self.view
         d=v.display
         v.session.set_control_enabled.return_value=1
-        v.control.setChecked(True)
+        v.request_scan_control()
         d.show()
         d.activateWindow()
         self.app.processEvents()
-        v.focus_deadline=float('inf')
+        d.paused=True
+        d.isVisible=lambda:True
         v.focus_control()
         v.handle_event(NS(kind='hid_progress',metadata=dict(control_id=1,hid_step=0)))
         v.session.confirm_hid_focus.assert_called_once_with(1,0)
@@ -225,7 +228,7 @@ class InputChecks(unittest.TestCase):
         v.keyboard(1,(4,))
         v.session.mouse_report.assert_not_called()
         v.session.keyboard_report.assert_not_called()
-        d.keyPressEvent(NS(key=lambda:Qt.Key.Key_F8.value,isAutoRepeat=lambda:False,accept=lambda:None))
+        d.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
         self.assertIsNone(v.auto_step)
         self.assertFalse(v.control_allowed)
         v.session.release_inputs.assert_called_once()
@@ -233,7 +236,7 @@ class InputChecks(unittest.TestCase):
     def test_auto_requires_focus(self):
         v=self.view
         v.session.set_control_enabled.return_value=1
-        v.control.setChecked(True)
+        v.request_scan_control()
         v.control_allowed=True
         v.display.hasFocus=lambda:False
         v.handle_event(NS(kind='hid_progress',metadata=dict(control_id=1,hid_step=0)))
@@ -259,8 +262,9 @@ class InputChecks(unittest.TestCase):
         d.activateWindow()
         self.app.processEvents()
         d.clearFocus()
-        self.view.control.setChecked(True)
-        self.view.focus_deadline=float('inf')
+        self.view.request_scan_control()
+        d.paused=True
+        d.isVisible=lambda:True
         QTest.mouseClick(d,Qt.MouseButton.LeftButton,pos=QPoint(70,45))
         self.assertTrue(d.input_enabled)
         self.view.session.mouse_report.assert_not_called()
@@ -269,8 +273,9 @@ class InputChecks(unittest.TestCase):
 
     def test_native_activation_click(self):
         d=self.display
-        self.view.control.setChecked(True)
-        self.view.focus_deadline=float('inf')
+        self.view.request_scan_control()
+        d.paused=True
+        d.isVisible=lambda:True
         d.isActiveWindow=lambda:True
         d.focusInEvent(QFocusEvent(QEvent.Type.FocusIn,Qt.FocusReason.ActiveWindowFocusReason))
         d.mousePressEvent(self.event(80,10))
@@ -299,7 +304,7 @@ class InputChecks(unittest.TestCase):
         self.assertTrue(d.input_enabled)
         d.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
         self.assertFalse(d.input_enabled)
-        self.view.session.release_inputs.assert_called_once()
+        self.view.session.pause_inputs.assert_called_with(True)
 
     def test_relative_fractional_motion_and_reverse(self):
         d=self.display
@@ -347,9 +352,9 @@ class InputChecks(unittest.TestCase):
         d.enable_input(True)
         self.view.control_allowed=True
         d.leaveEvent(QEvent(QEvent.Type.Leave))
-        d.keyPressEvent(NS(key=lambda:Qt.Key.Key_F8.value,isAutoRepeat=lambda:False,accept=lambda:None))
+        d.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
         self.assertFalse(d.input_enabled)
-        self.view.session.release_inputs.assert_called_once()
+        self.view.session.pause_inputs.assert_called_with(True)
 
     def test_physical_combo_shift_release_and_duplicate(self):
         d=self.display

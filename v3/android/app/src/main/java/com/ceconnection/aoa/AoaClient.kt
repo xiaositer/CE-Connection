@@ -117,7 +117,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.20-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.21-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("chart_v", 2)
                     .put("control_v", 1).apply { if (scanned) put("scan_control_v", 1) }
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
@@ -178,11 +178,6 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     @Volatile private var pendingControl: Any? = null
     private var numberedControl = false
     private var controlId = 0
-    private var scanRevoked = false
-    fun revokeScanControl() = synchronized(lock) {
-        scanRevoked = true
-        control(false, "user")
-    }
     val controlActive get() = controlGranted && isStreaming
     private fun capabilities() = JSONArray().put("aoa_keyboard").put("aoa_mouse")
     fun activeGrant(): Int = synchronized(lock) { if (controlActive) controlId else 0 }
@@ -221,7 +216,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     fun control(enabled: Boolean, reason: String, ticket: Any? = null, summary: JSONObject? = null, diagnostics: JSONObject? = null): Unit = synchronized(lock) {
         if ((enabled || ticket != null) && (ticket == null || ticket !== pendingControl)) return@synchronized
         if (!authenticated || closed) { controlGranted = false; return }
-        val grant = enabled && scanned && !scanRevoked && isStreaming && negotiated.isNotEmpty() &&
+        val grant = enabled && scanned && isStreaming && negotiated.isNotEmpty() &&
             ActiveConnection.client === this && unlocked()
         if (!grant) {
             auto = null

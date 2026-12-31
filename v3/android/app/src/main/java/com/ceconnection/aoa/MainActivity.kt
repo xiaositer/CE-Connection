@@ -50,7 +50,7 @@ class MainActivity : Activity() {
             val p = pairing
             if (foreground) diagnostics.text = "最近采集：${ExitHistory.latest(this@MainActivity)}\n" +
                 "上次进程退出：$previousExit（可能与采集无关）\n" +
-                "键鼠控制：" + (if (client?.controlActive == true) "已开启，电脑按 F8 退出" else "未开启") + "\n" +
+                "键鼠控制：" + (if (client?.controlActive == true) "已开启，停止共享即结束" else "未开启") + "\n" +
                 (client ?: ActiveConnection.client)?.summary().orEmpty()
             if (p != null && !p.validNow()) { dialog?.dismiss(); dialog = null; clearPairing(); show("二维码已过期，请在电脑刷新") }
             main.postDelayed(this, 1000)
@@ -74,19 +74,18 @@ class MainActivity : Activity() {
         }
         button("高级手动配置") { manual() }
         button("手动申请屏幕共享") { requestProjection(manual = true) }
-        button("关闭本次控制") { client?.revokeScanControl(); show("已关闭本次控制，恢复需重新扫码") }
         button("键鼠 / 触控自动测试") {
             val current = client
             if (foreground && current === ActiveConnection.client && current?.controlActive == true) {
                 if (current.supportsAuto(current.activeGrant())) startActivity(Intent(this, HidCheckActivity::class.java))
-                else show("请使用桌面 2121 或更新版本并扫码连接")
-            } else show("请扫码连接并聚焦投屏窗口，确认电脑已开启控制")
+                else show("请使用桌面 2122 或更新版本并扫码连接")
+            } else show("请扫码并完成屏幕共享，再聚焦电脑投屏窗口")
         }
         button("外接触控手动诊断") {
             val current = client
             if (foreground && current === ActiveConnection.client && current?.controlActive == true && current.touchMode)
                 startActivity(Intent(this, HidCheckActivity::class.java).putExtra("manualDiagnostic", true))
-            else show("请扫码连接并在电脑选择绝对触控")
+            else show("请扫码并完成屏幕共享，等待外接触控就绪")
         }
         button("停止并断开") { end("已停止，需重新配对") }
         button("打开清晰度测试图") {

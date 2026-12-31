@@ -6,8 +6,8 @@ android {
         applicationId = "com.ceconnection.aoa"
         minSdk = 33
         targetSdk = 34
-        versionCode = 21
-        versionName = "0.1.20-AOA"
+        versionCode = 22
+        versionName = "0.1.21-AOA"
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }

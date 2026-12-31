@@ -205,6 +205,20 @@ class Touch(unittest.TestCase):
         self.assertEqual(self.reports()[-3:],[touch_bytes(0,200,True),touch_bytes(20,200,True),
                                               touch_bytes(20,200,False)])
 
+    def test_resume_only_for_matching_manual_diagnostic(self):
+        self.s.scan_control=True
+        self.grant()
+        self.marker()
+        self.finish_diag(manual=0)
+        self.assertFalse(self.s.drain_events()[-1].metadata.get('test_finished'))
+
+    def test_resume_manual_diagnostic(self):
+        self.s.scan_control=True
+        self.grant()
+        self.marker()
+        self.finish_diag()
+        self.assertTrue(self.s.drain_events()[-1].metadata['test_finished'])
+
     def test_invalid_diag_cannot_block_revoke(self):
         self.grant()
         self.s.drain_events()

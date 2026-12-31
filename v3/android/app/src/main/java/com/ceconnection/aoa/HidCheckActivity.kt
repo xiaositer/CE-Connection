@@ -111,8 +111,8 @@ class HidCheckActivity : Activity() {
             setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
             setPadding(28, 16, 28, 16)
             text = if (manual) "外接触控手动诊断\n\n请用手机手指轻触开始，再用电脑在此页中央单击、长按、移动和拖动。\n\n汇总外接、虚拟及来源未知的输入事件。不自动点击。\n再次用手机手指轻触停止，60 秒自动结束。"
-            else if (touch) "外接触控实验模式\n\n电脑将自动点击中心和四象限，核对实际落点。请勿切换应用或操作外接设备，已发出的触控可能落到其他窗口。\n\n保持投屏聚焦，用手机手指轻触此页允许本次五点测试。再次轻触或按 F8 停止。"
-            else "键鼠自动测试\n\n电脑将自动发送左 Shift、移动、单击、拖动和滚轮。请勿操作键鼠或切换应用，已发出的系统输入可能落到其他窗口。\n\n保持投屏窗口聚焦，移除其他外接键鼠。\n\n用手指轻触此页允许本次测试\n再次轻触或按 F8 停止"
+            else if (touch) "外接触控五点测试\n\n电脑将自动点击中心和四象限，核对实际落点。请勿切换应用或操作外接设备，已发出的触控可能落到其他窗口。\n\n保持投屏聚焦，用手机手指轻触此页允许本次五点测试。再次用手指轻触停止测试。"
+            else "键鼠自动测试\n\n电脑将自动发送左 Shift、移动、单击、拖动和滚轮。请勿操作键鼠或切换应用，已发出的系统输入可能落到其他窗口。\n\n保持投屏窗口聚焦，移除其他外接键鼠。\n\n用手指轻触此页允许本次测试\n再次用手指轻触停止测试"
         }
         setContentView(panel)
     }
@@ -236,7 +236,7 @@ class HidCheckActivity : Activity() {
             val error = if (touch && report.errorBp[i] >= 0) "   偏差 ${report.errorBp[i] / 100.0}%" else ""
             "$name    $status$error"
         }.joinToString("\n\n")
-        val hint = if (running) "无需操作，轻触或 F8 停止" else "本次控制已结束，手指轻触返回"
+        val hint = if (running) "无需操作，手指轻触停止测试" else "本次测试已结束，手指轻触返回"
         val errors = report.errorBp.filter { it >= 0 }
         val summary = if (touch && errors.isNotEmpty()) "  最大偏差 ${errors.max() / 100.0}%" else ""
         panel.text = "$title$summary\n\n$rows\n\n$hint"

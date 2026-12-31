@@ -43,9 +43,11 @@ class Wheel(unittest.TestCase):
         self.assertFalse(self.d._wheel_timer.isActive())
 
     def test_default(self):
-        self.assertFalse(self.view.control.isChecked())
-        self.assertTrue(self.view.touch_option.isChecked())
-        self.assertEqual(self.view.touch_profile.currentData(),2)
+        self.assertIsNone(self.view.control_id)
+        self.assertTrue(self.view.display.touch_mode)
+        self.assertEqual(self.view.active_profile,2)
+        for name in ('control','touch_option','touch_profile'):
+            self.assertFalse(hasattr(self.view,name))
 
     def test_edges(self):
         for e in [self.event(1), self.event(128), self.event(y=450), self.event(y=49,delta=-120)]:

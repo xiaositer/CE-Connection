@@ -77,7 +77,6 @@ class AoaWindow(QMainWindow):
         self.control_id=None
         self.retry_until=self.grant_until=0
         self.control_note=False
-        self.focus_deadline=0
         self.capabilities = frozenset()
         self.capture_queued = False
         self.auto_start_attempted = False
@@ -156,24 +155,7 @@ class AoaWindow(QMainWindow):
         self.qr = QLabel('连接设备后在本机内存生成配对二维码')
         self.qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.qr)
-        layout.addWidget(QLabel('扫码即授权本次投屏反控。失焦暂停，聚焦恢复，按 F8 停止。'))
-        self.control = QCheckBox('申请 AOA2 HID 键鼠控制')
-        self.touch_option = QCheckBox('绝对触控 · 左键点击和拖动，MT 支持滚轮滑动')
-        self.touch_option.setToolTip('默认 MT 单触点，取消勾选改为相对鼠标。先停止控制再切换。旧单点无滚轮。')
-        self.touch_profile = QComboBox()
-        self.touch_profile.addItem('MT 单触点（默认）',2)
-        self.touch_profile.addItem('旧单点（对照）',1)
-        self.touch_profile.setEnabled(False)
-        self.touch_option.toggled.connect(lambda value: self.touch_profile.setEnabled(value and self.touch_option.isEnabled()))
-        self.touch_option.setChecked(True)
-        touch_row = QHBoxLayout()
-        touch_row.addWidget(self.touch_option)
-        touch_row.addWidget(self.touch_profile)
-        layout.addLayout(touch_row)
-        self.active_profile = 0
-        layout.addWidget(self.control)
-        semantics = QLabel('手机允许屏幕共享后，在投屏窗口操作。旧版手机须手动申请并确认。\n电脑指针可自由进出画面，仅画面内转发键鼠，相对模式请看手机指针，MT 滚轮请避开边缘。')
-        semantics.setWordWrap(True);layout.addWidget(semantics)
+        self.active_profile=2
         self.status = QLabel('未连接；请点击刷新，明确选择设备。')
         self.status.setWordWrap(True);self.status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.status)
@@ -216,17 +198,15 @@ class AoaWindow(QMainWindow):
         self.display.touch_report.connect(self.touch)
         self.display.mouse_report.connect(self.mouse)
         self.display.input_error.connect(self.input_limit)
-        self.display.release_requested.connect(self.display_release)
-        self.display.grant_requested.connect(self.request_from_display)
-        self.display.focused.connect(self.focus_control)
+        self.display.touch_mode=self.display.touch_wheel=True
         self.display.focus_lost.connect(self.pause_control)
+        self.display.focused.connect(self.focus_control)
         self.refresh.clicked.connect(self.refresh_devices)
         self.devices.currentIndexChanged.connect(self.selection_changed)
         self.connect_button.clicked.connect(self.connect_device)
         self.disconnect_button.clicked.connect(self.disconnect_session)
         self.renew.clicked.connect(self.renew_pairing)
         self.capture.clicked.connect(self.start_capture)
-        self.control.toggled.connect(self.toggle_control)
         self.timer = QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
         self.keepalive = QTimer(self);self.keepalive.timeout.connect(self.input_keepalive);self.keepalive.start(250)
         self.update_controls()
@@ -303,21 +283,6 @@ class AoaWindow(QMainWindow):
         self.disconnect_button.setEnabled(idle and self.session is not None)
         self.renew.setEnabled(idle and self.session is not None and not self.stop_pending and not self.pending_reconnect_qr and state in ('connecting','awaiting_app','awaiting_tls'))
         self.capture.setEnabled(idle and not self.capture_queued and not self.stop_pending and state=='paired')
-        self.touch_option.setEnabled(not self.control.isChecked() and self.control_id is None
-                                     and not self.control_allowed and not self.retry_until)
-        self.touch_profile.setEnabled(self.touch_option.isEnabled() and self.touch_option.isChecked())
-        self.control.setEnabled(idle and state=='streaming' and bool(self.capabilities))
-        self.control.setToolTip('扫码投屏后自动启用。按 F8 停止，按 F7 手动申请。')
-        if self.session and state=='streaming' and not self.capabilities:
-            self.control.setText('AOA2 HID 不可用（设备/手机未协商键鼠能力）')
-        else:
-            self.control.setText(('单指触控 · F8 退出' if self.display.touch_mode else '相对鼠标 · 请看手机指针 · F8 退出') if self.control_allowed else
-                                 '控制已暂停，聚焦投屏窗口恢复' if self.display.paused else
-                                 '已允许，请在 8 秒内聚焦投屏窗口' if self.focus_deadline else
-                                 '正在释放上次控制，随后重新申请' if self.retry_until else
-                                 '正在启用本次扫码控制' if self.control.isChecked() and self.scan_enabled() else
-                                 '等待确认，请在手机前台的 v3 应用中允许本次控制' if self.control.isChecked() else
-                                 '手动申请 AOA2 HID 键鼠控制（投屏窗口按 F7）')
 
     def check_drivers(self):
         if self.closing or self.session is not None or self.worker is not None:return
@@ -468,11 +433,6 @@ class AoaWindow(QMainWindow):
         self.display.clear();self.display.setText('无有效画面' if not self.last_error else ERRORS[self.last_error])
         if reset and self.decoder:self.decoder.reset()
 
-    def display_release(self):
-        self.control_attempted=True
-        self.control_mark(10 if self.display.hasFocus() else 11)
-        self.disable_control()
-
     def control_notice(self,text):
         self.control_note=True
         self.status.setText(text)
@@ -485,19 +445,15 @@ class AoaWindow(QMainWindow):
         if self.control_allowed or self.control_id is not None or self.retry_until:
             self.control_mark(5 if notify_core else 6)
         if self.control_allowed or self.grant_until or self.retry_until:
-            self.control_notice('控制已停止。聚焦投屏窗口按 F7 或重新勾选即可申请。')
+            self.control_notice('控制已停止。')
         self.display.pending_control(False)
         self.retry_until=self.grant_until=0
         if self.auto_step is not None:
             self.hid_summary(2,0,2 if not self.display.hasFocus() else 3)
             self.auto_step=None
         self.control_id=None
-        self.focus_deadline=0
         self.control_allowed=False
         self.display.enable_input(False)
-        self.touch_option.setEnabled(True)
-        self.touch_profile.setEnabled(self.touch_option.isChecked())
-        self.control.blockSignals(True);self.control.setChecked(False);self.control.blockSignals(False)
         if notify_core and self.session:
             try:self.session.release_inputs()
             except Exception:self.fail('usb_disconnected')
@@ -529,49 +485,29 @@ class AoaWindow(QMainWindow):
         settings=self.settings.validate()
         self.job('capture',lambda:self.session.request_start(max_size=settings.max_size,max_fps=settings.max_fps,bit_rate=settings.bit_rate))
 
-    def request_from_display(self):
-        d=self.display
-        if (d.hasFocus() and d.isActiveWindow() and d.isVisible()
-                and QApplication.applicationState()==Qt.ApplicationState.ApplicationActive
-                and self.session and self.session.state=='streaming' and self.capabilities
-                and not self.stop_pending and not self.closing and not self.control_allowed
-                and self.control.isEnabled() and not self.control.isChecked()):
-            self.control.setChecked(True)
-
     def maybe_request_control(self):
         # Reset only on a fresh connection, never on status/config changes.
         if (self.control_attempted or not self.session or self.session.state!='streaming'
                 or not self.presented or not self.accepting or not self.display.isVisible()
                 or self.display.isMinimized() or self.stop_pending or self.closing or self.last_error
-                or not self.capabilities or not self.control.isEnabled() or not self.scan_enabled()
-                or self.control.isChecked() or self.control_allowed or self.control_id is not None
+                or 'aoa_mouse' not in self.capabilities or not self.scan_enabled()
+                or self.control_allowed or self.control_id is not None
                 or QApplication.applicationState()!=Qt.ApplicationState.ApplicationActive
                 or not (self.isActiveWindow() or self.display.isActiveWindow())):
             return
         self.control_attempted=True
-        self.control.setChecked(True)
+        self.request_scan_control()
 
-    def toggle_control(self, enabled):
-        if not self.session:return
-        self.control_attempted=True
-        if not enabled:
-            self.disable_control()
-            self.update_controls()
-            return
+    def request_scan_control(self):
+        if not self.scan_enabled():return
         try:
             self.display.pending_control(True)
-            self.touch_option.setEnabled(False)
-            self.touch_profile.setEnabled(False)
-            self.display.touch_mode = self.touch_option.isChecked()
-            self.active_profile = self.touch_profile.currentData() if self.display.touch_mode else 0
-            self.display.touch_wheel = self.active_profile == 2
-            self.control_id = (self.session.set_control_enabled(True, touch=True, mt=self.active_profile==2)
-                               if self.display.touch_mode else self.session.set_control_enabled(True))
+            self.control_id=self.session.set_control_enabled(True,touch=True,mt=True)
             self.retry_until=0
             self.grant_until=time.monotonic()+30
             self._diag_start=None
             self.control_mark(1)
-            self.control_notice('已扫码，等待本次投屏控制就绪。' if self.scan_enabled() else '请在 25 秒内返回手机 v3 主界面确认，无需重复勾选。')
+            self.control_notice('已扫码，等待本次投屏控制就绪。')
             self.update_controls()
         except Exception as exc:
             if str(exc)=='busy':
@@ -581,20 +517,20 @@ class AoaWindow(QMainWindow):
                 self.update_controls()
                 return
             self.disable_control()
-            self.control_notice('控制暂不可用，请先回手机 v3 主界面再重新勾选。')
+            self.control_notice('本次仅投屏，控制不可用。')
 
     def check_control_request(self):
         if not (self.retry_until or self.grant_until):return
-        if (not self.control.isChecked() or not self.session or self.session.state!='streaming'
+        if (not self.session or self.session.state!='streaming'
                 or self.stop_pending or self.closing or
                 (not self.scan_enabled() and QApplication.applicationState()!=Qt.ApplicationState.ApplicationActive)):
             self.disable_control()
         elif time.monotonic()>=(self.retry_until or self.grant_until):
             self.control_mark(7)
             self.disable_control()
-            self.control_notice('控制申请超时，请先回手机 v3 主界面再重新勾选。')
+            self.control_notice('控制申请超时，必要时请重新扫码。')
         elif self.retry_until:
-            self.toggle_control(True)
+            self.request_scan_control()
 
     def input_limit(self):
         self.disable_control()
@@ -624,6 +560,7 @@ class AoaWindow(QMainWindow):
 
     def pause_control(self):
         if self.auto_step is not None or not self.scan_enabled():
+            if self.auto_step is not None and self.scan_enabled():self.control_attempted=False
             self.disable_control()
             return
         if not self.control_allowed:return
@@ -641,44 +578,27 @@ class AoaWindow(QMainWindow):
         if self.display.paused and self.scan_enabled():
             if (self.display.hasFocus() and self.display.isActiveWindow() and self.display.isVisible()
                     and QApplication.applicationState()==Qt.ApplicationState.ApplicationActive
-                    and self.control.isChecked() and not self.stop_pending and not self.closing
+                    and self.control_id is not None and not self.stop_pending and not self.closing
                     and self.session.state=='streaming' and self.session.pause_inputs(False)):
                 self.display.paused=False
                 self.control_allowed=True
                 self.display.enable_input(True)
                 self.control_mark(4)
-                self.control_notice('反控已恢复。F8 停止。')
+                self.control_notice('投屏控制中。')
                 self.update_controls()
             return
-        if (self.focus_deadline and self.session and self.control.isChecked()
-                and self.display.hasFocus() and self.display.isActiveWindow()
-                and self.session.state=='streaming' and time.monotonic()<self.focus_deadline
-                and not self.stop_pending and not self.closing):
-            self.focus_deadline=0
-            self.control_allowed=True
-            self.control_mark(4)
-            self.control_notice('键鼠控制中，电脑指针进入画面后生效。F8 退出。')
-            self.display.enable_input(True)
-            self.update_controls()
 
     def input_keepalive(self):
-        if self.focus_deadline:
-            if time.monotonic()>=self.focus_deadline or not self.display.isVisible():
-                self.control_mark(7)
-                self.disable_control()
-                self.control_notice('投屏聚焦超时，请先回手机 v3 主界面再重新勾选。')
-                return
-            self.focus_control()
         if self.control_allowed and (not self.display.hasFocus() or not self.display.isActiveWindow()):
             self.pause_control()
         if self.display.paused:self.focus_control()
-        if self.session and (self.control_allowed or self.focus_deadline or self.display.paused):
+        if self.session and (self.control_allowed or self.display.paused):
             try:self.session.input_keepalive()
             except Exception:self.disable_control()
 
     def application_state(self,state):
         if state!=Qt.ApplicationState.ApplicationActive:
-            if self.control.isChecked():self.control_mark(11)
+            if self.control_id is not None:self.control_mark(11)
             self.pause_control();self.clear_pairing('配对二维码已隐藏，返回窗口后刷新')
 
     def frame_ready(self,token):
@@ -823,10 +743,10 @@ class AoaWindow(QMainWindow):
             self.auto_step=step=data['hid_step']
             label=(('中心','左上','右上','左下','右下') if self.display.touch_mode else ('左 Shift','向右移动','单击','拖动','向上滚轮'))[step]
             if data.get('hid_skip'):label+='（安全跳过）'
-            self.logs.appendPlainText(f"手机自动实测 · {step+1}/5 · {label} · F8 停止")
+            self.logs.appendPlainText(f"手机自动实测 · {step+1}/5 · {label} · 手机轻触停止")
             if self.monitor:self.monitor.record('hid_progress',dict(hid_step=step,touch_v=int(self.display.touch_mode),touch_profile=self.active_profile))
             d=self.display
-            if (self.control_allowed and self.control.isChecked() and not self.stop_pending
+            if (self.control_allowed and self.control_id is not None and not self.stop_pending
                     and not self.closing and d.hasFocus() and d.isVisible() and d.isActiveWindow()
                     and QApplication.applicationState()==Qt.ApplicationState.ApplicationActive
                     and not (d.buttons or d.usages or d.modifiers)):
@@ -846,9 +766,9 @@ class AoaWindow(QMainWindow):
             app=QApplication.instance()
             active=app is not None and app.applicationState()==Qt.ApplicationState.ApplicationActive
             mode_ok = (data.get('touch_v') == 1) == self.display.touch_mode
-            permitted=(mode_ok and data.get('enabled') is True and self.control.isChecked()
+            permitted=(mode_ok and data.get('enabled') is True and self.control_id is not None
                        and type(number) is int and number>0 and number==self.control_id
-                       and self.session.state=='streaming' and (active or self.scan_enabled()) and self.display.isVisible()
+                       and self.session.state=='streaming' and self.scan_enabled() and self.display.isVisible()
                        and self.capabilities and not self.stop_pending and not self.closing)
             if permitted:
                 self.display.pending_control(False)
@@ -863,22 +783,19 @@ class AoaWindow(QMainWindow):
                     self.focus_control()
                     self.update_controls()
                     return
-                self.focus_deadline=time.monotonic()+8
-                # Focus transfer is restricted to this explicitly requested grant.
-                self.display.raise_()
-                self.display.activateWindow()
-                self.display.setFocus(Qt.FocusReason.OtherFocusReason)
-                self.focus_control()
             else:
                 if ('hid_result' in data and data.get('enabled') is False and self.control_allowed
                         and number==self.control_id and self.display.hasFocus()):
                     self.hid_summary(data['hid_result'],data['hid_steps'],data.get('hid_cause'),
                                      data.get('hid_items'),data.get('hid_ms'),data.get('hid_error_bp'))
                     self.auto_step=None
+                resume=(self.scan_enabled() and self.control_id is not None and number==self.control_id
+                        and data.get('test_finished') is True and data.get('reason')=='user')
                 self.disable_control(notify_core=data.get('enabled') is True)
+                if resume:self.control_attempted=False
                 if data.get('reason') in ('denied','expired','locked'):
                     self.control_mark(dict(denied=8,expired=7,locked=9)[data['reason']])
-                    self.control_notice('控制已撤销或失效，请核对手机状态，必要时重新扫码。' if self.scan_enabled() else '控制未获允许或已过期，请先回手机 v3 主界面再重新勾选。')
+                    self.control_notice('控制已撤销或失效，请核对手机状态，必要时重新扫码。')
         elif event.kind=='status':
             caps=data.get('control_capabilities')
             if isinstance(caps,(list,tuple)):

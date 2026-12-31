@@ -677,13 +677,15 @@ class AoaSession:
             paired=int(self._diag_started and data['manual']==1)
             self._diag_grant=None
             self._event('touch_diag',touch_v=1,touch_diag=data,touch_diag_pair=paired,**snapshot)
+            return bool(paired)
 
     def _control_state(self,obj):
         if ('touch_diag_start' in obj or 'touch_diag' in obj) and obj.get('enabled') is not False:
             if obj.get('enabled') is True:self._touch_diagnostic(obj,True)
             return
+        paired_diag=False
         if 'touch_diag' in obj and obj.get('enabled') is False:
-            self._touch_diagnostic(obj,False)
+            paired_diag=self._touch_diagnostic(obj,False) is True
         if type(obj.get('enabled')) is not bool or obj.get('reason') not in ('user','denied','locked','stopped'):
             raise NetworkError('bad_frame')
         if self._stop_requested:return
@@ -742,6 +744,10 @@ class AoaSession:
                 and obj['reason']=='user' and type(test) is dict and test.get('result')==2):
             # A cancellation can overtake the first pulse when the phone drains its queue.
             result=AutoCheck(self._touch_mode).summary(test)
+        if (self.scan_control and mode_ok and matched and self._touch_mode and self._remote_control
+                and self._granted and self._state=='streaming' and time.monotonic()<self._input_deadline
+                and obj['reason']=='user' and (result or paired_diag)):
+            result['test_finished']=True
         self._disable_control(obj['reason'],**result)
 
     def _disable_control(self, reason, **summary):

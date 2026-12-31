@@ -59,22 +59,30 @@ class VirtualSession(unittest.TestCase):
         d.setFocus()
         self.app.processEvents()
         self.tag=dict(touch_v=1) if self.touch else {}
-        self.assertFalse(v.control.isChecked())
-        self.assertTrue(v.touch_option.isChecked())
-        self.assertEqual(v.touch_profile.currentData(),2)
-        v.touch_option.setChecked(self.touch)
-        v.touch_profile.setCurrentIndex(getattr(self,"profile_index",0))
-        v.control.setChecked(True)
-        self.assertFalse(v.touch_option.isEnabled())
-        self.assertFalse(v.touch_profile.isEnabled())
+        self.assertIsNone(v.control_id)
+        self.assertTrue(d.touch_mode)
+        self.assertEqual(v.active_profile,2)
+        s.scan_control=True
+        if self.touch and not getattr(self,'profile_index',0):
+            v.presented=1
+            v.accepting=True
+            v.maybe_request_control()
+        else:
+            # Legacy reports remain core-only fixtures, not user-selectable options.
+            d.touch_mode=self.touch
+            d.touch_wheel=False
+            v.active_profile=int(self.touch)
+            v.control_id=s.set_control_enabled(True,touch=self.touch)
         s._control_tick()
-        s._send.assert_called_once_with(15,dict(session_id='offline',enabled=True,control_id=1,hid_auto_v=2,**self.tag))
+        s._send.assert_called_once_with(15,dict(session_id='offline',enabled=True,control_id=1,hid_auto_v=2,scan_control_v=1,**self.tag))
         s._control_state(dict(enabled=True,control_id=2,reason='user'))
         self.assertFalse(self.usb.calls)
         s._control_state(dict(enabled=True,control_id=1,reason='user',**self.tag))
         for event in s.drain_events():v.handle_event(event)
         self.assertTrue(d.input_enabled)
         self.assertEqual([r for r,_,_ in self.usb.calls],[54,56,54,56])
+        s._control_tick()
+        self.usb.calls.clear()
 
     def tearDown(self):
         self.view.session=None
@@ -111,8 +119,8 @@ class OfflineTouch(VirtualSession):
         expected = "00 ff7f ff7f 01" if self.view.active_profile==2 else "ff7f ff7f"
         self.assertEqual(self.view.active_profile,2-getattr(self,"profile_index",0))
         self.assertEqual(reports,[(3,bytes.fromhex(tip+expected)) for tip in ("01 ","00 ")])
-        self.view.control.setChecked(False)
-        self.assertTrue(self.view.touch_option.isEnabled())
+        self.view.disable_control()
+        self.assertIsNone(self.view.control_id)
 
     def test_five_points(self):
         self.run_auto()
@@ -169,7 +177,7 @@ class OfflineHid(VirtualSession):
         self.assertEqual(keyboard,[bytes([2])+bytes(7),bytes(8)])
         QTest.keyPress(d,Qt.Key.Key_Shift)
         s._control_tick()
-        QTest.keyClick(d,Qt.Key.Key_F8)
+        self.view.disable_control()
         s._control_tick()
         self.assertEqual(self.usb.calls[-4:],[(57,1,bytes(8)),(55,1,b''),(57,2,released),(55,2,b'')])
         self.assertFalse(s._hid.registered)
