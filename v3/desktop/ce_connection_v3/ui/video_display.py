@@ -7,7 +7,9 @@ from PySide6.QtWidgets import QLabel
 from .quality import physical_size
 
 
-WHEEL_FIELDS = ('wheel_started','wheel_completed','wheel_cancelled','wheel_edge_skip')
+WHEEL_FIELDS = ('wheel_started','wheel_completed','wheel_cancelled','wheel_edge_skip',
+                'wheel_cancel_reverse','wheel_cancel_pointer','wheel_cancel_input','wheel_cancel_release',
+                'wheel_steps_limited','wheel_steps_discarded','wheel_steps_requested')
 
 
 class VideoDisplay(QLabel):
@@ -41,7 +43,7 @@ class VideoDisplay(QLabel):
         self._wheel_timer.setInterval(16)
         self._wheel_timer.timeout.connect(self._wheel_tick)
         self._wheel_path = []
-        self._wheel_pending = 0
+        self._wheel_pending = []
         self._wheel_direction = 0
         self._wheel_origin = None
         self._contact = None
@@ -224,7 +226,7 @@ class VideoDisplay(QLabel):
                 Qt.Key.Key_PageUp.value:0x4b, Qt.Key.Key_PageDown.value:0x4e}.get(key)
 
     def key_event(self, event, pressed):
-        if pressed:self._stop_wheel()
+        if pressed:self._stop_wheel(reason='input')
         if self.automatic:
             event.accept()
             return
@@ -252,6 +254,11 @@ class VideoDisplay(QLabel):
                     Qt.Key.Key_AltGr.value:64}.get(key)
         usage = None if modifier else self.usage(key)
         scan = getattr(event,'nativeScanCode',lambda:0)()
+        # Windows Qt exposes extended scan codes with an extra flag.
+        right = {1:(0x11d,0xe01d),2:(0x36,),4:(0x138,0xe038),8:(0x15c,0xe05c,0x5c)}
+        vk = getattr(event,'nativeVirtualKey',lambda:0)()
+        if modifier in right and (scan in right[modifier] or vk in (0xa1,0xa3,0xa5,0x5c)):
+            modifier <<= 4
         # A release may have a different Qt symbol after Shift was released.
         token = ('scan',scan) if scan else ('usage',modifier,usage)
         before=(self.modifiers,tuple(sorted(self.usages)))
@@ -285,7 +292,7 @@ class VideoDisplay(QLabel):
         self.key_event(event, False)
 
     def mouse_button(self, event, pressed):
-        if pressed:self._stop_wheel()
+        if pressed:self._stop_wheel(reason='input')
         if self.automatic:
             event.accept()
             return
@@ -402,22 +409,26 @@ class VideoDisplay(QLabel):
             if self.touch_mode:
                 self._anchor = event.position() * self.devicePixelRatioF()
                 if self._wheel_timer.isActive():
-                    if self._wheel_distance(point)>12:
-                        self._stop_wheel()
+                    if self._wheel_moved(point):
+                        self._stop_wheel(reason='pointer')
                 elif self._contact is not None:
                     self._touch(point, True)
             else:
                 self._relative_move(event.position() * self.devicePixelRatioF())
         event.accept()
 
-    def _stop_wheel(self, completed=False):
-        self._wheel_pending = 0
+    def _stop_wheel(self, completed=False, reason='release'):
+        if not completed:
+            self.wheel_metrics['wheel_steps_discarded'] += len(self._wheel_pending)
+            self._wheel_pending.clear()
         self._wheel_origin = None
         self._wheel_path.clear()
         self.wheel_delta = 0
         if not self._wheel_timer.isActive():
             return
         self._wheel_timer.stop()
+        if not completed:
+            self.wheel_metrics['wheel_cancel_'+reason] += 1
         self.wheel_metrics['wheel_completed' if completed else 'wheel_cancelled'] += 1
         self.buttons = 0
         if self._contact is not None:
@@ -428,26 +439,36 @@ class VideoDisplay(QLabel):
         return (self.input_enabled and self.touch_mode and self.touch_wheel and self.hasFocus()
                 and not self.automatic and not self._pan_held and not self._pressed)
 
-    def _wheel_start(self, point, steps):
-        if not self._wheel_ready() or self._contact is not None:
-            return
+    def _wheel_length(self, point, direction):
         p = self.pixmap()
         size, origin, rect = p.deviceIndependentSize(), self._origin(p), self.contentsRect()
         x, y = point
         width, height = size.width(), size.height()
         top = max(.08*height, rect.y()-origin.y())
         bottom = min(.92*height, rect.y()+rect.height()-origin.y()-1)
-        direction = 1 if steps > 0 else -1
         space = bottom-y if direction > 0 else y-top
         length = min(.12*height, space)
         if (not .05*width <= x <= .95*width or not top <= y <= bottom
                 or length < max(.06*height, 4)):
+            return 0
+        return length
+
+    def _wheel_start(self, point):
+        if not self._wheel_ready() or self._contact is not None:
+            self.wheel_metrics['wheel_steps_discarded'] += 1+len(self._wheel_pending)
+            self._wheel_pending.clear()
+            return
+        x,y = point
+        direction = self._wheel_direction
+        length = self._wheel_length(point,direction)
+        if not length:
+            self.wheel_metrics['wheel_steps_discarded'] += 1+len(self._wheel_pending)
+            self._wheel_pending.clear()
             self.wheel_metrics['wheel_edge_skip'] += 1
             return
         # One bounded swipe, then settle before lifting to reduce fling.
         self._wheel_path = [(x,y+direction*length*f) for f in (.24,.49,.71,.87,.96,1)]
         self._wheel_origin = point
-        self._wheel_pending = steps-direction
         self.wheel_metrics['wheel_started'] += 1
         self._wheel_timer.start()
         self._touch(point,True)
@@ -462,33 +483,56 @@ class VideoDisplay(QLabel):
         elif self._wheel_path:
             self._touch(self._wheel_path.pop(0),True)
         else:
-            point, steps, remainder = self._wheel_origin, self._wheel_pending, self.wheel_delta
+            remainder = self.wheel_delta
             self._stop_wheel(completed=True)
             self.wheel_delta = remainder
-            if steps:self._wheel_start(point,steps)
+            self._expire_wheel(time.monotonic())
+            if self._wheel_pending:
+                _,point = self._wheel_pending.pop(0)
+                self._wheel_start(point)
 
-    def _wheel_distance(self, point):
-        return abs(point[0]-self._wheel_origin[0])+abs(point[1]-self._wheel_origin[1])
+    def _expire_wheel(self, now):
+        while self._wheel_pending and self._wheel_pending[0][0] < now:
+            self._wheel_pending.pop(0)
+            self.wheel_metrics['wheel_steps_discarded'] += 1
+
+    def _wheel_moved(self, point):
+        size = self.pixmap().deviceIndependentSize()
+        radius = max(24, min(56, .08*min(size.width(), size.height())))
+        x,y = self._wheel_origin
+        return ((point[0]-x)**2+(point[1]-y)**2 > radius**2
+                or not self._wheel_length(point,self._wheel_direction))
 
     def _scroll_touch(self, event, point):
         active = self._wheel_timer.isActive()
         if (not self._wheel_ready() or (self._contact is not None and not active)
                 or event.buttons() or event.modifiers()):
-            self._stop_wheel()
+            self._stop_wheel(reason='input')
             return
         delta = event.angleDelta().y()
+        if active and self._wheel_direction*delta < 0:
+            self._stop_wheel(reason='reverse')
+        elif active and self._wheel_moved(point):
+            self._stop_wheel(reason='pointer')
         if not delta:return
-        if active and (self._wheel_direction*delta < 0 or self._wheel_distance(point)>12):
-            self._stop_wheel()
+        if self.wheel_delta*delta < 0:
+            self.wheel_delta = 0
         self.wheel_delta += delta
         steps = int(self.wheel_delta/120)
         self.wheel_delta -= steps*120
         if not steps:return
         self._wheel_direction = 1 if steps>0 else -1
-        if self._wheel_timer.isActive():
-            self._wheel_pending = max(-3,min(3,self._wheel_pending+steps))
-        else:
-            self._wheel_start(point,max(-4,min(4,steps)))
+        self.wheel_metrics['wheel_steps_requested'] += abs(steps)
+        now = time.monotonic()
+        self._expire_wheel(now)
+        active = self._wheel_timer.isActive()
+        queued = abs(steps) - int(not active)
+        pending = len(self._wheel_pending)+queued
+        self.wheel_metrics['wheel_steps_limited'] += max(0,pending-2)
+        self._wheel_pending.extend([(now+.240,point)]*min(2,queued))
+        del self._wheel_pending[:-2]
+        if not active:
+            self._wheel_start(point)
 
     def wheelEvent(self, event):
         if self.automatic:

@@ -721,7 +721,7 @@ class AoaWindow(QMainWindow):
         elif event.kind in ('error','stopped'):
             if self.monitor:
                 final=self.quality_snapshot()
-                self.monitor.record(event.kind,{**final,**data})
+                if event.kind=='error':self.monitor.record(event.kind,{**final,**data})
             if event.kind=='stopped':self.quality=None
             code=data.get('code') if event.kind=='error' else data.get('first_error','none')
             first=not self.last_error and code!='none'
@@ -736,6 +736,10 @@ class AoaWindow(QMainWindow):
             self.stop_pending=True;self.token=None
             if self.decoder:self.decoder.suspend()
             self.disable_control(notify_core=False)
+            if self.monitor and event.kind=='stopped':
+                # A remote stop may cancel a swipe during disable_control().
+                if final:final.update({key:self.display.wheel_metrics[key] for key in WHEEL_FIELDS})
+                self.monitor.record('stopped',{**final,**data})
             self.clear_pairing('连接已失败或结束，二维码失效；请断开后重新选择设备')
             self.clear_frame()
         elif event.kind=='hid_progress':

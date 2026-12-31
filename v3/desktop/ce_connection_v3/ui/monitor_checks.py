@@ -7,6 +7,22 @@ from .quality import BUILD
 
 
 class MonitorTests(unittest.TestCase):
+    def test_wheel_snapshots(self):
+        from .video_display import WHEEL_FIELDS
+        self.assertEqual(len(WHEEL_FIELDS), 11)
+        initial = dict.fromkeys(WHEEL_FIELDS, 0)
+        final = {key:i+1 for i,key in enumerate(WHEEL_FIELDS)}
+        with tempfile.TemporaryDirectory() as tmp:
+            monitor = Monitor(set(), Path(tmp))
+            monitor.record('sample', initial)
+            monitor.record('stopped', final)
+            monitor.close()
+            rows = [json.loads(line) for line in monitor.path.read_text().splitlines()]
+            for row, expected in zip(rows, (initial, final), strict=True):
+                self.assertEqual({k:row[k] for k in WHEEL_FIELDS}, expected)
+        for value in (True, -1, '1'):
+            self.assertEqual(safe_fields(dict.fromkeys(WHEEL_FIELDS,value)), {})
+
     @staticmethod
     def chart_sample(second):
         from .chart_report import PROFILE,COUNTERS

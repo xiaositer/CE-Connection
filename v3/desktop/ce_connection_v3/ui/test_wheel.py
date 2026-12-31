@@ -64,7 +64,7 @@ class Wheel(unittest.TestCase):
         d.wheelEvent(self.event(delta=-2400))
         self.assertEqual(self.reports[2][2],False)
         self.finish()
-        self.assertEqual([d.wheel_metrics[k] for k in WHEEL_FIELDS],[5,4,1,0])
+        self.assertEqual([d.wheel_metrics[k] for k in WHEEL_FIELDS],[4,3,1,0,1,0,0,0,17,0,21])
         self.assertEqual(safe_fields(dict(d.wheel_metrics)),dict(d.wheel_metrics))
 
     def test_click_preempts_and_drag_blocks(self):
@@ -99,3 +99,45 @@ class Wheel(unittest.TestCase):
         d.touch_wheel=False
         d.wheelEvent(self.event())
         self.assertFalse(self.reports)
+
+    def test_drift_preserves_three_steps(self):
+        d=self.d
+        d.wheelEvent(self.event(delta=360))
+        d.mouseMoveEvent(self.event(x=265))
+        self.finish()
+        self.assertEqual(d.wheel_metrics['wheel_completed'],3)
+        self.assertEqual(sum(not r[2] for r in self.reports),3)
+        self.assertEqual(len({r[0] for r in self.reports}),1)
+        self.assertFalse(d.wheel_metrics['wheel_steps_limited'])
+
+    def test_reverse_and_queue(self):
+        d=self.d
+        d.wheelEvent(self.event(delta=240))
+        d.wheelEvent(self.event(x=264,delta=360))
+        d.wheelEvent(self.event(x=264,delta=-120))
+        self.finish()
+        self.assertEqual(d.wheel_metrics['wheel_steps_requested'],6)
+        self.assertEqual(d.wheel_metrics['wheel_steps_limited'],2)
+        self.assertEqual(d.wheel_metrics['wheel_steps_discarded'],2)
+        self.assertEqual(d.wheel_metrics['wheel_cancel_reverse'],1)
+        self.assertEqual(d.wheel_metrics['wheel_completed'],1)
+        self.assertLess(self.reports[-1][1], self.reports[3][1])
+
+    def test_queue_deadline_and_cancel_reasons(self):
+        d=self.d
+        d.wheelEvent(self.event(delta=360))
+        d._expire_wheel(float("inf"))
+        self.finish()
+        self.assertEqual(d.wheel_metrics['wheel_completed'],1)
+        self.assertEqual(d.wheel_metrics['wheel_steps_discarded'],2)
+        d.wheelEvent(self.event())
+        d.mouseMoveEvent(self.event(x=180))
+        d.wheelEvent(self.event())
+        d.leaveEvent(QEvent(QEvent.Type.Leave))
+        d.wheelEvent(self.event())
+        d.mouse_button(self.event(),True)
+        d.mouse_button(self.event(),False)
+        self.finish()
+        for reason in ('pointer','release','input'):
+            self.assertEqual(d.wheel_metrics['wheel_cancel_'+reason],1)
+        self.assertEqual(d.wheel_metrics['wheel_cancelled'],3)

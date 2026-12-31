@@ -373,7 +373,7 @@ class InputChecks(unittest.TestCase):
         key(shift,42,False)
         key(shift,54,False)
         key(ord('1'),2,False)
-        self.assertEqual(reports,[(2,()),(2,(30,)),(0,(30,)),(0,())])
+        self.assertEqual(reports,[(2,()),(34,()),(34,(30,)),(32,(30,)),(0,(30,)),(0,())])
         key(ord('A'),30,True)
         d.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
         self.assertFalse(d.usages)
@@ -390,3 +390,29 @@ class InputChecks(unittest.TestCase):
         report.assert_called_with(2,(30,))
         d.leaveEvent(QEvent(QEvent.Type.Leave))
         report.assert_called_with(0,())
+
+    def test_right_modifiers_held_with_repeat(self):
+        d=self.display
+        d.enable_input(True)
+        d.mouseMoveEvent(self.event(100,50))
+        reports=[]
+        d.keyboard_report.connect(lambda *r: reports.append(r))
+        def key(k,scan,down,repeat=False):
+            d.key_event(NS(key=lambda:int(k),nativeScanCode=lambda:scan,
+                           isAutoRepeat=lambda:repeat,accept=lambda:None),down)
+        for k,left,right,mask in [(Qt.Key.Key_Control,29,0x11d,1),
+                                  (Qt.Key.Key_Shift,42,54,2),
+                                  (Qt.Key.Key_Alt,56,0x138,4),
+                                  (Qt.Key.Key_Meta,0x15b,0x15c,8)]:
+            reports.clear()
+            key(k,left,True)
+            key(k,right,True)
+            key(k,left,False)
+            key(65,30,True)
+            for _ in range(20):
+                key(65,30,False,True)
+                key(65,30,True,True)
+            key(65,30,False)
+            key(k,right,False)
+            self.assertEqual(reports,[(mask,()),(mask*17,()),(mask*16,()),
+                                      (mask*16,(4,)),(mask*16,()),(0,())])
