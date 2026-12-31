@@ -32,6 +32,61 @@ class MainActivity : Activity() {
     private var dialog: AlertDialog? = null
     private var controlPrompt: AlertDialog? = null
     private var controlTicket: Any? = null
+    private var controlOwner: AoaClient? = null
+    private var controlDeadline = 0L
+    private val controlTimeout = Runnable { checkRequest() }
+
+    private fun clearRequest() {
+        val ticket = controlTicket ?: return
+        main.removeCallbacks(controlTimeout)
+        controlTicket = null
+        controlOwner?.control(false, "denied", ticket)
+        controlOwner = null
+        controlPrompt?.dismiss()
+        controlPrompt = null
+    }
+
+    private fun checkRequest() {
+        val ticket = controlTicket ?: return
+        val c = controlOwner ?: return
+        fun valid() = !isFinishing && !isDestroyed && client === c &&
+            ActiveConnection.client === c && c.awaitingControl(ticket) &&
+            SystemClock.elapsedRealtime() < controlDeadline &&
+            !getSystemService(KeyguardManager::class.java).isKeyguardLocked &&
+            getSystemService(PowerManager::class.java).isInteractive
+        if (!valid()) { clearRequest(); return }
+        if (!foreground || controlPrompt != null) return
+        fun eligible() = foreground && valid() && controlTicket === ticket
+        val touch = c.touchMode
+        controlPrompt = AlertDialog.Builder(this).setTitle(if (touch) "允许外接触控实验模式？" else "允许本次电脑控制？")
+        .setMessage(if (touch) "允许已配对电脑通过 USB 模拟单指触控和键盘。触控可能落在其他应用，请用手机手指确认。锁屏、停止或断开后结束。"
+            else "允许这次已配对连接通过 USB 键盘和鼠标操作手机。锁屏、停止或断开后结束。")
+        .setNegativeButton("拒绝") { _, _ -> c.control(false, "denied", ticket) }
+        .setOnCancelListener { c.control(false, "denied", ticket) }
+        .setPositiveButton("本次允许", null).show()
+        val dialog = checkNotNull(controlPrompt)
+        var fingerId = -1
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnTouchListener { button, event ->
+            val clean = internalFinger(event) && event.x >= 0 && event.x < button.width &&
+                event.y >= 0 && event.y < button.height && dialog.window?.decorView?.hasWindowFocus() == true
+            when {
+                !clean || event.actionMasked == android.view.MotionEvent.ACTION_CANCEL -> fingerId = -1
+                event.actionMasked == android.view.MotionEvent.ACTION_DOWN -> fingerId = event.deviceId
+                event.actionMasked == android.view.MotionEvent.ACTION_UP && fingerId == event.deviceId -> {
+                    fingerId = -1
+                    val grant = eligible() && controlPrompt === dialog
+                    c.control(grant, if (grant) "user" else "denied", ticket)
+                    dialog.dismiss()
+                }
+            }
+            true
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { /* Touch-only consent. */ }
+        dialog.setOnDismissListener {
+            if (controlTicket === ticket) clearRequest()
+        }
+    }
+
     private val usbPermission = "com.ceconnection.aoa.USB_PERMISSION"
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -49,7 +104,7 @@ class MainActivity : Activity() {
     private val expiry = object : Runnable {
         override fun run() {
             val p = pairing
-            controlTicket?.let { if (client?.awaitingControl(it) != true) controlPrompt?.dismiss() }
+            checkRequest()
             if (foreground) diagnostics.text = "最近采集：${ExitHistory.latest(this@MainActivity)}\n" +
                 "上次进程退出：$previousExit（可能与采集无关）\n" +
                 "键鼠控制：" + (if (client?.controlActive == true) "已开启，电脑按 F8 退出" else "未开启") + "\n" +
@@ -196,44 +251,13 @@ class MainActivity : Activity() {
                 else c.released(reason, true)
             }
         }
-        c.onControlRequest = { ticket ->
-            fun eligible() = foreground && !isFinishing && !isDestroyed && client === c &&
-                ActiveConnection.client === c && c.awaitingControl(ticket) &&
-                !getSystemService(KeyguardManager::class.java).isKeyguardLocked &&
-                getSystemService(PowerManager::class.java).isInteractive
-            controlPrompt?.dismiss()
-            if (!eligible()) c.control(false, "denied", ticket)
-            else {
-                controlTicket = ticket
-                val touch = c.touchMode
-                controlPrompt = AlertDialog.Builder(this).setTitle(if (touch) "允许外接触控实验模式？" else "允许本次电脑控制？")
-                .setMessage(if (touch) "允许已配对电脑通过 USB 模拟单指触控和键盘。触控可能落在其他应用，请用手机手指确认。锁屏、停止或断开后结束。"
-                    else "允许这次已配对连接通过 USB 键盘和鼠标操作手机。锁屏、停止或断开后结束。")
-                .setNegativeButton("拒绝") { _, _ -> c.control(false, "denied", ticket) }
-                .setOnCancelListener { c.control(false, "denied", ticket) }
-                .setPositiveButton("本次允许", null).show()
-                val dialog = checkNotNull(controlPrompt)
-                var fingerId = -1
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnTouchListener { button, event ->
-                    val clean = internalFinger(event) && event.x >= 0 && event.x < button.width &&
-                        event.y >= 0 && event.y < button.height && dialog.window?.decorView?.hasWindowFocus() == true
-                    when {
-                        !clean || event.actionMasked == android.view.MotionEvent.ACTION_CANCEL -> fingerId = -1
-                        event.actionMasked == android.view.MotionEvent.ACTION_DOWN -> fingerId = event.deviceId
-                        event.actionMasked == android.view.MotionEvent.ACTION_UP && fingerId == event.deviceId -> {
-                            fingerId = -1
-                            val grant = eligible() && controlPrompt === dialog
-                            c.control(grant, if (grant) "user" else "denied", ticket)
-                            dialog.dismiss()
-                        }
-                    }
-                    true
-                }
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { /* Touch-only consent. */ }
-                controlPrompt?.setOnDismissListener {
-                    if (controlTicket === ticket) { controlTicket = null; controlPrompt = null }
-                }
-            }
+        c.onControlRequest = { ticket, deadline ->
+            clearRequest()
+            controlTicket = ticket
+            controlOwner = c
+            controlDeadline = deadline
+            main.postDelayed(controlTimeout, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            checkRequest()
         }
         if (runCatching { a.serial == p.channel }.getOrDefault(false).not()) { c.close(); clearPairing(); show("USB 配件标识与二维码不符，请重新配对"); return }
         val token = p.consumeToken(); val pin = p.pin; val channel = p.channel
@@ -290,6 +314,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         foreground = true
+        checkRequest()
         if (scannedPairing) connectMatched()
         startGrantedCapture()
         requestProjection()
@@ -300,8 +325,7 @@ class MainActivity : Activity() {
     }
     override fun onPause() {
         foreground = false
-        controlTicket?.let { client?.control(false, "denied", it) }
-        controlPrompt?.dismiss()
+        if (controlPrompt != null) clearRequest()
         super.onPause()
     }
     override fun onStop() {
@@ -314,6 +338,7 @@ class MainActivity : Activity() {
         super.onStop()
     }
     override fun onDestroy() {
+        clearRequest()
         main.removeCallbacks(expiry)
         unregisterReceiver(receiver)
         clearPairing(); dialog?.dismiss()

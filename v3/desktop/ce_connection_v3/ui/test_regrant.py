@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from .window import AoaWindow
 from ..aoa.tests import test_hid_control
 
@@ -53,6 +54,35 @@ class Regrant(unittest.TestCase):
         self.drain()
         self.assertTrue(self.v.control_allowed)
         self.assertFalse(self.v.grant_until)
+
+    def test_f7_request_and_focus_cancel(self):
+        v=self.v
+        v.disable_control()
+        self.s._control_tick()
+        self.drain()
+        v.update_controls()
+        v.touch_option.setChecked(True)
+        QTest.keyClick(v.display,Qt.Key.Key_F7)
+        self.assertTrue(v.control.isChecked())
+        self.assertTrue(v.display.grant_pending)
+        self.assertEqual(v.active_profile,2)
+        original=v.control_id
+        QTest.keyClick(v.display,Qt.Key.Key_F7)
+        self.assertEqual(v.control_id,original)
+        v.display.clearFocus()
+        self.assertFalse(v.control.isChecked())
+        self.assertFalse(v.display.grant_pending)
+        v.display.setFocus()
+        self.assertFalse(v.control.isChecked())
+
+    def test_f7_active_forward(self):
+        self.test_quick_regrant()
+        v=self.v
+        v.display._anchor=object()
+        reports=[]
+        v.display.keyboard_report.connect(lambda m,k: reports.append(k))
+        QTest.keyClick(v.display,Qt.Key.Key_F7)
+        self.assertEqual(reports,[(0x40,),()])
 
     def test_loss_cancels_retry(self):
         self.v.application_state(Qt.ApplicationState.ApplicationInactive)

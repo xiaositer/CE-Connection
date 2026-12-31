@@ -115,7 +115,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.18-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.19-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("chart_v", 2)
                     .put("control_v", 1)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
@@ -176,7 +176,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
     @Volatile private var pendingControl: Any? = null
     private var numberedControl = false
     private var controlId = 0
-    @Volatile var onControlRequest: ((Any) -> Unit)? = null
+    @Volatile var onControlRequest: ((Any, Long) -> Unit)? = null
     fun awaitingControl(ticket: Any) = pendingControl === ticket && isStreaming
     val controlActive get() = controlGranted && isStreaming
     private fun capabilities() = JSONArray().put("aoa_keyboard").put("aoa_mouse")
@@ -467,8 +467,11 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                                 auto = if (json.opt("hid_auto_v") == 2L) HidAuto() else null
                             }
                         }
-                        if (ticket != null) post {
-                            if (awaitingControl(ticket)) onControlRequest?.invoke(ticket) ?: control(false, "denied", ticket)
+                        if (ticket != null) {
+                            val deadline = android.os.SystemClock.elapsedRealtime() + 25_000L
+                            post {
+                                if (awaitingControl(ticket)) onControlRequest?.invoke(ticket, deadline) ?: control(false, "denied", ticket)
+                            }
                         }
                     }
                     else control(false, "denied")
