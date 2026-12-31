@@ -68,6 +68,8 @@ def safe_fields(data, codes=()):
         if type(value) is int and 0<=value<=bound:fields[key]=value
     if type(data.get('touch_v')) is int and data['touch_v']==1:
         fields['touch_v']=1
+        if type(data.get('touch_profile')) is int and data['touch_profile'] in (1,2):
+            fields['touch_profile']=data['touch_profile']
         diag=phone_diagnostics(data.get('touch_diag'))
         if diag is not None:
             fields['touch_diag']=diag

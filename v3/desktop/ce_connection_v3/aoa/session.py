@@ -138,7 +138,7 @@ class AoaSession:
         self._bulk = self._hid = None
         self._input_commands = queue.Queue(maxsize=64)
         self._control_id = 0
-        self._touch_mode=self._contact=False
+        self._touch_mode=self._contact=self._touch_mt=False
         self._touch_motion=None
         self._auto = None
         self._last_buttons = 0
@@ -517,8 +517,8 @@ class AoaSession:
             self.release_inputs()
             raise NetworkError('busy') from None
 
-    def set_control_enabled(self, enabled, *, touch=False):
-        if type(enabled) is not bool or type(touch) is not bool:
+    def set_control_enabled(self, enabled, *, touch=False, mt=False):
+        if type(enabled) is not bool or type(touch) is not bool or type(mt) is not bool or (mt and not touch):
             raise NetworkError('bad_input')
         if enabled:
             with self._lock:
@@ -528,10 +528,11 @@ class AoaSession:
                 if self._input_release.is_set():
                     raise NetworkError('busy')
                 if self._control_requested or self._remote_control or self._enable_queued:
-                    if touch!=self._touch_mode:raise NetworkError('busy')
+                    if touch!=self._touch_mode or mt!=self._touch_mt:raise NetworkError('busy')
                     return self._control_id
                 if touch and 'aoa_mouse' not in self._control_caps:raise NetworkError('unsupported')
                 self._touch_mode=touch
+                self._touch_mt=mt
                 self._control_id += 1
                 self._enable_queued = True
                 try:
@@ -643,6 +644,7 @@ class AoaSession:
             return
         with self._lock:
             snapshot={k:self._io_metrics[k] for k in TOUCH_COUNTERS}
+            snapshot["touch_profile"]=2 if self._touch_mt else 1
         if start:
             if (self._diag_started or self._auto is not None or self._input_release.is_set()
                     or not self._remote_control or not self._control_requested or not self._granted
@@ -689,7 +691,7 @@ class AoaSession:
                 raise NetworkError('bad_state')
             self._remote_control = True
             if self._touch_mode:
-                try:self._hid.enable(self._control_caps,touch=True)
+                try:self._hid.enable(self._control_caps,touch=True,mt=self._touch_mt)
                 except NetworkError as exc:
                     if str(exc)=='hid_release_failed':
                         self._cleanup_failed=True

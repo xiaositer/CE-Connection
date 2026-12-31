@@ -60,8 +60,10 @@ class VirtualSession(unittest.TestCase):
         self.app.processEvents()
         self.tag=dict(touch_v=1) if self.touch else {}
         v.touch_option.setChecked(self.touch)
+        v.touch_profile.setCurrentIndex(getattr(self,"profile_index",0))
         v.control.setChecked(True)
         self.assertFalse(v.touch_option.isEnabled())
+        self.assertFalse(v.touch_profile.isEnabled())
         s._control_tick()
         s._send.assert_called_once_with(15,dict(session_id='offline',enabled=True,control_id=1,hid_auto_v=2,**self.tag))
         s._control_state(dict(enabled=True,control_id=2,reason='user'))
@@ -103,7 +105,9 @@ class OfflineTouch(VirtualSession):
         QTest.mouseClick(d,Qt.MouseButton.LeftButton,pos=QPoint(199,99))
         self.view.session._control_tick()
         reports=[(h,data) for req,h,data in self.usb.calls if req==57]
-        self.assertEqual(reports,[(3,bytes.fromhex("01 ff7f ff7f")),(3,bytes.fromhex("00 ff7f ff7f"))])
+        expected = "00 ff7f ff7f 01" if self.view.active_profile==2 else "ff7f ff7f"
+        self.assertEqual(self.view.active_profile,2-getattr(self,"profile_index",0))
+        self.assertEqual(reports,[(3,bytes.fromhex(tip+expected)) for tip in ("01 ","00 ")])
         self.view.control.setChecked(False)
         self.assertTrue(self.view.touch_option.isEnabled())
 
@@ -120,7 +124,14 @@ class OfflineTouch(VirtualSession):
         stop=dict(kind='stopped',t_ms=150,run_ms=100,touch_sent=0)
         lines=list(map(json.dumps,[dict(kind='stopped',t_ms=20,run_ms=10),record,stop]))
         self.assertIn('右下：完成，80 ms，偏差 2.00%',summary(lines))
+        record.update(safe_fields(dict(touch_v=1,touch_profile=self.view.active_profile)))
+        lines[1]=json.dumps(record)
+        self.assertIn("旧单点" if self.view.active_profile==1 else "MT",comparison(lines))
         self.assertIn('手动触控报告 | 未测 | 0',comparison(lines))
+
+
+class LegacyTouch(OfflineTouch):
+    profile_index=1
 
 
 class OfflineHid(VirtualSession):

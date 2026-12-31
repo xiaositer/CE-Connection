@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 from ce_connection_v3.aoa.touch_diagnostics import PHONE_LIMITS
 from ce_connection_v3.aoa.tests import test_hid_control
-from ce_connection_v3.aoa.hid import HidDevices, NetworkError, TOUCH, touch_bytes
+from ce_connection_v3.aoa.hid import HidDevices, NetworkError, TOUCH, TOUCH_MT, touch_bytes
 
 
 class Touch(unittest.TestCase):
@@ -27,6 +27,28 @@ class Touch(unittest.TestCase):
 
     def reports(self):
         return [c.kwargs['data'] for c in self.bulk.hid_request.call_args_list if c.args[:2]==(57,3)]
+
+    def test_mt_release_and_revoke(self):
+        s=self.s
+        s.release_inputs()
+        s._control_tick()
+        cid=s.set_control_enabled(True,touch=True,mt=True)
+        s._control_tick()
+        self.assertNotIn('mt',s._send.call_args.args[1])
+        s._control_state(dict(enabled=True,reason='user',control_id=cid,touch_v=1))
+        self.bulk.hid_request.assert_any_call(56,3,0,TOUCH_MT)
+        with self.assertRaises(NetworkError):
+            s.set_control_enabled(True,touch=True)
+        s.touch_report(50,60,True)
+        s.touch_report(80,100,True)
+        s.touch_report(90,110,False)
+        s.touch_report(0,32767,True)
+        s._control_tick()
+        s.release_inputs()
+        s._control_tick()
+        self.assertEqual(self.reports(),[struct.pack('<BBHHB',tip,0,x,y,1)
+                            for tip,x,y in [(1,50,60),(1,80,100),(0,80,100),
+                                            (1,0,32767),(0,0,32767)]])
 
     def test_descriptor_and_release(self):
         self.grant()

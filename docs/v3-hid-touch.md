@@ -1,3 +1,11 @@
+# 2118 方案 A · 绝对触控描述符对照
+
+普通鼠标仍为默认。勾选实验性绝对触控时默认采用 MT 单活动触点，授权前可选旧单点作为对照。仅在 PC 的 AOA 设备 3 报告层切换，仍以 touch_v=1 协商，不更改 code 19、坐标、队列、授权和专页安全约束。授权期间锁定描述符，失败不自动降级。
+
+MT 使用 Touch Screen 下的 Finger 逻辑集合，按顺序上报 Tip Switch 和填充、Contact ID、绝对 X/Y、Contact Count。每帧仅含一条有效记录，抬起时记录数仍为 1，Tip 清零，沿用同一触点 ID 和末位置。撤权和失败清理也发送对应格式。依据 [Linux 5.10 hid-multitouch](https://github.com/torvalds/linux/blob/v5.10/drivers/hid/hid-multitouch.c) 设计，实际设备驱动绑定与 Android 分类须实测。
+
+用相同手机、画质、方向依次验证两个版本。先看设备数、触屏及鼠标分类、按移抬、拖动和取消，再对照独立五点测试偏差。USB 成功不能视为触控成功。日志 touch_profile 为 1 旧单点、2 MT，缺失时不推断。
+
 # 2116 实验性单指绝对定位提案
 
 默认保持相对鼠标。选择绝对定位后，15 申请附加 touch_v=1 和 hid_auto_v=2，16 允许必须明确回顶层 touch_v=1。用 AOA HID 设备 3 注册单指 Touch Screen，设备 1 保留键盘，不启用相对鼠标。仅发送按下、接触移动与释放，坐标 0..32767，禁止悬停触发。注册失败撤权并保留投屏，不自动降级。

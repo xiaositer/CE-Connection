@@ -229,7 +229,8 @@ def comparison(lines):
             if event.get("kind") not in ("hid_test","hid_progress","hid_control","touch_diag","touch_diag_start"):
                 continue
             if event.get("touch_v")==1:
-                modes.add("绝对触控")
+                profile=event.get("touch_profile")
+                modes.add({1:"绝对触控·旧单点",2:"绝对触控·MT"}.get(profile if type(profile) is int else 0,"绝对触控"))
                 errors = event.get("hid_error_bp")
                 if isinstance(errors,list) and len(errors)==5 and all(type(e) is int and -1<=e<=10000 for e in errors):
                     deviations.extend(e for e in errors if e>=0)
