@@ -27,6 +27,17 @@ class MonitorTests(unittest.TestCase):
         for bad in ([10001]*5,[-2]*5,[False]*5,[1]*6):
             self.assertEqual(safe_fields(dict(touch_v=1,hid_error_bp=bad)),dict(touch_v=1))
 
+    def test_diagnostic_privacy(self):
+        from ..aoa.touch_diagnostics import PHONE_LIMITS,TOUCH_COUNTERS
+        diag=dict.fromkeys(PHONE_LIMITS,0)
+        diag.update(v=1,manual=1,max_bp=-1)
+        fields=dict.fromkeys(TOUCH_COUNTERS,12)
+        fields.update(touch_v=1,touch_diag_pair=1,touch_diag=diag)
+        self.assertEqual(safe_fields(dict(**fields,x=2,control_id=123)),fields)
+        for bad in (dict(x=7),dict(manual=True),dict(virtual=65536),dict(max_bp=-2),dict(v=2)):
+            row=safe_fields(dict(touch_v=1,touch_diag=dict(diag,**bad)))
+            self.assertEqual(row,dict(touch_v=1))
+
     def test_control_summary_fields(self):
         fields=dict(control_wait_count=5,control_wait_max_ms=18,control_wait_total_ms=25,
                     control_merged=12,control_depth_peak=2,keyboard_wait_count=3,keyboard_wait_max_ms=9,

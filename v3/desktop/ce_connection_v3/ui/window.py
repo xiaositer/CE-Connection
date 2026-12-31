@@ -73,6 +73,7 @@ class AoaWindow(QMainWindow):
         self.closing = self.close_ready = self.stop_pending = False
         self.accepting = self.control_allowed = False
         self.auto_step=None
+        self._diag_start=None
         self.control_id=None
         self.retry_until=self.grant_until=0
         self.control_note=False
@@ -519,6 +520,7 @@ class AoaWindow(QMainWindow):
                                if self.display.touch_mode else self.session.set_control_enabled(True))
             self.retry_until=0
             self.grant_until=time.monotonic()+30
+            self._diag_start=None
             self.control_mark(1)
             self.control_notice('请在手机 v3 主界面确认本次控制。')
             self.update_controls()
@@ -646,6 +648,39 @@ class AoaWindow(QMainWindow):
         self.manual.setPlainText(payload)
         self.status.setText('请核对所选手机后扫码。配对成功将自动请求投屏，请在手机系统弹窗中确认。')
         return True
+    def touch_diagnostics(self, kind, data):
+        # Core already checked grant, protocol and numeric bounds. Keep this
+        # separate from hid_test: manual observation carries no pass verdict.
+        if self.monitor:
+            self.monitor.record(kind, dict(data))
+        if kind == 'touch_diag_start':
+            self._diag_start = dict(data)
+            self.logs.appendPlainText('手机触控诊断开始 · 等待专页结果')
+            return
+        d = data['touch_diag']
+        start, self._diag_start = self._diag_start, None
+        if d['manual']:
+            def counts(suffix):
+                values = []
+                for phase in ('down','move','up'):
+                    key = f'touch_{phase}_{suffix}'
+                    a = start.get(key) if start and data.get('touch_diag_pair')==1 else None
+                    b = data.get(key)
+                    values.append(str(b-a) if type(a) is int and type(b) is int and 0<=a<=b else '未测')
+                return ' / '.join(values)
+            self.logs.appendPlainText(
+                f"电脑手动诊断区间 · 按下 / 移动 / 抬起 · 入队（合并前） {counts('queued')} · USB 成功 {counts('sent')}")
+        mode = '手动' if d['manual'] else '自动'
+        error = '未测' if d['max_bp'] < 0 else f"{d['max_bp']/100:.2f}%"
+        motion = any(d[k] for k in ('down','move','up','cancel','button','hover'))
+        lag = f"{d['lag_ms']} ms" if motion else '未测'
+        self.logs.appendPlainText(
+            f"手机专页 · {mode}诊断 · 最大偏差 {error} · 最大分发延时 {lag}\n"
+            f"触屏 / 鼠标 / 其他 {d['screen']} / {d['mouse']} / {d['other']} · 来源异常 {d['source_error']}\n"
+            f"设备 {d['devices']} · 外接 / 虚拟 {d['external']} / {d['virtual']} · 轴跨度 X / Y {d['span_x'] or '未测'} / {d['span_y'] or '未测'}\n"
+            f"按下 / 移动 / 抬起 / 取消 {d['down']} / {d['move']} / {d['up']} / {d['cancel']}\n"
+            f"拖动 / 长按 {d['drag']} / {d['hold']} · 悬停 / 按钮 {d['hover']} / {d['button']}")
+
     def hid_summary(self,result,steps,cause=None,items=None,ms=None,errors=None):
         labels=('完成','用户取消','失去焦点','控制已停止','挑战超时','无外接键盘','无外接鼠标',
                 '收到触摸源','未收到预期事件','坐标异常','意外事件','信号异常','心跳中断','未测','未见安全指针','边缘风险')
@@ -667,7 +702,10 @@ class AoaWindow(QMainWindow):
 
     def handle_event(self,event):
         data=event.metadata
-        if event.kind=='paired':
+        if event.kind in ('touch_diag_start', 'touch_diag'):
+            self.touch_diagnostics(event.kind, data)
+        elif event.kind=='paired':
+            self._diag_start=None
             self.clear_pairing('已配对，二维码已消费')
             self.logs.appendPlainText('paired')
             if not self.last_error and not self.capture_queued and not self.capture_retry:
@@ -923,7 +961,7 @@ class AoaWindow(QMainWindow):
                 if not self.show_pairing(value):self.disconnect_session()
             elif kind=='disconnect':
                 for event in self.session.drain_events():
-                    if event.kind in ('error','stopped'):self.handle_event(event)
+                    if event.kind in ('error','stopped','touch_diag_start','touch_diag'):self.handle_event(event)
                 self.reconnect=getattr(self.session,'reconnect',None)
                 self.history_name=self.connection_name if self.reconnect else None
                 self.connection_name=None

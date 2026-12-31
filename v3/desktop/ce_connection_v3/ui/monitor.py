@@ -6,6 +6,7 @@ import threading
 import time
 from .quality import BUILD, FIELDS, SCENES
 from ..aoa.phone_quality import PHONE_FIELDS
+from ..aoa.touch_diagnostics import TOUCH_COUNTERS, phone_diagnostics
 from .chart_report import ChartReport
 
 
@@ -17,6 +18,7 @@ METRICS = ('epoch generation video_bytes_received backpressure_events idr_reques
            'peak_au decoded_mfps presented_mfps received_mfps decode_us convert_us present_us').split()
 COUNTS += 'control_depth control_wait_ms ping_rtt_ms idr_bytes drop_superseded drop_overflow drop_wait_idr tls_in_bytes tls_out_bytes'.split()
 COUNTS += 'control_wait_count control_wait_total_ms control_wait_max_ms control_depth_peak control_merged keyboard_wait_count keyboard_wait_max_ms'.split()
+COUNTS += list(TOUCH_COUNTERS)
 COUNTS += 'touch_sent touch_wait_count touch_wait_total_us touch_wait_max_us touch_failed'.split()
 COUNTS += 'control_requests control_grants control_releases control_expired control_stale control_overflow'.split()
 COUNTS += 'control_wakes control_wait_total_us control_wait_max_us move_sent move_gap_count move_gap_total_us move_gap_max_us'.split()
@@ -66,6 +68,11 @@ def safe_fields(data, codes=()):
         if type(value) is int and 0<=value<=bound:fields[key]=value
     if type(data.get('touch_v')) is int and data['touch_v']==1:
         fields['touch_v']=1
+        diag=phone_diagnostics(data.get('touch_diag'))
+        if diag is not None:
+            fields['touch_diag']=diag
+            if type(data.get('touch_diag_pair')) is int and data['touch_diag_pair'] in (0,1):
+                fields['touch_diag_pair']=data['touch_diag_pair']
         errors=data.get('hid_error_bp')
         if (type(errors) in (list,tuple) and len(errors)==5
                 and all(type(n) is int and -1<=n<=10000 for n in errors)):
@@ -106,7 +113,7 @@ class Monitor:
             self.pending.put_nowait(item)
 
     def record(self, kind, data):
-        if type(kind) is not str or kind not in ('sample','error','stopped','segment','hid_test','hid_progress','hid_control'):
+        if type(kind) is not str or kind not in ('sample','error','stopped','segment','hid_test','hid_progress','hid_control','touch_diag_start','touch_diag'):
             return
         row = dict(kind=kind,t_ms=time.monotonic_ns()//1_000_000,**safe_fields(data,self.codes))
         line=(json.dumps(row,separators=(',',':'))+'\n').encode('ascii')
@@ -139,7 +146,7 @@ class Monitor:
                     epoch=session
                 row=json.loads(line)
                 try:
-                    if row['kind'] not in ('hid_test','hid_progress','hid_control'):self._report(self.chart.accept(row))
+                    if row['kind'] not in ('hid_test','hid_progress','hid_control','touch_diag_start','touch_diag'):self._report(self.chart.accept(row))
                 except (KeyError,TypeError,ValueError,ArithmeticError,AttributeError,IndexError):
                     self.failed=True
                     self.chart=ChartReport()

@@ -21,6 +21,7 @@ from .tls import BioTLS, ControlWake
 from .phone_quality import parse_phone_quality, chart_fields
 from .hid import HidDevices, keyboard_bytes, mouse_bytes, touch_bytes
 from .hid_auto import AutoCheck
+from .touch_diagnostics import TOUCH_COUNTERS, phone_diagnostics
 
 
 def _release_after_read(reader_thread, bulk):
@@ -200,6 +201,10 @@ class AoaSession:
         self._io_metrics = dict(drop_superseded=0, drop_overflow=0, drop_wait_idr=0)
         self._io_metrics.update(bp_frames=0, bp_bytes=0, bp_age=0, bp_stale=0)
         self._last_move_ns=0
+        self._io_metrics.update(dict.fromkeys(TOUCH_COUNTERS,0))
+        self._diag_contact=False
+        self._diag_grant=None
+        self._diag_started=False
         self._io_metrics.update(touch_sent=0,touch_wait_count=0,touch_wait_total_us=0,
                                 touch_wait_max_us=0,touch_failed=0)
         self._io_metrics.update(control_requests=0,control_grants=0,control_releases=0,
@@ -482,6 +487,8 @@ class AoaSession:
         drag=kind=='touch' and self._contact and data[0]
         if drag and self._touch_motion is not None and now-self._touch_motion[2]<2_000_000:
             self._touch_motion[1]=data
+            self._io_metrics['touch_move_queued']+=1
+            self._io_metrics['touch_move_merged']+=1
             self._io_metrics['control_merged']+=1
             return
         if motion and self._motion is not None and now-self._motion[2]<2_000_000:
@@ -496,6 +503,9 @@ class AoaSession:
         try:
             self._input_commands.put_nowait(item)
             self._wake_control()
+            if kind=='touch':
+                phase='move' if drag else 'down' if data[0] else 'up'
+                self._io_metrics[f'touch_{phase}_queued']+=1
             if kind!='enable':
                 self._io_metrics['control_depth_peak']=max(self._io_metrics['control_depth_peak'],
                                                             self._input_commands.qsize())
@@ -624,7 +634,37 @@ class AoaSession:
             self._send(15,dict(session_id=self._peer.session_id,enabled=True,
                                control_id=self._control_id,hid_auto_nonce=check.nonce,**self._touch_tag()))
 
+    def _touch_diagnostic(self,obj,start):
+        # Pure observation. The grant is kept only in memory to pair a late
+        # cancellation summary after local release, never persisted.
+        if (self._diag_grant is None or self._diag_grant!=self._control_id
+                or type(obj.get('control_id')) is not int or obj['control_id']!=self._diag_grant
+                or type(obj.get('touch_v')) is not int or obj['touch_v']!=1):
+            return
+        with self._lock:
+            snapshot={k:self._io_metrics[k] for k in TOUCH_COUNTERS}
+        if start:
+            if (self._diag_started or self._auto is not None or self._input_release.is_set()
+                    or not self._remote_control or not self._control_requested or not self._granted
+                    or self._state!='streaming' or self._stop_requested or time.monotonic()>=self._input_deadline
+                    or obj.get('reason')!='user' or type(obj.get('touch_diag_start')) is not int
+                    or obj['touch_diag_start']!=1 or 'hid_auto' in obj or 'touch_diag' in obj):
+                return
+            self._diag_started=True
+            self._event('touch_diag_start',touch_v=1,**snapshot)
+        else:
+            data=phone_diagnostics(obj.get('touch_diag'))
+            if data is None:return
+            paired=int(self._diag_started and data['manual']==1)
+            self._diag_grant=None
+            self._event('touch_diag',touch_v=1,touch_diag=data,touch_diag_pair=paired,**snapshot)
+
     def _control_state(self,obj):
+        if ('touch_diag_start' in obj or 'touch_diag' in obj) and obj.get('enabled') is not False:
+            if obj.get('enabled') is True:self._touch_diagnostic(obj,True)
+            return
+        if 'touch_diag' in obj and obj.get('enabled') is False:
+            self._touch_diagnostic(obj,False)
         if type(obj.get('enabled')) is not bool or obj.get('reason') not in ('user','denied','locked','stopped'):
             raise NetworkError('bad_frame')
         if self._stop_requested:return
@@ -660,6 +700,9 @@ class AoaSession:
                 self._hid.enable(self._control_caps)
             self._input_deadline = time.monotonic()+2
             self._io_metrics['control_grants']+=1
+            self._diag_contact=False
+            self._diag_grant=self._control_id if self._touch_mode else None
+            self._diag_started=False
             # Status is coalesced and drained after ordered events. A pre-grant
             # false flag must not undo a newer grant in the same UI batch.
             with self._lock:
@@ -761,10 +804,20 @@ class AoaSession:
                 if kind=='keyboard' and 'aoa_keyboard' in self._control_caps:
                     self._hid.keyboard(data)
                 elif kind=='touch' and self._touch_mode:
+                    phase='up' if not data[0] else 'move' if self._diag_contact else 'down'
+                    prefix=f'touch_{phase}_'
+                    metrics[prefix+'wait_total_us']+=wait_us
+                    metrics[prefix+'wait_max_us']=max(metrics[prefix+'wait_max_us'],wait_us)
+                    started=time.perf_counter_ns()
                     try:self._hid.touch(data)
                     except NetworkError:
                         self._touch_failed()
                         return
+                    duration=(time.perf_counter_ns()-started)//1000
+                    self._diag_contact=bool(data[0])
+                    metrics[prefix+'sent']+=1
+                    metrics[prefix+'send_total_us']+=duration
+                    metrics[prefix+'send_max_us']=max(metrics[prefix+'send_max_us'],duration)
                     metrics['touch_sent']+=1
                 elif kind=='mouse' and not self._touch_mode and 'aoa_mouse' in self._control_caps:
                     self._hid.mouse(data)

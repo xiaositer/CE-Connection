@@ -43,6 +43,36 @@ internal fun touchError(step: Int, x: Float, y: Float): Int {
     return kotlin.math.round(maxOf(kotlin.math.abs(x - tx), kotlin.math.abs(y - ty)) * 10000).toInt()
 }
 
+/** Per-page aggregates only. Never retains coordinates, keys or device identifiers. */
+internal class TouchDiag(val manual: Boolean) {
+    private val counts = ("screen mouse other down move up cancel external virtual devices hover button " +
+        "drag hold lag_ms span_x span_y source_error").split(" ").associateWith { 0 }.toMutableMap()
+    private var started = -1L
+    private var moved = false
+
+    operator fun get(key: String) = counts.getValue(key)
+    fun peak(key: String, value: Long) {
+        counts[key] = maxOf(this[key], value.coerceIn(0, 65535).toInt())
+    }
+    fun count(key: String) = peak(key, this[key] + 1L)
+    fun motion(action: String, at: Long, now: Long) {
+        peak("lag_ms", now - at)
+        count(action)
+        when (action) {
+            "down" -> { started = at; moved = false }
+            "move" -> if (started >= 0) moved = true
+            "cancel" -> started = -1
+            "up" -> if (started >= 0) {
+                if (moved) count("drag")
+                if (at - started >= 500) count("hold")
+                started = -1
+            }
+        }
+    }
+    fun summary(maxError: Int) = counts + mapOf("v" to 1, "manual" to if (manual) 1 else 0,
+        "max_bp" to if (manual) -1 else maxError)
+}
+
 internal class HidReport {
     val items = IntArray(5) { 13 }
     val ms = IntArray(5)

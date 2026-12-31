@@ -1,6 +1,17 @@
 package com.ceconnection.aoa
 
 fun main() {
+    val diag = TouchDiag(true)
+    diag.motion("down", 5, 10)
+    diag.motion("move", 20, 32)
+    diag.motion("up", 505, 510)
+    diag.motion("down", 600, 600)
+    diag.motion("cancel", 601, 601)
+    diag.motion("up", 1600, 1600)
+    check(diag["hold"] == 1 && diag["drag"] == 1 && diag["lag_ms"] == 12)
+    diag.peak("span_x", 99999)
+    check(diag["span_x"] == 65535 && diag.summary(90)["max_bp"] == -1)
+    check(TouchDiag(false).summary(90)["max_bp"] == 90 && diag.summary(-1).size == 21)
     for ((i, target) in targets.withIndex()) {
         check(touchError(i, target.first, target.second) == 0)
         check(touchError(i, target.first + .03f, target.second) == 300)

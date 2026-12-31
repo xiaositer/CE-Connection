@@ -40,7 +40,7 @@ class HidCheckActivity : Activity() {
         fun clearTrail() { trail.reset(); invalidate() }
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (touch && running) {
+            if (touch && running && !manual) {
                 val origin = IntArray(2)
                 getLocationOnScreen(origin)
                 val bounds = windowManager.currentWindowMetrics.bounds
@@ -74,6 +74,8 @@ class HidCheckActivity : Activity() {
     private var seenAt = -1L
     private val report = HidReport()
     private var touch = false
+    private var manual = false
+    private var diag: TouchDiag? = null
     private var touchDevice = -1
     private var prompts = listOf("左 Shift", "向右移动", "左键单击", "向右拖动", "滚轮向上")
     private val reasons = listOf("通过", "手动停止", "页面失焦", "授权或连接结束", "桌面验证超时",
@@ -100,6 +102,7 @@ class HidCheckActivity : Activity() {
             return
         }
         touch = owner?.touchMode == true
+        manual = touch && intent.getBooleanExtra("manualDiagnostic", false)
         if (touch) prompts = listOf("中心", "左上", "右上", "左下", "右下")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         panel = Panel().apply {
@@ -107,10 +110,62 @@ class HidCheckActivity : Activity() {
             textSize = 18f
             setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
             setPadding(28, 16, 28, 16)
-            text = if (touch) "外接触控实验模式\n\n电脑将自动点击中心和四象限，核对实际落点。请勿切换应用或操作外接设备，已发出的触控可能落到其他窗口。\n\n保持投屏聚焦，用手机手指轻触此页允许本次五点测试。再次轻触或按 F8 停止。"
+            text = if (manual) "外接触控手动诊断\n\n请用手机手指轻触开始，再用电脑在此页中央单击、长按、移动和拖动。\n\n汇总外接、虚拟及来源未知的输入事件。不自动点击。\n再次用手机手指轻触停止，60 秒自动结束。"
+            else if (touch) "外接触控实验模式\n\n电脑将自动点击中心和四象限，核对实际落点。请勿切换应用或操作外接设备，已发出的触控可能落到其他窗口。\n\n保持投屏聚焦，用手机手指轻触此页允许本次五点测试。再次轻触或按 F8 停止。"
             else "键鼠自动测试\n\n电脑将自动发送左 Shift、移动、单击、拖动和滚轮。请勿操作键鼠或切换应用，已发出的系统输入可能落到其他窗口。\n\n保持投屏窗口聚焦，移除其他外接键鼠。\n\n用手指轻触此页允许本次测试\n再次轻触或按 F8 停止"
         }
         setContentView(panel)
+    }
+
+    private fun inspectDevices() {
+        diag?.peak("devices", InputDevice.getDeviceIds().count { id ->
+            InputDevice.getDevice(id)?.let { it.isExternal && it.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) } == true
+        }.toLong())
+    }
+
+    private fun collect(e: MotionEvent) {
+        val d = diag ?: return
+        val device = e.device
+        if (manual && device != null && !device.isExternal && !device.isVirtual) return
+        if (device?.isExternal == true) d.count("external")
+        if (device?.isVirtual == true) d.count("virtual")
+        val screen = e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+        d.count(when {
+            screen -> "screen"
+            e.isFromSource(InputDevice.SOURCE_MOUSE) -> "mouse"
+            else -> "other"
+        })
+        if (!screen || device?.isExternal != true || device.isVirtual ||
+            e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) d.count("source_error")
+        device?.getMotionRange(MotionEvent.AXIS_X, e.source)?.let { d.peak("span_x", it.range.toLong()) }
+        device?.getMotionRange(MotionEvent.AXIS_Y, e.source)?.let { d.peak("span_y", it.range.toLong()) }
+        val action = when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> "down"
+            MotionEvent.ACTION_UP -> "up"
+            MotionEvent.ACTION_MOVE -> "move"
+            MotionEvent.ACTION_CANCEL -> "cancel"
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_EXIT -> "hover"
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> "button"
+            else -> return
+        }
+        d.motion(action, e.eventTime, SystemClock.uptimeMillis())
+    }
+
+    private fun manualText(title: String): String {
+        val d = diag ?: return title
+        return "$title\n\n触屏 ${d["screen"]}    鼠标 ${d["mouse"]}    其他 ${d["other"]}\n" +
+            "按下 ${d["down"]}    移动 ${d["move"]}    抬起 ${d["up"]}    取消 ${d["cancel"]}\n" +
+            "拖动 ${d["drag"]}    长按 ${d["hold"]}    最大分发延时 ${d["lag_ms"]} ms"
+    }
+
+    private val manualWatch = object : Runnable {
+        override fun run() {
+            if (!running || !valid()) return
+            val left = 60000 - (SystemClock.uptimeMillis() - since)
+            if (left <= 0) { stopCheck(1); return }
+            panel.text = manualText("手动诊断   ${(left + 999) / 1000} 秒\n手机手指轻触停止")
+            panel.postDelayed(this, 100)
+        }
     }
 
     private fun valid(): Boolean {
@@ -204,13 +259,19 @@ class HidCheckActivity : Activity() {
         finger = false
         panel.removeCallbacks(watch)
         panel.removeCallbacks(next)
+        panel.removeCallbacks(manualWatch)
+        if (diag != null) inspectDevices()
         owner?.onAutoChallenge = null
-        owner?.endCheck(id, report, cause)
+        owner?.endCheck(id, report, cause, diag)
         owner = null
         panel.clearTrail()
         pointerX = 0f; pointerY = 0f; startX = 0f; startY = 0f; mouseId = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val title = if (cause == 0) "全部通过" else reasons[cause]
+        if (manual) {
+            panel.text = manualText("诊断结束，轻触返回")
+            return
+        }
         render("$title   ${report.passed}/5 通过")
     }
 
@@ -261,7 +322,12 @@ class HidCheckActivity : Activity() {
 
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
         if (touch && running) {
-            if (internalFinger(e)) stopCheck(1) else touchPoint(e)
+            if (!valid()) return true
+            if (internalFinger(e)) stopCheck(1)
+            else {
+                collect(e)
+                if (!manual) touchPoint(e)
+            }
             return true
         }
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)) {
@@ -311,8 +377,17 @@ class HidCheckActivity : Activity() {
                     if (grant == 0) finish()
                     else if (valid() && !running) {
                         running = true
-                        owner?.onAutoChallenge = challenge
-                        prompt()
+                        if (touch) {
+                            diag = TouchDiag(manual)
+                            inspectDevices()
+                        }
+                        if (manual) {
+                            since = SystemClock.uptimeMillis()
+                            if (owner?.markManual(grant) == true) manualWatch.run() else stopCheck(3)
+                        } else {
+                            owner?.onAutoChallenge = challenge
+                            prompt()
+                        }
                     }
                 }
             }
@@ -322,7 +397,9 @@ class HidCheckActivity : Activity() {
 
     override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
         if (touch && running) {
-            if (e.device?.isExternal == true) stopCheck(10)
+            if (!valid()) return true
+            if (manual || e.device?.isExternal == true || e.device?.isVirtual == true) collect(e)
+            if (!manual && e.device?.isExternal == true) stopCheck(10)
             return true
         }
         if (!running || !e.isFromSource(InputDevice.SOURCE_MOUSE)) return true
@@ -348,7 +425,14 @@ class HidCheckActivity : Activity() {
     }
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
-        if (touch && running && e.device?.isExternal == true) { stopCheck(10); return true }
+        if (touch && running && e.device?.isExternal == true) {
+            if (!valid()) return true
+            diag?.count("other")
+            diag?.count("external")
+            diag?.count("source_error")
+            if (!manual) stopCheck(10)
+            return true
+        }
         if (e.keyCode == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(e)
         if (external(e, InputDevice.SOURCE_KEYBOARD)) {
             if (step != 0 || e.keyCode != KeyEvent.KEYCODE_SHIFT_LEFT || e.isCtrlPressed ||

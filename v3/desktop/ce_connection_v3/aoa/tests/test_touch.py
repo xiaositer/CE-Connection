@@ -1,7 +1,8 @@
 """Offline digitizer transport and challenge tests."""
 import struct
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from ce_connection_v3.aoa.touch_diagnostics import PHONE_LIMITS
 from ce_connection_v3.aoa.tests import test_hid_control
 from ce_connection_v3.aoa.hid import HidDevices, NetworkError, TOUCH, touch_bytes
 
@@ -126,3 +127,77 @@ class Touch(unittest.TestCase):
         self.assertFalse(self.s._remote_control)
         self.assertEqual(self.s.state,'streaming')
         self.assertEqual(self.reports(),[touch_bytes(123,321,True),touch_bytes(123,321,False)])
+
+    def marker(self,**fields):
+        self.s._control_state(dict(dict(enabled=True,reason='user',control_id=2,
+                                        touch_v=1,touch_diag_start=1),**fields))
+
+    def finish_diag(self,**fields):
+        diag=dict.fromkeys(PHONE_LIMITS,0)
+        diag.update(v=1,manual=1,max_bp=-1)
+        diag.update(fields)
+        self.s._control_state(dict(enabled=False,reason='user',control_id=2,touch_v=1,touch_diag=diag))
+
+    def test_observation_never_grants_or_injects(self):
+        self.marker()
+        self.assertFalse(self.s._remote_control)
+        self.bulk.hid_request.assert_not_called()
+        self.grant()
+        self.s.drain_events()
+        deadline=self.s._input_deadline
+        self.marker(control_id=1)
+        self.marker(touch_diag_start=True)
+        self.marker(hid_auto=dict(v=2))
+        self.assertFalse(self.s.drain_events())
+        self.assertEqual(self.s._input_deadline,deadline)
+        self.assertIsNone(self.s._auto)
+        self.assertTrue(self.s._remote_control)
+        self.assertFalse(self.reports())
+
+    def test_window_counts_include_merged_input(self):
+        self.grant()
+        s=self.s
+        s.touch_report(100,200,True)
+        s.touch_report(100,200,False)
+        s._control_tick()
+        s.drain_events()
+        self.marker()
+        self.marker()
+        start,=s.drain_events()
+        self.assertEqual(start.kind,'touch_diag_start')
+        with patch('time.perf_counter_ns',return_value=1000000):
+            for x,down in ((0,True),(10,True),(20,True),(20,False)):
+                s.touch_report(x,200,down)
+        s._control_tick()
+        self.finish_diag(down=1,move=1,up=1)
+        end,control=s.drain_events()
+        self.assertEqual(end.kind,'touch_diag')
+        self.assertEqual(end.metadata['touch_diag_pair'],1)
+        self.assertEqual(end.metadata['touch_diag']['move'],1)
+        self.assertNotIn('hid_result',control.metadata)
+        self.assertNotIn('control_id',end.metadata)
+        for name,n in dict(down_queued=1,down_sent=1,move_queued=2,move_sent=1,
+                           move_merged=1,up_queued=1,up_sent=1).items():
+            key='touch_'+name
+            self.assertEqual(end.metadata[key]-start.metadata[key],n)
+        self.assertEqual(self.reports()[-3:],[touch_bytes(0,200,True),touch_bytes(20,200,True),
+                                              touch_bytes(20,200,False)])
+
+    def test_invalid_diag_cannot_block_revoke(self):
+        self.grant()
+        self.s.drain_events()
+        self.finish_diag(x=42)
+        self.assertFalse(self.s._remote_control)
+        self.assertEqual([e.kind for e in self.s.drain_events()],['control'])
+
+    def test_cancelled_diag_still_observable_once(self):
+        self.grant()
+        self.marker()
+        self.s.release_inputs()
+        self.s._control_tick()
+        self.s.drain_events()
+        self.finish_diag(cancel=1)
+        self.finish_diag(cancel=1)
+        event,=self.s.drain_events()
+        self.assertEqual(event.kind,'touch_diag')
+        self.assertFalse(self.s._remote_control)

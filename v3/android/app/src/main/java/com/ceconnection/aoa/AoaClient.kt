@@ -115,7 +115,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
                 tls.awaitReady()
                 if (closed) { tls.close(); return@Thread }
                 writeDirect(1, JSONObject().put("versions", JSONArray().put("3.0-AOA-M1"))
-                    .put("app_version", "0.1.17-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
+                    .put("app_version", "0.1.18-AOA").put("app_instance_id", instanceId).put("channel_id", channel)
                     .put("chart_v", 2)
                     .put("control_v", 1)
                     .put("codecs", JSONArray().put("h264_annexb")).put("control_capabilities", capabilities()).put("audio", false))
@@ -199,13 +199,21 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
             .put("control_id", id).put("hid_auto", data))
         nonce
     }
-    fun endCheck(id: Int, report: HidReport, cause: Int) = synchronized(lock) {
-        if (id > 0 && activeGrant() == id) control(false, "user", summary =
+    fun markManual(id: Int) = synchronized(lock) {
+        if (!touchMode || !supportsAuto(id)) return@synchronized false
+        sendJson(16, controlMessage().put("enabled", true).put("reason", "user")
+            .put("control_id", id).put("touch_diag_start", 1))
+        true
+    }
+    fun endCheck(id: Int, report: HidReport, cause: Int, diag: TouchDiag? = null) = synchronized(lock) {
+        if (id > 0 && activeGrant() == id) control(false, "user",
+            diagnostics = if (touchMode && diag != null) JSONObject(diag.summary(report.errorBp.max())) else null,
+            summary = if (diag?.manual == true) null else
             JSONObject().put("v",2).put("steps",report.passed).put("result",report.result(cause))
                 .put("cause", cause).put("items",JSONArray(report.items.toList())).put("ms", JSONArray(report.ms.toList()))
                 .apply { if (touchMode) put("error_bp", JSONArray(report.errorBp.toList())) })
     }
-    fun control(enabled: Boolean, reason: String, ticket: Any? = null, summary: JSONObject? = null): Unit = synchronized(lock) {
+    fun control(enabled: Boolean, reason: String, ticket: Any? = null, summary: JSONObject? = null, diagnostics: JSONObject? = null): Unit = synchronized(lock) {
         if ((enabled || ticket != null) && (ticket == null || ticket !== pendingControl)) return@synchronized
         if (!authenticated || closed) { controlGranted = false; return }
         val grant = enabled && isStreaming && negotiated.isNotEmpty()
@@ -216,7 +224,7 @@ internal class AoaClient(private val instanceId: String, private val event: (Str
         controlGranted = grant
         pendingControl = null
         sendJson(16, controlMessage().put("enabled", grant).put("reason", if (grant) "user" else reason)
-            .put("control_id", controlId).put("hid_test", summary))
+            .put("control_id", controlId).put("hid_test", summary).put("touch_diag", diagnostics))
         status(state, projectionGranted, "none")
     }
     private fun session() = JSONObject().put("session_id", sessionId)

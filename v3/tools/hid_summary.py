@@ -112,8 +112,89 @@ def summary(lines):
     if progress:
         output.append(f"末次进度为{progress}，未见后续结果，无法判定。")
     elif not i:
-        output.append("没有 HID 回执，无法判定手机是否收到输入。")
+        if any(row.get("kind")=="touch_diag" for row in samples):
+            output.append("有专页诊断记录，未见五项测试结果。")
+        else:
+            output.append("没有 HID 回执，无法判定手机是否收到输入。")
     return "\n".join(output)
+
+
+PHASES = ("down", "move", "up")
+PHONE_FIELDS = (
+    ("触屏 / 鼠标 / 其他", "screen mouse other"),
+    ("外接 / 虚拟 / 设备", "external virtual devices"),
+    ("轴跨度 X / Y", "span_x span_y"),
+    ("按下 / 移动 / 抬起 / 取消", "down move up cancel"),
+    ("悬停 / 按钮", "hover button"),
+    ("拖动 / 长按", "drag hold"),
+    ("来源异常", "source_error"),
+    ("最大分发延时 ms", "lag_ms"),
+)
+
+
+def counter(row, key):
+    value = row.get(key)
+    return value if type(value) is int and 0 <= value <= 2**63-1 else None
+
+
+def joined(values):
+    return " / ".join("未测" if value is None else str(value) for value in values)
+
+
+def diagnostics(stop, events):
+    # Counts are cumulative. A matched start/end permits differences only
+    # for additive counters; never subtract high-water marks.
+    out = {}
+    latest = {}
+    start = None
+    for row in events:
+        kind = row.get("kind")
+        if kind == "touch_diag_start":
+            start = row
+        elif kind == "hid_control" and row.get("control_stage") in (1,4):
+            start = None
+        elif kind == "touch_diag":
+            d = row.get("touch_diag")
+            if (isinstance(d,dict) and counter(d,"v")==1 and counter(d,"manual") in (0,1)):
+                latest[d["manual"]] = (row, start if d["manual"] and counter(row,"touch_diag_pair")==1 else None)
+            start = None
+
+    manual, begin = latest.get(1, ({}, None))
+    def delta(key):
+        end = counter(manual,key)
+        first = counter(begin,key) if begin is not None else None
+        return end-first if first is not None and end is not None and first<=end else None
+
+    for suffix, label in (("queued","入队"),("sent","USB 成功")):
+        keys = [f"touch_{phase}_{suffix}" for phase in PHASES]
+        out[f"电脑整轮 {label} 按/移/抬"] = joined(counter(stop,k) for k in keys)
+        out[f"电脑末次手动区间 {label} 按/移/抬"] = joined(delta(k) for k in keys)
+    out["电脑整轮 移动合并"] = counter(stop,"touch_move_merged")
+    out["电脑末次手动区间 移动合并"] = delta("touch_move_merged")
+    for label,read in (("整轮",lambda k:counter(stop,k)),("末次手动区间",delta)):
+        queued, merged = read("touch_move_queued"), read("touch_move_merged")
+        out[f"电脑{label} 合并后移动"] = (queued-merged if queued is not None
+                                          and merged is not None and queued>=merged else None)
+    for suffix,label in (("wait","排队"),("send","USB 调用")):
+        peaks = []
+        for phase in PHASES:
+            key = f"touch_{phase}_"
+            peak = counter(stop,key+suffix+"_max_us")
+            peaks.append(peak/1000 if counter(stop,key+"sent") and peak is not None else None)
+        out[f"电脑整轮 {label}峰值 ms 按/移/抬"] = joined(peaks)
+    for mode,title in ((1,"手机末次手动"),(0,"手机末次自动")):
+        row,_ = latest.get(mode,({},None))
+        d = row.get("touch_diag",{})
+        for name,keys in PHONE_FIELDS:
+            values = [counter(d,k) for k in keys.split()]
+            if keys == "span_x span_y":
+                values = [v or None for v in values]
+            if keys == "lag_ms" and not any(counter(d,k) for k in ("down","move","up","cancel","button","hover")):
+                values = [None]
+            out[f"{title} {name}"] = joined(v if v is not None and v<=65535 else None for v in values)
+        error = counter(d,"max_bp")
+        out[f"{title} 最大偏差"] = f"{error/100:.2f}%" if mode==0 and error is not None and error<=10000 else None
+    return out
 
 
 def comparison(lines):
@@ -133,6 +214,7 @@ def comparison(lines):
     if not runs:
         return "无已停止会话。"
 
+    details = []
     def metrics(run):
         stop = run[-1]
         def number(key):
@@ -141,9 +223,10 @@ def comparison(lines):
         end, duration = number("t_ms"), number("run_ms")
         events = [r for r in run if end is not None and duration is not None
                   and type(r.get("t_ms")) is int and end-duration <= r["t_ms"] <= end]
+        details.append(diagnostics(stop,events))
         modes, deviations = set(), []
         for event in events:
-            if event.get("kind") not in ("hid_test","hid_progress","hid_control"):
+            if event.get("kind") not in ("hid_test","hid_progress","hid_control","touch_diag","touch_diag_start"):
                 continue
             if event.get("touch_v")==1:
                 modes.add("绝对触控")
@@ -172,6 +255,9 @@ def comparison(lines):
     output = ["指标 | 前次 | 最近" if len(rows)==2 else "指标 | 最近（无前次记录）"]
     for name, values in zip(names,zip(*rows)):
         output.append(" | ".join([name]+[str(v) if v is not None else "未测" for v in values]))
+    output.append("电脑统计普通触控，排除自动点击。手动区间取配对快照差值，手机各取末次专页回执。")
+    for name in details[0]:
+        output.append(" | ".join([name]+["未测" if d[name] is None else str(d[name]) for d in details]))
     return "\n".join(output)
 
 
