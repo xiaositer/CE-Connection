@@ -496,10 +496,10 @@ class VideoDisplay(QLabel):
                 continue
             start = self._wheel_position[1]
             delta = y+self._wheel_direction*length-start
-            segments = max(3,3+total-self._wheel_segments,ceil(1.32*abs(delta)/(.08*height)))
+            segments = max(4,5+total-self._wheel_segments,ceil(1.5*abs(delta)/(.08*height)))
             if segments+self._wheel_segments > 10:
                 continue
-            self._wheel_path = [(x,start+delta*(1-(1-i/segments)**1.32)) for i in range(1,segments+1)]
+            self._wheel_path = [(x,start+delta*(1-(1-i/segments)**1.5)) for i in range(1,segments+1)]
             merged = total-self._wheel_steps
             del self._wheel_pending[:merged]
             self.wheel_metrics['wheel_steps_merged'] += merged
@@ -563,22 +563,18 @@ class VideoDisplay(QLabel):
             self._stop_wheel()
         active = self._wheel_timer.isActive()
         queued = abs(steps) - int(not active)
-        # Two extra steps can extend this swipe, up to three can share the next.
-        overflow = max(0,len(self._wheel_pending)+queued-5)
-        self._wheel_pending.extend([(now+.240,point)]*min(5,queued))
-        del self._wheel_pending[:-5]
+        # Two extra steps can extend this swipe, two can wait for the next.
+        overflow = max(0,len(self._wheel_pending)+queued-4)
+        self._wheel_pending.extend([(now+.240,point)]*min(4,queued))
+        del self._wheel_pending[:-4]
         self.wheel_metrics['wheel_steps_limited'] += overflow
         if active:
             self._extend_wheel()
         else:
             self._wheel_start(point)
         if len(self._wheel_pending)>2:
-            # Only retain a third step when the next swipe can absorb it.
-            anchor = self._wheel_pending[-3][1]
-            height = self.pixmap().deviceIndependentSize().height()
-            capacity = 3 if self._wheel_length(anchor,self._wheel_direction,3) >= .12*height*3 else 2
-            self.wheel_metrics['wheel_steps_limited'] += len(self._wheel_pending)-capacity
-            del self._wheel_pending[:-capacity]
+            self.wheel_metrics['wheel_steps_limited'] += len(self._wheel_pending)-2
+            del self._wheel_pending[:-2]
 
     def wheelEvent(self, event):
         if self.automatic:
