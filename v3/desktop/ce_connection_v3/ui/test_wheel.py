@@ -2,6 +2,7 @@
 import os
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace as NS
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QImage
@@ -64,7 +65,7 @@ class Wheel(unittest.TestCase):
         d.wheelEvent(self.event(delta=-2400))
         self.assertEqual(self.reports[2][2],False)
         self.finish()
-        self.assertEqual([d.wheel_metrics[k] for k in WHEEL_FIELDS],[4,3,1,0,1,0,0,0,17,0,21])
+        self.assertEqual([d.wheel_metrics[k] for k in WHEEL_FIELDS[:12]],[3,2,1,0,1,0,0,0,15,0,21,3])
         self.assertEqual(safe_fields(dict(d.wheel_metrics)),dict(d.wheel_metrics))
 
     def test_click_preempts_and_drag_blocks(self):
@@ -105,8 +106,10 @@ class Wheel(unittest.TestCase):
         d.wheelEvent(self.event(delta=360))
         d.mouseMoveEvent(self.event(x=265))
         self.finish()
-        self.assertEqual(d.wheel_metrics['wheel_completed'],3)
-        self.assertEqual(sum(not r[2] for r in self.reports),3)
+        self.assertEqual(d.wheel_metrics['wheel_completed'],1)
+        self.assertEqual(d.wheel_metrics['wheel_steps_merged'],2)
+        self.assertEqual(sum(not r[2] for r in self.reports),1)
+        self.assertAlmostEqual(d.wheel_metrics['wheel_effective_milli'],3000,delta=10)
         self.assertEqual(len({r[0] for r in self.reports}),1)
         self.assertFalse(d.wheel_metrics['wheel_steps_limited'])
 
@@ -117,7 +120,8 @@ class Wheel(unittest.TestCase):
         d.wheelEvent(self.event(x=264,delta=-120))
         self.finish()
         self.assertEqual(d.wheel_metrics['wheel_steps_requested'],6)
-        self.assertEqual(d.wheel_metrics['wheel_steps_limited'],2)
+        self.assertEqual(d.wheel_metrics['wheel_steps_limited'],0)
+        self.assertEqual(d.wheel_metrics['wheel_steps_merged'],2)
         self.assertEqual(d.wheel_metrics['wheel_steps_discarded'],2)
         self.assertEqual(d.wheel_metrics['wheel_cancel_reverse'],1)
         self.assertEqual(d.wheel_metrics['wheel_completed'],1)
@@ -125,7 +129,7 @@ class Wheel(unittest.TestCase):
 
     def test_queue_deadline_and_cancel_reasons(self):
         d=self.d
-        d.wheelEvent(self.event(delta=360))
+        d.wheelEvent(self.event(delta=600))
         d._expire_wheel(float("inf"))
         self.finish()
         self.assertEqual(d.wheel_metrics['wheel_completed'],1)
@@ -141,3 +145,63 @@ class Wheel(unittest.TestCase):
         for reason in ('pointer','release','input'):
             self.assertEqual(d.wheel_metrics['wheel_cancel_'+reason],1)
         self.assertEqual(d.wheel_metrics['wheel_cancelled'],3)
+
+    def check_sequence(self,count,period,expected,tail_ms):
+        d = self.d
+        with patch('ce_connection_v3.ui.video_display.time.monotonic') as clock:
+            for t in range(200):
+                clock.return_value = t*.016
+                if t:
+                    d._wheel_tick()
+                if period==0 and t==0:
+                    d.wheelEvent(self.event(delta=120*count))
+                if period and t%period==0 and t//period<count:
+                    d.wheelEvent(self.event())
+                if not d._wheel_timer.isActive() and t>=(count-1)*period:
+                    break
+        reports=self.reports
+        moves=[y-prev for (_,prev,held),(_,y,on) in zip(reports,reports[1:]) if held and on]
+        self.assertGreater(min(moves),0)
+        self.assertLessEqual(max(moves),.081*32767)
+        distance=sum(moves)/32767
+        metrics=d.wheel_metrics
+        self.assertAlmostEqual(distance/.12,expected,delta=.06)
+        self.assertAlmostEqual(metrics['wheel_effective_milli'],distance*1000/.12,delta=4)
+        self.assertAlmostEqual(metrics['wheel_distance_milli'],distance*1000,delta=4)
+        self.assertEqual((t-(count-1)*period)*16,tail_ms)
+        self.assertEqual(metrics['wheel_steps_requested'],count)
+        self.assertEqual(metrics['wheel_steps_limited'],count-expected)
+        self.assertEqual(metrics['wheel_started']+metrics['wheel_steps_merged'],expected)
+        self.assertFalse(reports[-1][2])
+
+    def test_one_notch(self):
+        self.check_sequence(1,1,1,96)
+
+    def test_three_notches(self):
+        self.check_sequence(3,0,3,128)
+
+    def test_fast_16ms(self):
+        self.check_sequence(12,1,8,192)
+
+    def test_fast_32ms(self):
+        self.check_sequence(20,2,17,160)
+
+    def test_burst(self):
+        self.check_sequence(30,0,5,240)
+
+    def test_short_space_disables_extension(self):
+        self.d.wheelEvent(self.event(y=400,delta=360))
+        self.finish()
+        self.assertEqual(self.d.wheel_metrics['wheel_steps_merged'],0)
+        self.assertEqual(self.d.wheel_metrics['wheel_completed'],3)
+        self.assertLess(max(y for _,y,_ in self.reports),.925*32767)
+
+    def test_timer_stall_releases_without_replay(self):
+        d=self.d
+        d.wheelEvent(self.event(delta=600))
+        d._wheel_began-=1
+        self.finish()
+        self.assertEqual([r[2] for r in self.reports],[True,True,False])
+        self.assertEqual(d.wheel_metrics['wheel_steps_discarded'],2)
+        self.assertEqual(d.wheel_metrics['wheel_cancel_release'],1)
+        self.assertLess(d.wheel_metrics['wheel_effective_milli'],1000)

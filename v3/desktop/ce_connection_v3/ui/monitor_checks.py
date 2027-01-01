@@ -7,9 +7,28 @@ from .quality import BUILD
 
 
 class MonitorTests(unittest.TestCase):
+    def test_stage_windows(self):
+        from .decoder import StageTiming
+        for name in ('decode','convert','ui_wait','present'):
+            stage = StageTiming(name)
+            stage.add(1500600)
+            stage.add(700600)
+            first = stage.snapshot()
+            self.assertEqual(first, stage.snapshot(reset=True))
+            self.assertEqual(safe_fields(first), first)
+            prefix = 'stage_'+name+'_'
+            self.assertEqual(first[prefix+'win_sum_us'], 2201)
+            self.assertEqual(first[prefix+'win_max_us'], 1500)
+            self.assertEqual(stage.snapshot()[prefix+'win_n'], 0)
+            stage.add(100000)
+            tail = stage.snapshot()
+            self.assertEqual(tail[prefix+'n'], 3)
+            self.assertEqual(tail[prefix+'max_us'], 1500)
+            self.assertEqual(tail[prefix+'win_max_us'], 100)
+
     def test_wheel_snapshots(self):
         from .video_display import WHEEL_FIELDS
-        self.assertEqual(len(WHEEL_FIELDS), 11)
+        self.assertEqual(len(WHEEL_FIELDS), 14)
         initial = dict.fromkeys(WHEEL_FIELDS, 0)
         final = {key:i+1 for i,key in enumerate(WHEEL_FIELDS)}
         with tempfile.TemporaryDirectory() as tmp:

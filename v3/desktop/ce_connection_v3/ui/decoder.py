@@ -6,6 +6,31 @@ import time
 from .performance import DecoderPerformance
 
 
+class StageTiming:
+    """A single owner's cumulative and current-window aggregates."""
+    def __init__(self, name):
+        self.prefix = 'stage_' + name + '_'
+        self.n = self.total = self.peak = 0
+        self.win_n = self.win_total = self.win_peak = 0
+
+    def add(self, ns):
+        self.n += 1
+        self.total += ns
+        self.peak = max(ns, self.peak)
+        self.win_n += 1
+        self.win_total += ns
+        self.win_peak = max(ns, self.win_peak)
+
+    def snapshot(self, reset=False):
+        p = self.prefix
+        result = {p+'n': self.n, p+'sum_us': self.total//1000, p+'max_us': self.peak//1000,
+                  p+'win_n': self.win_n, p+'win_sum_us': self.win_total//1000,
+                  p+'win_max_us': self.win_peak//1000}
+        if reset:
+            self.win_n = self.win_total = self.win_peak = 0
+        return result
+
+
 class Decoder:
     def __init__(self, source=None, notify=None, source_ready=None):
         self.paused = False
@@ -17,6 +42,8 @@ class Decoder:
         self.decode_ns = self.convert_ns = self.overwritten_images = 0
         self.last_pts = self.last_generation = 0
         self.lock = threading.Lock()
+        self.decode_stage = StageTiming('decode')
+        self.convert_stage = StageTiming('convert')
         self.wake = source_ready if source_ready is not None else threading.Event()
         self.idle_wait = .005 if source is not None and source_ready is None else .1
         self.queue = deque()
@@ -61,6 +88,10 @@ class Decoder:
     def take(self):
         image,error=self.take_timed()
         return (image[:2] if image else None),error
+
+    def stage_snapshot(self, reset=False):
+        with self.lock:
+            return self.decode_stage.snapshot(reset) | self.convert_stage.snapshot(reset)
 
     def take_timed(self):
         with self.lock:
@@ -153,6 +184,7 @@ class Decoder:
                 elapsed = time.perf_counter_ns() - started
                 with self.lock:
                     self.decode_calls += 1
+                    self.decode_stage.add(elapsed)
                     self.decode_ns += elapsed
                     self.codec_frames += len(frames)
                 for frame in frames:
@@ -169,9 +201,11 @@ class Decoder:
                     with self.lock:
                         if epoch == self.epoch and not self.closed:
                             self.convert_ns += elapsed
+                            self.convert_stage.add(elapsed)
                             if self.image is not None:
                                 self.overwritten_images += 1
-                            self.image = (video.generation, image, frame.pts, frame.width, frame.height)
+                            self.image = (video.generation, image, frame.pts, frame.width, frame.height,
+                                          time.perf_counter_ns())
                             self.decoded += 1
                     self._notify()
         except Exception:

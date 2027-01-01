@@ -1,5 +1,6 @@
 """Qt input intent collection. USB HID report encoding belongs to the core."""
 import time
+from math import ceil
 from collections import Counter
 from PySide6.QtCore import Qt, Signal, QEvent, QPointF, QSize, QTimer
 from PySide6.QtGui import QPainter, QPixmap
@@ -9,7 +10,8 @@ from .quality import physical_size
 
 WHEEL_FIELDS = ('wheel_started','wheel_completed','wheel_cancelled','wheel_edge_skip',
                 'wheel_cancel_reverse','wheel_cancel_pointer','wheel_cancel_input','wheel_cancel_release',
-                'wheel_steps_limited','wheel_steps_discarded','wheel_steps_requested')
+                'wheel_steps_limited','wheel_steps_discarded','wheel_steps_requested',
+                'wheel_steps_merged','wheel_distance_milli','wheel_effective_milli')
 
 
 class VideoDisplay(QLabel):
@@ -368,6 +370,11 @@ class VideoDisplay(QLabel):
         xy = axis(point[0], pixmap.width()), axis(point[1], pixmap.height())
         if down and self._contact == xy:
             return
+        if down and self._wheel_timer.isActive() and self._contact is not None:
+            previous = self._wheel_travel
+            self._wheel_travel += abs(xy[1]-self._contact[1])
+            for field,scale in (('wheel_distance_milli',32767),('wheel_effective_milli',32767*.12)):
+                self.wheel_metrics[field] += round(self._wheel_travel*1000/scale)-round(previous*1000/scale)
         self.buttons = int(down)
         self._contact = xy if down else None
         self.touch_report.emit(*xy, down)
@@ -439,7 +446,7 @@ class VideoDisplay(QLabel):
         return (self.input_enabled and self.touch_mode and self.touch_wheel and self.hasFocus()
                 and not self.automatic and not self._pan_held and not self._pressed)
 
-    def _wheel_length(self, point, direction):
+    def _wheel_length(self, point, direction, steps=1):
         p = self.pixmap()
         size, origin, rect = p.deviceIndependentSize(), self._origin(p), self.contentsRect()
         x, y = point
@@ -447,7 +454,7 @@ class VideoDisplay(QLabel):
         top = max(.08*height, rect.y()-origin.y())
         bottom = min(.92*height, rect.y()+rect.height()-origin.y()-1)
         space = bottom-y if direction > 0 else y-top
-        length = min(.12*height, space)
+        length = min(.12*height*steps, space)
         if (not .05*width <= x <= .95*width or not top <= y <= bottom
                 or length < max(.06*height, 4)):
             return 0
@@ -468,20 +475,47 @@ class VideoDisplay(QLabel):
             return
         # One bounded swipe, then settle before lifting to reduce fling.
         self._wheel_path = [(x,y+direction*length*f) for f in (.24,.49,.71,.87,.96,1)]
-        self._wheel_origin = point
+        self._wheel_origin = self._wheel_position = point
+        self._wheel_segments = self._wheel_travel = 0
+        self._wheel_steps = 1
+        self._wheel_began = time.monotonic()
+        self._extend_wheel()
         self.wheel_metrics['wheel_started'] += 1
         self._wheel_timer.start()
         self._touch(point,True)
         if self._wheel_timer.isActive():
             self._wheel_tick()
 
+    def _extend_wheel(self):
+        # Replan from the last sample, keeping the same touch and a bounded lift time.
+        x,y = self._wheel_origin
+        height = self.pixmap().deviceIndependentSize().height()
+        for total in range(min(3,self._wheel_steps+len(self._wheel_pending)),self._wheel_steps,-1):
+            length = .12*height*total
+            if self._wheel_length(self._wheel_origin,self._wheel_direction,total) < length:
+                continue
+            start = self._wheel_position[1]
+            delta = y+self._wheel_direction*length-start
+            segments = max(4,5+total-self._wheel_segments,ceil(1.5*abs(delta)/(.08*height)))
+            if segments+self._wheel_segments > 10:
+                continue
+            self._wheel_path = [(x,start+delta*(1-(1-i/segments)**1.5)) for i in range(1,segments+1)]
+            merged = total-self._wheel_steps
+            del self._wheel_pending[:merged]
+            self.wheel_metrics['wheel_steps_merged'] += merged
+            self._wheel_steps = total
+            break
+
     def _wheel_tick(self):
         if not self._wheel_timer.isActive():
             return
-        if not self._wheel_ready() or self._contact is None:
+        now = time.monotonic()
+        if not self._wheel_ready() or self._contact is None or now-self._wheel_began > .240:
             self._stop_wheel()
         elif self._wheel_path:
-            self._touch(self._wheel_path.pop(0),True)
+            self._wheel_segments += 1
+            self._wheel_position = self._wheel_path.pop(0)
+            self._touch(self._wheel_position,True)
         else:
             remainder = self.wheel_delta
             self._stop_wheel(completed=True)
@@ -525,14 +559,22 @@ class VideoDisplay(QLabel):
         self.wheel_metrics['wheel_steps_requested'] += abs(steps)
         now = time.monotonic()
         self._expire_wheel(now)
+        if self._wheel_timer.isActive() and now-self._wheel_began > .240:
+            self._stop_wheel()
         active = self._wheel_timer.isActive()
         queued = abs(steps) - int(not active)
-        pending = len(self._wheel_pending)+queued
-        self.wheel_metrics['wheel_steps_limited'] += max(0,pending-2)
-        self._wheel_pending.extend([(now+.240,point)]*min(2,queued))
-        del self._wheel_pending[:-2]
-        if not active:
+        # Two extra steps can extend this swipe, two can wait for the next.
+        overflow = max(0,len(self._wheel_pending)+queued-4)
+        self._wheel_pending.extend([(now+.240,point)]*min(4,queued))
+        del self._wheel_pending[:-4]
+        self.wheel_metrics['wheel_steps_limited'] += overflow
+        if active:
+            self._extend_wheel()
+        else:
             self._wheel_start(point)
+        if len(self._wheel_pending)>2:
+            self.wheel_metrics['wheel_steps_limited'] += len(self._wheel_pending)-2
+            del self._wheel_pending[:-2]
 
     def wheelEvent(self, event):
         if self.automatic:

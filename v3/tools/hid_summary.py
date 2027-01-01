@@ -223,7 +223,23 @@ def comparison(lines):
         end, duration = number("t_ms"), number("run_ms")
         events = [r for r in run if end is not None and duration is not None
                   and type(r.get("t_ms")) is int and end-duration <= r["t_ms"] <= end]
-        details.append(diagnostics(stop,events))
+        detail = {}
+        for stage, label in (("decode","包解码"),("convert","转色复制"),
+                             ("ui_wait","等待界面"),("present","缩放呈现")):
+            prefix = "stage_"+stage+"_"
+            count, total, peak = (number(prefix+k) for k in ("n","sum_us","max_us"))
+            detail[label+" 次数"] = count
+            detail[label+" 均值 ms"] = f"{total/count/1000:.3f}" if count and total is not None else None
+            detail[label+" 峰值 ms"] = f"{peak/1000:.3f}" if count and peak is not None else None
+            detail[label+" 峰值采样结束 ms"] = next((
+                e["run_ms"] for e in events if count and peak is not None
+                and e.get("kind") in ("sample","stopped")
+                and type(e.get("run_ms")) is int and 0 <= e["run_ms"] <= duration
+                and type(e.get(prefix+"win_n")) is int and e[prefix+"win_n"] > 0
+                and type(e.get(prefix+"win_max_us")) is int and e[prefix+"win_max_us"] == peak
+            ), None)
+        detail.update(diagnostics(stop,events))
+        details.append(detail)
         modes, deviations = set(), []
         for event in events:
             if event.get("kind") not in ("hid_test","hid_progress","hid_control","touch_diag","touch_diag_start"):
@@ -254,14 +270,16 @@ def comparison(lines):
                 number("wheel_cancel_reverse"), number("wheel_cancel_pointer"),
                 number("wheel_cancel_input"), number("wheel_cancel_release"),
                 number("wheel_steps_requested"), number("wheel_steps_limited"),
-                number("wheel_steps_discarded"))
+                number("wheel_steps_discarded"), number("wheel_steps_merged"),
+                number("wheel_distance_milli"), number("wheel_effective_milli"))
 
     rows = [metrics(r) for r in runs]
     names = ("桌面版本","时长 ms","控制模式记录","手动触控报告","触控失败","触控平均等待 ms","触控最长等待 ms","五点最大已测偏差",
              "控制出队条数","控制最长等待 ms","呈现间隔 P95 ms","呈现间隔 P99 ms","背压次数",
              "桌面滚轮开始","桌面滚轮完成","桌面滚轮取消","桌面滚轮边缘跳过",
              "滚轮中断·反向","滚轮中断·指针移动","滚轮中断·其他输入","滚轮中断·释放",
-             "滚轮接收整步","滚轮限流丢弃步数","滚轮其余丢弃步数")
+             "滚轮接收整步","滚轮限流丢弃步数","滚轮其余丢弃步数","滚轮追加合并步数",
+             "滚轮滑动距离（千分屏高）","滚轮折合步数（千分步）")
     output = ["指标 | 前次 | 最近" if len(rows)==2 else "指标 | 最近（无前次记录）"]
     for name, values in zip(names,zip(*rows)):
         output.append(" | ".join([name]+[str(v) if v is not None else "未测" for v in values]))

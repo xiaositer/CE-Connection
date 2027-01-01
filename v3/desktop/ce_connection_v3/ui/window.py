@@ -9,7 +9,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QFormLayout, QComboBox, QPushButton, QLabel, QLineEdit,
     QCheckBox, QGroupBox, QPlainTextEdit)
-from .decoder import Decoder
+from .decoder import Decoder, StageTiming
 from .performance import StreamSettings, RateWindow, NetworkRateWindow
 from .qr_image import qr_image
 from .video_display import VideoDisplay, WHEEL_FIELDS
@@ -93,6 +93,8 @@ class AoaWindow(QMainWindow):
         self.deadline = self.metrics_due = 0
         self.settings = None
         self.presented = self.present_ns = 0
+        self.wait_stage = StageTiming('ui_wait')
+        self.present_stage = StageTiming('present')
         self.actual_size = None
         self.last_error = None
         self.rates, self.transport_rates = RateWindow(), NetworkRateWindow()
@@ -615,7 +617,13 @@ class AoaWindow(QMainWindow):
         self.generation=picture[0]
         started=time.perf_counter_ns()
         self.display.present(picture[1])
-        self.display.show();self.present_ns+=time.perf_counter_ns()-started;self.presented+=1
+        self.display.show()
+        elapsed=time.perf_counter_ns()-started
+        self.present_ns+=elapsed
+        self.presented+=1
+        self.present_stage.add(elapsed)
+        if len(picture)>5:
+            self.wait_stage.add(started-picture[5])
         self.actual_size=(picture[1].width(),picture[1].height())
         if self.quality:
             self.quality.present(time.perf_counter_ns(),picture[2] if len(picture)>2 else None)
@@ -839,7 +847,11 @@ class AoaWindow(QMainWindow):
         self.sample_geometry()
         result=self.quality.snapshot(time.perf_counter_ns(),reset)
         result.update({key:self.display.wheel_metrics[key] for key in WHEEL_FIELDS})
+        result.update(self.wait_stage.snapshot(reset))
+        result.update(self.present_stage.snapshot(reset))
         if self.decoder:
+            if hasattr(self.decoder,'stage_snapshot'):
+                result.update(self.decoder.stage_snapshot(reset))
             result.update(overwritten_images=self.decoder.performance_snapshot().overwritten_images,
                           presented=self.presented)
         if not reset and self.session:
@@ -956,6 +968,8 @@ class AoaWindow(QMainWindow):
                         self.monitor.new_session()
                         self.log_location.setText('本机监控日志 · v3/.runtime/monitor/aoa.jsonl')
                     self.display.wheel_metrics.clear()
+                    self.wait_stage=StageTiming('ui_wait')
+                    self.present_stage=StageTiming('present')
                     self.quality=Quality(self.settings,time.perf_counter_ns(),self.scene.currentIndex())
                     self.presented=self.present_ns=0;self.actual_size=None;self.metrics_due=0
                     self.control_attempted=False
