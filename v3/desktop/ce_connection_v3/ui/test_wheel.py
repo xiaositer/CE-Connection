@@ -65,7 +65,7 @@ class Wheel(unittest.TestCase):
         d.wheelEvent(self.event(delta=-2400))
         self.assertEqual(self.reports[2][2],False)
         self.finish()
-        self.assertEqual([d.wheel_metrics[k] for k in WHEEL_FIELDS[:12]],[3,2,1,0,1,0,0,0,15,0,21,3])
+        self.assertEqual([d.wheel_metrics[k] for k in WHEEL_FIELDS[:12]],[3,2,1,0,1,0,0,0,14,0,21,4])
         self.assertEqual(safe_fields(dict(d.wheel_metrics)),dict(d.wheel_metrics))
 
     def test_click_preempts_and_drag_blocks(self):
@@ -165,9 +165,9 @@ class Wheel(unittest.TestCase):
         self.assertLessEqual(max(moves),.081*32767)
         distance=sum(moves)/32767
         metrics=d.wheel_metrics
-        self.assertAlmostEqual(distance/.12,expected,delta=.06)
-        self.assertAlmostEqual(metrics['wheel_effective_milli'],distance*1000/.12,delta=4)
-        self.assertAlmostEqual(metrics['wheel_distance_milli'],distance*1000,delta=4)
+        self.assertAlmostEqual(distance/.12,expected,delta=.003*expected)
+        self.assertAlmostEqual(metrics['wheel_effective_milli'],distance*1000/.12,delta=.5*metrics["wheel_started"])
+        self.assertAlmostEqual(metrics['wheel_distance_milli'],distance*1000,delta=.5*metrics["wheel_started"])
         self.assertEqual((t-(count-1)*period)*16,tail_ms)
         self.assertEqual(metrics['wheel_steps_requested'],count)
         self.assertEqual(metrics['wheel_steps_limited'],count-expected)
@@ -178,16 +178,16 @@ class Wheel(unittest.TestCase):
         self.check_sequence(1,1,1,96)
 
     def test_three_notches(self):
-        self.check_sequence(3,0,3,128)
+        self.check_sequence(3,0,3,96)
 
     def test_fast_16ms(self):
-        self.check_sequence(12,1,8,192)
+        self.check_sequence(12,1,9,128)
 
     def test_fast_32ms(self):
-        self.check_sequence(20,2,17,160)
+        self.check_sequence(20,2,20,96)
 
     def test_burst(self):
-        self.check_sequence(30,0,5,240)
+        self.check_sequence(30,0,6,192)
 
     def test_short_space_disables_extension(self):
         self.d.wheelEvent(self.event(y=400,delta=360))
@@ -205,3 +205,30 @@ class Wheel(unittest.TestCase):
         self.assertEqual(d.wheel_metrics['wheel_steps_discarded'],2)
         self.assertEqual(d.wheel_metrics['wheel_cancel_release'],1)
         self.assertLess(d.wheel_metrics['wheel_effective_milli'],1000)
+
+    def test_six_burst(self):
+        self.check_sequence(6,0,6,192)
+
+    def test_six_individual(self):
+        self.check_sequence(6,1,6,128)
+
+    def test_sustained_32ms(self):
+        self.check_sequence(69,2,69,80)
+
+    def test_sustained_16ms(self):
+        self.check_sequence(69,1,38,160)
+
+    def test_edge_keeps_two_pending(self):
+        self.d.wheelEvent(self.event(y=400,delta=720))
+        self.assertEqual(len(self.d._wheel_pending),2)
+        self.finish()
+        self.assertEqual(self.d.wheel_metrics['wheel_steps_limited'],3)
+        self.assertEqual(self.d.wheel_metrics['wheel_completed'],3)
+
+    def test_expire_third_step_group(self):
+        d=self.d
+        d.wheelEvent(self.event(delta=720))
+        d._expire_wheel(float('inf'))
+        self.finish()
+        self.assertEqual(d.wheel_metrics['wheel_steps_discarded'],3)
+        self.assertEqual(d.wheel_metrics['wheel_completed'],1)
